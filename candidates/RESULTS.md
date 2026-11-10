@@ -15,12 +15,13 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 | 2026-11-10 | `31b-v2-mech12` | `v2` | mech12, 4.5 min | 8 of 12 | v0 resolved 6 of these 12. All six of v0's resolved tasks kept, two near misses converted. First edit at 72 s against 111 s. Two fastapi tasks repeated a rejected `edit_file` call 12 to 14 times until the time cap. |
 | 2026-11-10 | `31b-v2think2048-mech12` | `v2-think2048` (thinking 2,048, output 5,120) | mech12, 4.5 min | 9 of 12 | Adopted for the next candidate. Against `v2`: malformed edit calls 32 to 5, identical repeats 26 to 2, cut thoughts 8 to 2, mean session 183 s against 187 s. Three tasks still end at the time cap; one of them resolved from the patch in place at the cut. |
 | 2026-11-10 | `31b-v2t06-mech12` | `v2-t06` (temperature 0.6) | mech12, 4.5 min | 8 of 12 | Rejected. Same count as 0.2 and the repeat loop stays: 22 identical repeats of a rejected `edit_file` call against 26. More empty patches (3 against 1) and more malformed arguments (27 against 18). `fastapi_5077` resolved here for the first time and `rich_3676` was lost, so the resolved set moves between runs of near-identical configs. |
+| 2026-11-10 | `31b-v2think4096-mech12` | `v2-think4096` (thinking 4,096, output 7,168) | mech12, 4.5 min | 7 of 12 | Not adopted. No malformed edit call at all (0 against 5 at 2,048), but two tasks that resolved at 2,048 were lost; `rich_3278` made 8 calls in 4.5 minutes and never edited. Worth another look only with a longer time cap. |
 
 ## Readings so far
 
-- A larger thinking budget goes with fewer malformed tool calls across runs (512: 41 malformed edit calls; 1,024: 32; 2,048: 5), at no cost in session time. The traces do not show a cut thought directly followed by a malformed call (0 of 46 cut steps), so why this holds is a hypothesis.
+- A larger thinking budget goes with fewer malformed tool calls across runs (512: 41 malformed edit calls; 1,024: 32; 2,048: 5; 4,096: 0). Resolved tasks on mech12 were 8, 9 and 7 at 1,024, 2,048 and 4,096, so 2,048 is the setting carried forward. The traces do not show a cut thought directly followed by a malformed call (0 of 46 cut steps), so why this holds is a hypothesis.
 - Temperature does not fix the repeat loop: 0.6 loops as much as 0.2, and 1.0 adds token-level slips.
-- Across three runs of v2 variants on mech12, 10 of the 12 tasks resolved at least once; each single run resolved 8 or 9.
+- Across four runs of v2 variants on mech12, 10 of the 12 tasks resolved at least once; single runs resolved 7 to 9, against 6 for v0.
 - The model copies literal commands and ignores descriptive rules.
 - For v0 the time cap was not the limit: nothing resolved after 4.5 minutes. For v2 it is: resolved tasks end as late as 258 s of 270 and one resolved at the cut.
 - The largest failure class is behaviour the issue text does not state, which no procedure change reaches.
