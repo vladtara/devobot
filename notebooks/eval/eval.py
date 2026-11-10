@@ -9,11 +9,16 @@ Inputs (attached to the kernel):
 run.json keys: task_ids (list) or repos (list) or "all", concurrency, label,
 optional overrides max_time_minutes, max_tool_calls, max_turns, timeout_seconds.
 Outputs land in /kaggle/working/results and a results.tar.gz for easy download.
+
+Optional key runs: a list of {label, submission (zip name in the run dataset), and any of the keys
+above}. The model server starts once and the entries run in order; a key an entry lacks comes from
+the top level. Each entry writes what a single run writes, under /kaggle/working/<label>/.
 """
 
 import asyncio
 import contextvars
 import glob
+import hashlib
 import importlib
 import json
 import logging
@@ -219,7 +224,11 @@ harness_verification.strip_protected_files_from_patch = _strip_and_record
 REQ_DIR = WORKING / 'requests'
 LLM_CALLS: list[dict] = []
 _seen_calls: set = set()
-_dump_at = [1, 12, 30]  # message counts at which one full request is saved
+_DUMP_AT = (1, 12, 30)  # message counts at which one full request is saved
+_dump_at = list(_DUMP_AT)
+# Set per entry of a session: litellm can deliver a callback of the previous entry late, and its call
+# record would land in this entry's llm_calls.json.
+ENTRY_START = None
 
 
 def _seconds(start, end):
@@ -271,6 +280,8 @@ def _tap(kwargs, response_obj, start_time, end_time) -> None:
             if call_id in _seen_calls:
                 return
             _seen_calls.add(call_id)
+        if ENTRY_START is not None and (_epoch(end_time) or 0) < ENTRY_START:
+            return
         usage = getattr(response_obj, 'usage', None)
         messages = kwargs.get('messages') or []
         n = len(LLM_CALLS)
@@ -320,36 +331,114 @@ except Exception as e:
 run_cfg = json.loads((RUN_DIR / 'run.json').read_text())
 label = run_cfg.get('label', 'run')
 log(f'run config: {run_cfg}')
+SESSION = run_cfg.get('runs')
 AGENT_DIR = WORKING / 'submission'
 if AGENT_DIR.exists():
     shutil.rmtree(AGENT_DIR)
 run_files = sorted(str(p.relative_to(RUN_DIR)) for p in RUN_DIR.rglob('*') if p.is_file())
 log('run dataset files: ' + ', '.join(run_files[:30]))
-# Kaggle unpacks an uploaded zip into a folder named after it, so the submission
-# can arrive as a zip file, as a folder, or flattened next to run.json.
-unpacked = next((d for d in (RUN_DIR / 'submission', RUN_DIR / 'submission.zip')
-                 if d.is_dir() and (d / 'agent.yaml').exists()), None)
-if (RUN_DIR / 'submission.zip').is_file():
-    with zipfile.ZipFile(RUN_DIR / 'submission.zip') as zf:
-        zf.extractall(AGENT_DIR)
-elif unpacked is not None:
-    shutil.copytree(unpacked, AGENT_DIR)
-elif (RUN_DIR / 'agent.yaml').exists():
-    shutil.copytree(RUN_DIR, AGENT_DIR, ignore=shutil.ignore_patterns('run.json', 'dataset-metadata.json'))
-assert (AGENT_DIR / 'agent.yaml').exists(), 'agent.yaml not found in the run dataset'
 
-tasks = load_tasks(DATA_DIR / 'tasks.jsonl')
-sel = run_cfg.get('task_ids')
-if sel and sel != 'all':
-    wanted = set(sel)
-    tasks = [t for t in tasks if t.instance_id in wanted]
-elif run_cfg.get('repos'):
-    wanted = set(run_cfg['repos'])
-    tasks = [t for t in tasks if t.repo in wanted]
-if run_cfg.get('limit'):
-    tasks = tasks[: int(run_cfg['limit'])]
-task_ids = [t.instance_id for t in tasks]
-log(f'{len(task_ids)} tasks selected')
+
+def unpack_submission(zip_name: str, dest: Path) -> None:
+    # Kaggle unpacks an uploaded zip into a folder named after it, so the submission
+    # can arrive as a zip file, as a folder, or flattened next to run.json.
+    unpacked = next((d for d in (RUN_DIR / Path(zip_name).stem, RUN_DIR / zip_name)
+                     if d.is_dir() and (d / 'agent.yaml').exists()), None)
+    if (RUN_DIR / zip_name).is_file():
+        with zipfile.ZipFile(RUN_DIR / zip_name) as zf:
+            zf.extractall(dest)
+    elif unpacked is not None:
+        shutil.copytree(unpacked, dest)
+    elif not SESSION and (RUN_DIR / 'agent.yaml').exists():
+        shutil.copytree(RUN_DIR, dest, ignore=shutil.ignore_patterns('run.json', 'dataset-metadata.json'))
+    assert (dest / 'agent.yaml').exists(), 'agent.yaml not found in the run dataset'
+
+
+def adapters_digest(agent_dir: Path) -> str:
+    """Content hash of adapters/, so two entries only share a server when their weights are the same bytes."""
+    root = agent_dir / 'adapters'
+    digest = hashlib.sha256()
+    for f in sorted(p for p in root.rglob('*') if p.is_file()) if root.is_dir() else []:
+        digest.update(str(f.relative_to(root)).encode() + b'\0')
+        with f.open('rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_budgets(cfg: dict, agent_dir: Path) -> tuple:
+    """Submission eval_config.yaml, then run.json overrides."""
+    eval_file = next((c for n in ('eval_config.yaml', 'eval_config.yml') if (c := agent_dir / n).is_file()), None)
+    raw = yaml.safe_load(eval_file.read_text()) if eval_file else {}
+    section = (raw or {}).get('evaluation', raw or {})
+    for k in ('timeout_seconds', 'max_tool_calls', 'max_time_minutes', 'max_turns'):
+        if k in cfg:
+            section[k] = cfg[k]
+    return (int(section.get('timeout_seconds', 300)), int(section.get('max_tool_calls', 100)),
+            float(section.get('max_time_minutes', 60.0)),
+            int(section['max_turns']) if section.get('max_turns') is not None else None)
+
+
+def refuse_session(reason: str) -> None:
+    log(f'session refused, nothing run: {reason}')
+    sys.exit(1)
+
+
+def select_tasks(cfg: dict) -> list:
+    tasks = load_tasks(DATA_DIR / 'tasks.jsonl')
+    sel = cfg.get('task_ids')
+    if sel and sel != 'all':
+        wanted = set(sel)
+        tasks = [t for t in tasks if t.instance_id in wanted]
+    elif cfg.get('repos'):
+        wanted = set(cfg['repos'])
+        tasks = [t for t in tasks if t.repo in wanted]
+    if cfg.get('limit'):
+        tasks = tasks[: int(cfg['limit'])]
+    ids = [t.instance_id for t in tasks]
+    log(f'{len(ids)} tasks selected' + (f' for {cfg["label"]}' if SESSION else ''))
+    return ids
+
+
+OUT_ROOT = WORKING
+if not SESSION:
+    ENTRIES = [run_cfg]
+    unpack_submission('submission.zip', AGENT_DIR)
+else:
+    # A key an entry lacks comes from the top level.
+    ENTRIES = [{**{k: v for k, v in run_cfg.items() if k != 'runs'}, **entry} for entry in SESSION]
+    labels = [c.get('label') for c in ENTRIES]
+    if not all(isinstance(n, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', n) for n in labels):
+        refuse_session(f'every entry needs a label of letters, digits, dot, underscore, hyphen: {labels}')
+    if len(set(labels)) != len(labels):
+        refuse_session(f'two entries share a label: {labels}')
+    signatures = {}
+    for cfg in ENTRIES:
+        if not isinstance(cfg.get('submission'), str):
+            refuse_session(f'{cfg["label"]} has no submission file name')
+        dest = WORKING / cfg['label'] / 'submission'
+        if dest.exists():
+            shutil.rmtree(dest)
+        unpack_submission(cfg['submission'], dest)
+        try:
+            read_budgets(cfg, dest)
+            int(cfg.get('concurrency', 1))
+        except Exception as e:
+            refuse_session(f'{cfg["label"]}: unreadable budgets or concurrency: {e!r}')
+        found = discover_adapters(str(dest), adapter_extensions=ALLOWED_ADAPTER_EXTENSIONS)
+        signatures[cfg['label']] = (sorted(discover_declared_models(dest)), sorted(getattr(found, 'adapters', None) or {}),
+                                    adapters_digest(dest))
+    if len({repr(v) for v in signatures.values()}) != 1:
+        refuse_session(f'entries differ in model or adapters: {signatures}')
+    AGENT_DIR = WORKING / labels[0] / 'submission'
+    log(f'session of {len(ENTRIES)} runs: {", ".join(labels)}')
+
+ENTRY_TASK_IDS = [select_tasks(cfg) for cfg in ENTRIES]
+if SESSION:
+    # An empty list means no filter to the harness (swegemma/evaluate.py:399), so it would run every task.
+    for cfg, ids in zip(ENTRIES, ENTRY_TASK_IDS):
+        if not ids or cfg.get('task_ids') == []:
+            refuse_session(f'{cfg["label"]} selects no tasks')
 
 gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
 log(f'GPUs: {gpu_count} ' + ', '.join(torch.cuda.get_device_name(i) for i in range(gpu_count)))
@@ -401,47 +490,8 @@ log(f'vLLM up at {server.base_url} (tp={tp_size}, lora={bool(adapter_map)}) afte
 models = server.create_model_registry(aliases=[declared_model], model_prefix='openai/',
                                       api_key=os.environ.get('LOCAL_API_KEY', 'EMPTY'))
 
-# 4. Budgets: submission eval_config.yaml, then run.json overrides.
-eval_file = next((c for n in ('eval_config.yaml', 'eval_config.yml') if (c := AGENT_DIR / n).is_file()), None)
-raw = yaml.safe_load(eval_file.read_text()) if eval_file else {}
-section = (raw or {}).get('evaluation', raw or {})
-for k in ('timeout_seconds', 'max_tool_calls', 'max_time_minutes', 'max_turns'):
-    if k in run_cfg:
-        section[k] = run_cfg[k]
-timeout_seconds = int(section.get('timeout_seconds', 300))
-max_tool_calls = int(section.get('max_tool_calls', 100))
-max_time_minutes = float(section.get('max_time_minutes', 60.0))
-max_turns = int(section['max_turns']) if section.get('max_turns') is not None else None
-log(f'budgets: {timeout_seconds}s cmd, {max_tool_calls} calls, {max_time_minutes} min, {max_turns} turns')
-
-limits, gen_constraints = build_submission_limits()
 RESULTS = WORKING / 'results'
-eval_config = EvalConfig(
-    tasks_path=DATA_DIR / 'tasks.jsonl',
-    snapshots_dir=DATA_DIR / 'snapshots',
-    results_dir=RESULTS,
-    submission_dir=AGENT_DIR,
-    models=models,
-    sandbox='subprocess',
-    timeout_seconds=timeout_seconds,
-    verification_timeout_seconds=300,
-    max_time_minutes=max_time_minutes,
-    max_tool_calls=max_tool_calls,
-    max_turns=max_turns,
-    task_ids=task_ids,
-    limits=limits,
-    generation_constraints=gen_constraints,
-    adapter_manifest=adapters,
-    context_cache_config=ContextCacheConfig(min_tokens=2048, ttl_seconds=1800, cache_intervals=10),
-    events_compaction_config=EventsCompactionConfig(compaction_interval=15, overlap_size=2,
-                                                    token_threshold=14336, event_retention_size=5),
-    graph_dir=str(DATA_DIR / 'graphs'),
-    embeddings_dir=str(DATA_DIR / 'embeddings'),
-    wheels_dir=DATA_DIR / 'wheels',
-    concurrency=int(run_cfg.get('concurrency', 1)),
-    display_mode='quiet',
-    verbose=False,
-)
+
 
 def _field(obj, *names, default=None):
     for name in names:
@@ -541,6 +591,10 @@ def write_run_meta(result, eval_s: float, resolved: int) -> None:
         'recording': lambda: {'agent_hook': any(run.get('recorded') for run in AGENT_RUNS.values()),
                               'llm_tap': TAP_INSTALLED, 'strip_hook': True},
     }
+    if SESSION:
+        run_fields['session_labels'] = lambda: [c['label'] for c in ENTRIES]
+        run_fields['session_index'] = lambda: session_index
+        run_fields['session_size'] = lambda: len(ENTRIES)
     for key, build in run_fields.items():
         try:
             meta[key] = build()
@@ -566,41 +620,107 @@ def write_run_meta(result, eval_s: float, resolved: int) -> None:
 
 def write_tarball() -> None:
     RESULTS.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(WORKING / 'results.tar.gz', 'w:gz') as tar:
+    with tarfile.open(OUT_ROOT / 'results.tar.gz', 'w:gz') as tar:
         tar.add(RESULTS, arcname='results')
         if REQ_DIR.exists():
             tar.add(REQ_DIR, arcname='results/requests')
 
 
-# 5. Run. Whatever fails after the evaluation starts, the harness output still reaches results.tar.gz.
-t_eval = time.time()
-try:
-    result = asyncio.run(RecordingEvaluator(eval_config).run())
-    eval_s = time.time() - t_eval
-    resolved = sum(1 for r in result.task_results if r.resolved)
-    log(f'resolved {resolved}/{len(result.task_results)} in {eval_s:.0f}s wall '
-        f'({eval_s / max(1, len(result.task_results)):.0f}s per task at concurrency {eval_config.concurrency})')
-    try:
-        render_requests()
-    except Exception as e:
-        log(f'render requests: {e}')
-    try:
-        write_run_meta(result, eval_s, resolved)
-    except Exception as e:
-        log(f'run_meta.json: {e!r}')
-finally:
+def stop_server() -> None:
     try:
         server.stop()
     except Exception as e:  # the kernel is ending anyway
         log(f'server stop: {e}')
-    # Written here so the model-call record survives an evaluation that raised.
+
+
+for session_index, run_cfg in enumerate(ENTRIES):
+    if SESSION:
+        label = run_cfg['label']
+        OUT_ROOT = WORKING / label
+        AGENT_DIR = OUT_ROOT / 'submission'
+        RESULTS = OUT_ROOT / 'results'
+        REQ_DIR = OUT_ROOT / 'requests'
+        task_ids = ENTRY_TASK_IDS[session_index]
+        # Nothing recorded for one entry may reach the next one's files.
+        AGENT_RUNS.clear()
+        LLM_CALLS.clear()
+        _seen_calls.clear()
+        _dump_at[:] = _DUMP_AT
+        ENTRY_START = time.time()
+        log(f'run {session_index + 1}/{len(ENTRIES)}: {label}; run config: {run_cfg}')
+    else:
+        task_ids = ENTRY_TASK_IDS[0]
+    # 4. Budgets.
+    timeout_seconds, max_tool_calls, max_time_minutes, max_turns = read_budgets(run_cfg, AGENT_DIR)
+    log(f'budgets: {timeout_seconds}s cmd, {max_tool_calls} calls, {max_time_minutes} min, {max_turns} turns')
+
+    limits, gen_constraints = build_submission_limits()
+    eval_config = EvalConfig(
+        tasks_path=DATA_DIR / 'tasks.jsonl',
+        snapshots_dir=DATA_DIR / 'snapshots',
+        results_dir=RESULTS,
+        submission_dir=AGENT_DIR,
+        models=models,
+        sandbox='subprocess',
+        timeout_seconds=timeout_seconds,
+        verification_timeout_seconds=300,
+        max_time_minutes=max_time_minutes,
+        max_tool_calls=max_tool_calls,
+        max_turns=max_turns,
+        task_ids=task_ids,
+        limits=limits,
+        generation_constraints=gen_constraints,
+        adapter_manifest=adapters,
+        context_cache_config=ContextCacheConfig(min_tokens=2048, ttl_seconds=1800, cache_intervals=10),
+        events_compaction_config=EventsCompactionConfig(compaction_interval=15, overlap_size=2,
+                                                        token_threshold=14336, event_retention_size=5),
+        graph_dir=str(DATA_DIR / 'graphs'),
+        embeddings_dir=str(DATA_DIR / 'embeddings'),
+        wheels_dir=DATA_DIR / 'wheels',
+        concurrency=int(run_cfg.get('concurrency', 1)),
+        display_mode='quiet',
+        verbose=False,
+    )
+
+    # 5. Run. Whatever fails after the evaluation starts, the harness output still reaches results.tar.gz.
+    t_eval = time.time()
     try:
-        RESULTS.mkdir(parents=True, exist_ok=True)
-        (RESULTS / 'llm_calls.json').write_text(json.dumps(LLM_CALLS, default=str))
+        result = asyncio.run(RecordingEvaluator(eval_config).run())
+        eval_s = time.time() - t_eval
+        resolved = sum(1 for r in result.task_results if r.resolved)
+        log(f'resolved {resolved}/{len(result.task_results)} in {eval_s:.0f}s wall '
+            f'({eval_s / max(1, len(result.task_results)):.0f}s per task at concurrency {eval_config.concurrency})')
+        try:
+            render_requests()
+        except Exception as e:
+            log(f'render requests: {e}')
+        try:
+            write_run_meta(result, eval_s, resolved)
+        except Exception as e:
+            log(f'run_meta.json: {e!r}')
     except Exception as e:
-        log(f'llm_calls.json: {e!r}')
-    try:
-        write_tarball()
-    except Exception as e:
-        log(f'results.tar.gz: {e!r}')
+        # One entry's harness failure must not cost the entries after it.
+        if not SESSION:
+            raise
+        log(f'{label}: evaluation failed: {e!r}')
+        try:
+            OUT_ROOT.mkdir(parents=True, exist_ok=True)
+            (OUT_ROOT / 'failure.json').write_text(json.dumps({'label': label, 'error': repr(e)}))
+        except Exception as e2:
+            log(f'failure.json: {e2!r}')
+    finally:
+        if not SESSION:
+            stop_server()
+        # Written here so the model-call record survives an evaluation that raised.
+        try:
+            RESULTS.mkdir(parents=True, exist_ok=True)
+            (RESULTS / 'llm_calls.json').write_text(json.dumps(LLM_CALLS, default=str))
+        except Exception as e:
+            log(f'llm_calls.json: {e!r}')
+        try:
+            write_tarball()
+        except Exception as e:
+            log(f'results.tar.gz: {e!r}')
+if SESSION:
+    stop_server()
 log('done')

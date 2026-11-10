@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -132,7 +133,7 @@ def run_args(tmp_path, force):
     return argparse.Namespace(
         label='lab', submission=str(sub), tasks=None, repo=None, limit=None, concurrency=1,
         max_time_minutes=None, max_tool_calls=None, max_turns=None, timeout_seconds=None,
-        timeout_hours=None, kernel='devobot-eval', force=force)
+        timeout_hours=None, kernel='devobot-eval', force=force, and_runs=None)
 
 
 def test_run_refused_makes_no_upload_or_push(monkeypatch, tmp_path):
@@ -279,3 +280,340 @@ def test_pull_warns_when_the_kernel_is_not_the_recorded_one(monkeypatch, runs, c
     assert calls[0][:3] == ('kernels', 'status', f'{ke.OWNER}/devobot-eval')
     ke.cmd_pull(pull_args(kernel='devobot-eval-b'))
     assert 'warning' not in capsys.readouterr().out
+
+
+MODEL = 'gemma-4-31b-it-qat-w4a16-ct'
+OTHER_MODEL = 'gemma-4-e4b-it-qat-w4a16-ct'
+
+
+def make_zip(tmp_path, name='b.zip', model=MODEL):
+    path = tmp_path / name
+    with zipfile.ZipFile(path, 'w') as zf:
+        zf.writestr('agent.yaml', f'name: coder\nmodel: {model}\ninstruction: hi\n')
+    return path
+
+
+def session_args(tmp_path, *specs, force=False):
+    args = run_args(tmp_path, force)
+    make_zip(tmp_path, 'submission.zip')
+    args.and_runs = list(specs)
+    return args
+
+
+def test_run_without_and_writes_the_single_run_json(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    ke.cmd_run(run_args(tmp_path, force=False))
+    literal = '{\n "label": "lab",\n "concurrency": 1,\n "task_ids": "all"\n}'
+    assert (tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text() == literal
+    assert (tmp_path / 'runs' / 'lab' / 'run.json').read_text() == literal
+    assert sorted(p.name for p in (tmp_path / 'runs' / 'lab' / 'upload').iterdir()) == [
+        'dataset-metadata.json', 'run.json', 'submission.zip']
+    assert not (tmp_path / 'runs' / 'lab' / 'session.json').exists()
+
+
+def test_run_with_and_writes_both_entries_and_zips(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    tasks = tmp_path / 'b-tasks.txt'
+    tasks.write_text('t1\nt2\n')
+    zip_b = make_zip(tmp_path)
+    ke.cmd_run(session_args(tmp_path, f'ref={zip_b},tasks={tasks},concurrency=2,max-time-minutes=30'))
+    upload = tmp_path / 'runs' / 'lab' / 'upload'
+    cfg = json.loads((upload / 'run.json').read_text())
+    assert cfg == {'label': 'lab', 'concurrency': 1, 'task_ids': 'all', 'runs': [
+        {'label': 'lab', 'submission': 'submission.zip'},
+        {'label': 'ref', 'submission': 'submission-ref.zip', 'task_ids': ['t1', 't2'], 'concurrency': 2,
+         'max_time_minutes': 30.0}]}
+    assert (upload / 'submission.zip').read_bytes() == (tmp_path / 'submission.zip').read_bytes()
+    assert (upload / 'submission-ref.zip').read_bytes() == zip_b.read_bytes()
+    assert [c[:2] for c in calls].count(('datasets', 'version')) == 1
+    assert [c[:2] for c in calls].count(('kernels', 'push')) == 1
+    for index, name in enumerate(['lab', 'ref']):
+        label_dir = tmp_path / 'runs' / name
+        assert (label_dir / 'kernel.txt').read_text() == 'devobot-eval'
+        assert (label_dir / 'pushed_at.txt').exists()
+        assert json.loads((label_dir / 'run.json').read_text()) == cfg
+        assert json.loads((label_dir / 'session.json').read_text()) == {
+            'kernel': 'devobot-eval', 'labels': ['lab', 'ref'], 'index': index}
+
+
+def test_and_entry_without_overrides_carries_only_label_and_zip(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    ke.cmd_run(session_args(tmp_path, f'submission={make_zip(tmp_path)}'))
+    cfg = json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())
+    assert cfg['runs'][1] == {'label': 'submission', 'submission': 'submission-submission.zip'}
+    assert (tmp_path / 'runs' / 'lab' / 'upload' / 'submission-submission.zip').exists()
+
+
+@pytest.mark.parametrize('spec', [
+    'nolabelzip', '=b.zip', 'ref=', 'bad/label=b.zip', 'ref=b.zip,tasks', 'ref=b.zip,colour=red',
+    'ref=b.zip,concurrency=two', 'ref=b.zip,tasks=missing.txt', 'ref=missing.zip', 'ref=b.zip,concurrency=1,concurrency=2',
+])
+def test_bad_and_syntax_is_refused_before_anything_happens(monkeypatch, tmp_path, spec):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    monkeypatch.chdir(tmp_path)
+    make_zip(tmp_path)
+    with pytest.raises(SystemExit):
+        ke.cmd_run(session_args(tmp_path, spec))
+    assert calls == []
+    assert not (tmp_path / 'runs').exists()
+
+
+@pytest.mark.parametrize('specs', [['lab=b.zip'], ['ref=b.zip', 'ref=b.zip']])
+def test_duplicate_label_is_refused_before_anything_happens(monkeypatch, tmp_path, specs):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    monkeypatch.chdir(tmp_path)
+    make_zip(tmp_path)
+    with pytest.raises(SystemExit, match='more than once'):
+        ke.cmd_run(session_args(tmp_path, *specs))
+    assert calls == []
+    assert not (tmp_path / 'runs').exists()
+
+
+def test_not_a_zip_is_refused_before_anything_happens(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    (tmp_path / 'plain.zip').write_text('not a zip')
+    with pytest.raises(SystemExit, match='not a zip'):
+        ke.cmd_run(session_args(tmp_path, f'ref={tmp_path / "plain.zip"}'))
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_first_zip_that_is_not_a_zip_is_refused_when_there_is_an_and(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = session_args(tmp_path, f'ref={make_zip(tmp_path)}')
+    (tmp_path / 'submission.zip').write_text('not a zip')
+    with pytest.raises(SystemExit, match='not a zip'):
+        ke.cmd_run(args)
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_zips_with_different_models_are_refused_before_anything_happens(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    with pytest.raises(SystemExit, match='different models'):
+        ke.cmd_run(session_args(tmp_path, f'ref={make_zip(tmp_path, model=OTHER_MODEL)}'))
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_zip_without_agent_yaml_is_refused_before_anything_happens(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    empty = tmp_path / 'empty.zip'
+    with zipfile.ZipFile(empty, 'w') as zf:
+        zf.writestr('notes.txt', 'x')
+    with pytest.raises(SystemExit, match='empty.zip'):
+        ke.cmd_run(session_args(tmp_path, f'ref={empty}'))
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_unsafe_first_label_is_refused_when_there_is_an_and(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = session_args(tmp_path, f'ref={make_zip(tmp_path)}')
+    args.label = 'bad label'
+    with pytest.raises(SystemExit, match='bad label'):
+        ke.cmd_run(args)
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_empty_tasks_file_in_an_and_is_refused(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    (tmp_path / 'none.txt').write_text('\n \n')
+    with pytest.raises(SystemExit, match='no task ids'):
+        ke.cmd_run(session_args(tmp_path, f'ref={make_zip(tmp_path)},tasks={tmp_path / "none.txt"}'))
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_and_label_with_output_is_refused_before_anything_happens(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    (tmp_path / 'runs' / 'ref' / 'output').mkdir(parents=True)
+    with pytest.raises(SystemExit, match='ref already has output'):
+        ke.cmd_run(session_args(tmp_path, f'ref={make_zip(tmp_path)}'))
+    assert calls == []
+    assert not (tmp_path / 'runs' / 'lab').exists()
+    ke.cmd_run(session_args(tmp_path, f'ref={make_zip(tmp_path)}', force=True))
+    assert ('kernels', 'push') in [c[:2] for c in calls]
+
+
+def test_busy_kernel_refuses_a_session(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, RUNNING))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    with pytest.raises(SystemExit, match='RUNNING'):
+        ke.cmd_run(session_args(tmp_path, f'ref={make_zip(tmp_path)}'))
+    assert [c[:2] for c in calls] == [('kernels', 'status')]
+    assert not (tmp_path / 'runs').exists()
+
+
+def test_failed_session_push_leaves_no_stale_session(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, push_fails=True))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    for name in ('lab', 'ref'):
+        (tmp_path / 'runs' / name).mkdir(parents=True)
+        (tmp_path / 'runs' / name / 'kernel.txt').write_text('old')
+        (tmp_path / 'runs' / name / 'session.json').write_text('{}')
+    with pytest.raises(subprocess.CalledProcessError):
+        ke.cmd_run(session_args(tmp_path, f'ref={make_zip(tmp_path)}'))
+    for name in ('lab', 'ref'):
+        assert not (tmp_path / 'runs' / name / 'kernel.txt').exists()
+        assert not (tmp_path / 'runs' / name / 'session.json').exists()
+
+
+def session_output(labels, log='devobot-eval.log', skip=()):
+    """What a two-run kernel downloads: a directory per label holding results.tar.gz, and the kernel log."""
+    def write(dest: Path) -> None:
+        for name in labels:
+            if name in skip:
+                continue
+            (dest / name).mkdir()
+            kernel_output(name)(dest / name)
+            (dest / name / log).unlink()
+        (dest / log).write_text('kernel log\n')
+    return write
+
+
+def start_session(runs: Path, labels=('lab', 'ref'), kernel='devobot-eval'):
+    for index, name in enumerate(labels):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / 'kernel.txt').write_text(kernel)
+        (runs / name / 'session.json').write_text(json.dumps({'kernel': kernel, 'labels': list(labels), 'index': index}))
+
+
+def test_pull_of_a_session_places_every_label(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE, output=session_output(['lab', 'ref'])))
+    ke.cmd_pull(pull_args())
+    assert [c[:2] for c in calls] == [('kernels', 'status'), ('kernels', 'output')]
+    for name in ('lab', 'ref'):
+        out = tmp_path / 'runs' / name / 'output'
+        assert json.loads((out / 'results' / 'run_meta.json').read_text())['label'] == name
+        assert (out / 'devobot-eval.log').is_file() and (out / 'results.tar.gz').is_file()
+        assert sorted(p.name for p in (tmp_path / 'runs' / name).iterdir()) == [
+            'kernel.txt', 'output', 'session.json']
+    text = capsys.readouterr().out
+    assert 'lab: resolved 1/1' in text and 'ref: resolved 1/1' in text
+
+
+def test_pull_of_a_session_from_the_second_label(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=session_output(['lab', 'ref'])))
+    ke.cmd_pull(argparse.Namespace(label='ref', kernel=None, force=False))
+    assert (tmp_path / 'runs' / 'lab' / 'output' / 'results' / 'run_meta.json').is_file()
+    assert (tmp_path / 'runs' / 'ref' / 'output' / 'results' / 'run_meta.json').is_file()
+
+
+def test_pull_of_a_session_keeps_an_existing_output_of_another_label(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    (tmp_path / 'runs' / 'ref' / 'output').mkdir()
+    (tmp_path / 'runs' / 'ref' / 'output' / 'mine.txt').write_text('keep')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=session_output(['lab', 'ref'])))
+    ke.cmd_pull(pull_args())
+    assert [p.name for p in (tmp_path / 'runs' / 'ref' / 'output').iterdir()] == ['mine.txt']
+    assert (tmp_path / 'runs' / 'lab' / 'output' / 'results' / 'run_meta.json').is_file()
+    assert 'ref: skipped, output/ already exists' in capsys.readouterr().out
+
+
+def test_pull_of_a_session_never_replaces_the_asked_label_without_force(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    for name in ('lab', 'ref'):
+        (tmp_path / 'runs' / name / 'output').mkdir()
+        (tmp_path / 'runs' / name / 'output' / 'mine.txt').write_text('keep')
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE, output=session_output(['lab', 'ref'])))
+    ke.cmd_pull(pull_args())
+    text = capsys.readouterr().out
+    assert 'lab: skipped, output/ already exists' in text and 'ref: skipped, output/ already exists' in text
+    assert ('kernels', 'output') not in [c[:2] for c in calls]
+    ke.cmd_pull(pull_args(force=True))
+    for name in ('lab', 'ref'):
+        assert (tmp_path / 'runs' / name / 'output' / 'results' / 'run_meta.json').is_file()
+
+
+def test_pull_of_a_session_skips_a_missing_label_and_places_the_rest(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=session_output(['lab', 'ref'], skip=['ref'])))
+    ke.cmd_pull(pull_args())
+    assert (tmp_path / 'runs' / 'lab' / 'output' / 'results' / 'run_meta.json').is_file()
+    assert not (tmp_path / 'runs' / 'ref' / 'output').exists()
+    assert 'ref: skipped, the download has no ref/' in capsys.readouterr().out
+
+
+def test_pull_of_a_session_refuses_when_the_asked_label_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=session_output(['lab', 'ref'], skip=['ref'])))
+    with pytest.raises(SystemExit, match='ref'):
+        ke.cmd_pull(argparse.Namespace(label='ref', kernel=None, force=False))
+    assert not (tmp_path / 'runs' / 'lab' / 'output').exists()
+    assert not (tmp_path / 'runs' / 'ref' / 'output').exists()
+    assert sorted(p.name for p in (tmp_path / 'runs' / 'lab').iterdir()) == ['kernel.txt', 'session.json']
+
+
+def wrong_label_output(dest: Path) -> None:
+    session_output(['lab', 'ref'])(dest)
+    (dest / 'ref' / 'results.tar.gz').unlink()
+    kernel_output('elsewhere')(dest / 'ref')
+
+
+def test_pull_of_a_session_skips_a_run_that_names_another_label(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=wrong_label_output))
+    ke.cmd_pull(pull_args())
+    assert (tmp_path / 'runs' / 'lab' / 'output').is_dir() and not (tmp_path / 'runs' / 'ref' / 'output').exists()
+    text = capsys.readouterr().out
+    assert 'ref: skipped' in text and 'elsewhere' in text
+
+
+def test_pull_of_a_session_refuses_the_asked_label_when_it_names_another(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=wrong_label_output))
+    with pytest.raises(SystemExit, match='elsewhere'):
+        ke.cmd_pull(argparse.Namespace(label='ref', kernel=None, force=False))
+    assert not (tmp_path / 'runs' / 'lab' / 'output').exists()
+
+
+def failed_entry_output(dest: Path) -> None:
+    """Entry ref raised: its directory holds failure.json and a partial results/, no run_meta.json."""
+    session_output(['lab', 'ref'], skip=['ref'])(dest)
+    (dest / 'ref' / 'results').mkdir(parents=True)
+    (dest / 'ref' / 'results' / 'llm_calls.json').write_text('[]')
+    (dest / 'ref' / 'failure.json').write_text(json.dumps({'label': 'ref', 'error': "RuntimeError('boom')"}))
+
+
+@pytest.mark.parametrize('asked', ['lab', 'ref'])
+def test_pull_of_a_session_with_a_failed_entry_needs_no_force(monkeypatch, tmp_path, capsys, asked):
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    start_session(tmp_path / 'runs')
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE, output=failed_entry_output))
+    ke.cmd_pull(argparse.Namespace(label=asked, kernel=None, force=False))
+    assert (tmp_path / 'runs' / 'lab' / 'output' / 'results' / 'run_meta.json').is_file()
+    failed = tmp_path / 'runs' / 'ref' / 'output' / 'results'
+    assert json.loads((failed / 'failure.json').read_text())['error'] == "RuntimeError('boom')"
+    assert not (failed / 'run_meta.json').exists()
+    assert "ref: the entry failed: RuntimeError('boom')" in capsys.readouterr().out
