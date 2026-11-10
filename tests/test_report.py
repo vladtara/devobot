@@ -288,7 +288,7 @@ def test_missing_optional_files(tmp_path):
     res = subprocess.run([sys.executable, str(REPORT_PY), str(run), '--tasks', str(tmp_path / 'absent.jsonl')],
                          capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
-    assert res.stdout.count('\n') == 1 and res.stdout.startswith('| ')
+    assert res.stdout.count('\n') == 2 and res.stdout.startswith('| ')
     rep = json.loads((run / 'report.json').read_text())
     assert (run / 'report.md').is_file()
     tasks = by_id(rep)
@@ -310,7 +310,7 @@ def test_cli_writes_reports_and_row(tmp_path):
     run = copy_run(tmp_path)
     res = run_cli(run)
     assert res.returncode == 0, res.stderr
-    cells = [c.strip() for c in res.stdout.strip().strip('|').split('|')]
+    cells = [c.strip() for c in res.stdout.splitlines()[0].strip('|').split('|')]
     assert len(cells) == 8
     assert cells[:2] == ['2026-11-10', 'fx-run'] and cells[5] == '3/9'
     assert json.loads((run / 'report.json').read_text())['run']['tasks'] == 9
@@ -335,7 +335,7 @@ def test_timing_meta_passes_harness_fields_through(tmp_path):
     timing = json.loads((run / 'timing_meta.json').read_text())
     for row in meta['per_task']:
         row['agent_s_source'] = 'harness'
-    assert {k: v for k, v in timing.items() if k not in HASH_KEYS} == meta
+    assert {k: v for k, v in timing.items() if k not in HASH_KEYS + ('health',)} == meta
     # The fixture run carries no output/submission directory.
     assert timing['submission_sha256'] is None and timing['config_sha256'] is None
     assert 'no submission directory' in timing['submission_sha256_reason']
@@ -367,7 +367,7 @@ def test_timing_meta_from_traces(tmp_path):
     assert (rep['fx_timecap']['truncated_calls'], rep['fx_timecap']['truncated_source']) == (1, 'trace')
     for before, after in zip(meta['per_task'], timing['per_task']):
         assert {k: v for k, v in after.items() if k not in ('agent_s', 'agent_s_source')} == before
-    assert {k: v for k, v in timing.items() if k not in ('per_task', 'budgets', 'pre_vllm_s') + HASH_KEYS} == \
+    assert {k: v for k, v in timing.items() if k not in ('per_task', 'budgets', 'pre_vllm_s', 'health') + HASH_KEYS} == \
         {k: v for k, v in meta.items() if k != 'per_task'}
     full, config = report.submission_hashes(output / 'submission')
     assert (timing['submission_sha256'], timing['config_sha256']) == (full, config)
@@ -964,3 +964,326 @@ def test_failed_commands_in_the_fixture(behaviour):
             assert t[f'failed_commands_{kind}'] == want.get(kind, 0), (t['id'], kind)
     assert behaviour['behaviour']['failed_commands']['total'] == 1
     assert behaviour['behaviour']['failed_commands_other']['total'] == 1
+
+
+def edit_meta(run: Path, **changes) -> None:
+    path = run / 'output' / 'results' / 'run_meta.json'
+    meta = json.loads(path.read_text())
+    for key, value in changes.items():
+        if value is None:
+            meta.pop(key, None)
+        else:
+            meta[key] = value
+    path.write_text(json.dumps(meta))
+
+
+def edit_result(run: Path, task_id: str, **fields) -> None:
+    path = run / 'output' / 'results' / 'task_results.jsonl'
+    lines = []
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        if row['instance_id'] == task_id:
+            row.update(fields)
+        lines.append(json.dumps(row))
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def healthy_run(tmp_path: Path) -> Path:
+    """The fixture without its two infrastructure failures (fx_zero, fx_setup) and with nothing resolved or missing."""
+    run = copy_run(tmp_path)
+    for task_id in ('fx_zero', 'fx_setup'):
+        drop_task(run, task_id)
+    meta = json.loads((run / 'output' / 'results' / 'run_meta.json').read_text())
+    edit_meta(run, run_cfg={**meta['run_cfg'], 'task_ids': [r['id'] for r in meta['per_task']]})
+    return run
+
+
+def checks_of(run: Path) -> dict:
+    return report.build_report(run, TASKS, CAPS)['health']['checks']
+
+
+def test_fixture_run_is_unhealthy(full):
+    health = full['health']
+    assert health['verdict'] == 'unhealthy'
+    assert health['reasons'] == ['harness_error: fx_zero, fx_setup', 'no_model_call: fx_zero, fx_setup',
+                                 'llm_error: fx_zero']
+    got = {name: (c['status'], c['count'], c['tasks']) for name, c in health['checks'].items()}
+    assert got == {'run_complete': ('ok', 0, []), 'missing_tasks': ('ok', 0, []), 'harness_error': ('failed', 2, ['fx_zero', 'fx_setup']),
+                   'no_model_call': ('failed', 2, ['fx_zero', 'fx_setup']), 'record_error': ('ok', 0, []),
+                   'llm_error': ('failed', 1, ['fx_zero']), 'verification_error': ('ok', 0, []),
+                   'server_start': ('ok', 0, [])}
+    assert all(c['note'] for c in health['checks'].values())
+
+
+def test_zero_resolved_without_errors_is_healthy(tmp_path):
+    run = healthy_run(tmp_path)
+    for task_id in ('fx_submit', 'fx_nudge', 'fx_late'):
+        edit_task(run, task_id, resolved=False)
+    health = report.build_report(run, TASKS, CAPS)['health']
+    assert report.build_report(run, TASKS, CAPS)['run']['resolved'] == 0
+    assert health['verdict'] == 'healthy' and health['reasons'] == []
+    assert {c['status'] for c in health['checks'].values()} == {'ok'}
+
+
+def test_missing_task_is_named(tmp_path):
+    run = healthy_run(tmp_path)
+    cfg = json.loads((run / 'output' / 'results' / 'run_meta.json').read_text())['run_cfg']
+    edit_meta(run, run_cfg={**cfg, 'task_ids': cfg['task_ids'] + ['fx_ghost']})
+    health = report.build_report(run, TASKS, CAPS)['health']
+    assert health['checks']['missing_tasks']['tasks'] == ['fx_ghost']
+    assert health['checks']['missing_tasks']['status'] == 'failed' and health['verdict'] == 'unhealthy'
+
+
+def test_harness_exception_in_a_row_is_a_harness_error(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_task(run, 'fx_submit', raised='RuntimeError')
+    checks = checks_of(run)
+    assert checks['harness_error']['tasks'] == ['fx_submit'] and checks['harness_error']['status'] == 'failed'
+    assert checks['llm_error']['status'] == 'ok'
+
+
+def test_task_without_a_model_call_is_named(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_result(run, 'fx_late', total_llm_calls=0)
+    checks = checks_of(run)
+    assert checks['no_model_call']['tasks'] == ['fx_late'] and checks['no_model_call']['status'] == 'failed'
+    assert checks['harness_error']['status'] == 'ok'
+
+
+def test_failed_eval_record_is_named(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_task(run, 'fx_nudge', record_error="AttributeError('x')")
+    checks = checks_of(run)
+    assert checks['record_error']['tasks'] == ['fx_nudge'] and checks['record_error']['status'] == 'failed'
+
+
+def test_server_error_ending_is_an_llm_error_but_overflow_is_not(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_task(run, 'fx_late', agent_error='Sandbox execution error: litellm.InternalServerError: boom')
+    checks = checks_of(run)
+    assert checks['llm_error']['tasks'] == ['fx_late'] and checks['harness_error']['tasks'] == ['fx_late']
+    assert 'fx_overflow' not in checks['llm_error']['tasks'] + checks['harness_error']['tasks']
+
+
+def test_verification_that_could_not_run_is_told_from_tests_that_failed(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_result(run, 'fx_toolcap', error='Failed to apply test_patch: patch does not apply', test_exit_code=-1,
+                agent_patch_size=0)
+    edit_result(run, 'fx_nudge', error='Failed to apply agent patch: corrupt patch', test_exit_code=1)
+    edit_result(run, 'fx_late', error='Evaluation error: docker went away', test_exit_code=-1)
+    checks = checks_of(run)
+    assert checks['verification_error']['tasks'] == ['fx_toolcap', 'fx_late']
+    assert checks['verification_error']['status'] == 'failed'
+
+
+def test_missing_vllm_startup_fails_server_start(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_meta(run, vllm_startup_s=None)
+    health = report.build_report(run, TASKS, CAPS)['health']
+    check = health['checks']['server_start']
+    assert (check['status'], check['count'], check['tasks']) == ('failed', 1, [])
+    assert health['reasons'] == ['server_start: vllm_startup_s not recorded in run_meta.json']
+
+
+def test_checks_the_data_cannot_decide_are_unknown(tmp_path):
+    run = healthy_run(tmp_path)
+    cfg = json.loads((run / 'output' / 'results' / 'run_meta.json').read_text())['run_cfg']
+    cfg.pop('task_ids')
+    edit_meta(run, run_cfg=cfg)
+    health = report.build_report(run, TASKS, CAPS)['health']
+    check = health['checks']['missing_tasks']
+    assert (check['status'], check['count'], check['tasks']) == ('unknown', None, []) and 'task_ids' in check['note']
+    assert health['verdict'] == 'healthy'
+    assert report.health_line(health) == 'Health: healthy (1 check unknown)'
+
+
+def test_run_without_run_meta_did_not_finish(tmp_path):
+    run = tmp_path / 'bare'
+    (run / 'output' / 'results').mkdir(parents=True)
+    shutil.copy(RUN / 'output' / 'results' / 'task_results.jsonl', run / 'output' / 'results')
+    health = report.build_report(run, TASKS, CAPS)['health']
+    checks = health['checks']
+    assert checks['run_complete']['status'] == 'failed' and 'eval.py:588' in checks['run_complete']['note']
+    assert 'run did not finish: no run_meta.json' in health['reasons']
+    assert health['verdict'] == 'unhealthy'
+    for name in ('missing_tasks', 'record_error', 'server_start'):
+        assert checks[name]['status'] == 'unknown' and checks[name]['note'], name
+
+
+def test_finished_run_is_complete(tmp_path):
+    assert checks_of(healthy_run(tmp_path))['run_complete']['status'] == 'ok'
+
+
+def test_health_line_forms():
+    ok = {'verdict': 'healthy', 'reasons': [], 'checks': {'a': {'status': 'ok'}, 'b': {'status': 'unknown'},
+                                                         'c': {'status': 'unknown'}}}
+    assert report.health_line(ok) == 'Health: healthy (2 checks unknown)'
+    assert report.health_line({'verdict': 'healthy', 'reasons': [], 'checks': {}}) == 'Health: healthy'
+    bad = {'verdict': 'unhealthy', 'reasons': ['x: t1', 'y: t2'], 'checks': {}}
+    assert report.health_line(bad) == 'Health: unhealthy (x: t1; y: t2)'
+
+
+def test_report_md_and_stdout_carry_the_health_line(tmp_path):
+    run = copy_run(tmp_path)
+    res = run_cli(run)
+    assert res.returncode == 0, res.stderr
+    health = json.loads((run / 'report.json').read_text())['health']
+    line = report.health_line(health)
+    md = (run / 'report.md').read_text().splitlines()
+    assert md[0].startswith('# Run report') and md[2] == line and line.startswith('Health: unhealthy (')
+    assert res.stdout.splitlines()[1] == line
+
+
+def test_healthy_run_prints_a_healthy_line_and_keeps_the_exit_code(tmp_path):
+    run = healthy_run(tmp_path)
+    res = run_cli(run)
+    assert res.returncode == 0 and res.stdout.splitlines()[1] == 'Health: healthy'
+
+
+def test_timing_meta_carries_the_health_object(tmp_path):
+    run = copy_run(tmp_path)
+    assert run_cli(run).returncode == 0
+    rep = json.loads((run / 'report.json').read_text())
+    timing = json.loads((run / 'timing_meta.json').read_text())
+    assert timing['health'] == rep['health'] and timing['health']['verdict'] == 'unhealthy'
+
+
+def compare_pair(tmp_path: Path, sick: bool) -> tuple[dict, str]:
+    ref, this = healthy_run(tmp_path / 'ref'), healthy_run(tmp_path / 'this')
+    if sick:
+        edit_task(this, 'fx_late', raised='RuntimeError')
+    cmp = report.compare_reports(report.build_report(this, TASKS, CAPS), report.build_report(ref, TASKS, CAPS))
+    return cmp, report.render_compare(cmp)
+
+
+def test_compare_with_an_unhealthy_run_is_not_valid(tmp_path):
+    cmp, text = compare_pair(tmp_path, sick=True)
+    assert cmp['valid'] is False
+    assert cmp['health']['this']['verdict'] == 'unhealthy' and cmp['health']['reference']['verdict'] == 'healthy'
+    first = text.splitlines()[0]
+    assert first == f'Comparison not valid for a decision: this run {cmp["this"]} is unhealthy (harness_error: fx_late).'
+    assert 'Shared tasks: 7' in text
+
+
+def test_compare_of_two_healthy_runs_is_valid(tmp_path):
+    cmp, text = compare_pair(tmp_path, sick=False)
+    assert cmp['valid'] is True and cmp['health']['this']['verdict'] == 'healthy'
+    assert text.startswith('# Comparison')
+
+
+def test_compare_names_both_runs_when_both_are_unhealthy(pair):
+    ref, this = pair
+    text = report.render_compare(report.compare_reports(report.build_report(this, TASKS, CAPS),
+                                                        report.build_report(ref, TASKS, CAPS)))
+    first = text.splitlines()[0]
+    assert first.count('is unhealthy') == 2 and first.startswith('Comparison not valid for a decision: this run')
+
+
+@pytest.mark.parametrize('error_class', ['InternalServerError', 'APIError', 'ServiceUnavailableError',
+                                         'BadGatewayError', 'GatewayTimeoutError', 'RateLimitError',
+                                         'APIConnectionError', 'OverloadedError', 'OpenAIError', 'Timeout'])
+def test_every_server_side_class_is_an_llm_error(tmp_path, error_class):
+    run = healthy_run(tmp_path)
+    edit_task(run, 'fx_late', agent_error=f'Sandbox execution error: litellm.{error_class}: down')
+    checks = checks_of(run)
+    assert checks['llm_error']['tasks'] == ['fx_late'] and checks['llm_error']['status'] == 'failed'
+
+
+@pytest.mark.parametrize('error_class', ['BadRequestError', 'UnprocessableEntityError', 'NotFoundError',
+                                         'AuthenticationError', 'PermissionDeniedError',
+                                         'ContentPolicyViolationError', 'UnsupportedParamsError'])
+def test_request_side_errors_do_not_make_a_run_unhealthy(tmp_path, error_class):
+    run = healthy_run(tmp_path)
+    edit_task(run, 'fx_late', agent_error=f'Sandbox execution error: litellm.{error_class}: rejected')
+    health = report.build_report(run, TASKS, CAPS)['health']
+    assert health['verdict'] == 'healthy'
+    for name in ('harness_error', 'llm_error'):
+        assert health['checks'][name]['status'] == 'ok' and health['checks'][name]['tasks'] == []
+    assert f'fx_late ({error_class})' in health['checks']['harness_error']['note']
+
+
+def test_context_overflow_is_listed_as_request_side(tmp_path):
+    health = report.build_report(healthy_run(tmp_path), TASKS, CAPS)['health']
+    assert 'fx_overflow (context_overflow)' in health['checks']['harness_error']['note']
+
+
+@pytest.mark.parametrize('error', ['Missing test specification (empty test_patch)', 'Evaluation error: gone',
+                                   'Snapshot file not found: x or .tgz'])
+def test_every_verification_prefix_fails_the_check(tmp_path, error):
+    run = healthy_run(tmp_path)
+    edit_result(run, 'fx_toolcap', error=error, test_exit_code=-1)
+    checks = checks_of(run)
+    assert checks['verification_error']['tasks'] == ['fx_toolcap']
+
+
+def test_test_patch_failure_counts_only_without_an_agent_patch(tmp_path):
+    run = healthy_run(tmp_path)
+    error = 'Failed to apply test_patch: conflict'
+    edit_result(run, 'fx_toolcap', error=error, test_exit_code=-1, agent_patch_size=0)
+    edit_result(run, 'fx_late', error=error, test_exit_code=-1, agent_patch_size=120)
+    check = checks_of(run)['verification_error']
+    assert check['tasks'] == ['fx_toolcap'] and check['status'] == 'failed'
+    assert 'fx_late' in check['note'] and 'fx_toolcap' not in check['note']
+    edit_result(run, 'fx_toolcap', agent_patch_size=5)
+    check = checks_of(run)['verification_error']
+    assert check['status'] == 'ok' and 'fx_late' in check['note'] and 'fx_toolcap' in check['note']
+
+
+def lose_session_end(run: Path, task_id: str) -> None:
+    """An unresolved task whose session end the data does not tell: no agent_error record and no trace."""
+    edit_task(run, task_id, resolved=False)
+    path = run / 'output' / 'results' / 'run_meta.json'
+    meta = json.loads(path.read_text())
+    for row in meta['per_task']:
+        if row['id'] == task_id:
+            row.pop('agent_error')
+    path.write_text(json.dumps(meta))
+    (run / 'output' / 'results' / 'traces' / f'trace_{task_id}.json').unlink()
+
+
+def test_unknown_session_end_leaves_error_checks_unknown(tmp_path):
+    run = healthy_run(tmp_path)
+    lose_session_end(run, 'fx_late')
+    health = report.build_report(run, TASKS, CAPS)['health']
+    assert by_id(report.build_report(run, TASKS, CAPS))['fx_late']['end'] is None
+    for name in ('harness_error', 'llm_error'):
+        assert health['checks'][name]['status'] == 'unknown', name
+    assert health['verdict'] == 'healthy'
+    assert report.health_line(health) == 'Health: healthy (2 checks unknown)'
+
+
+def test_run_without_the_agent_hook_leaves_llm_error_unknown(tmp_path):
+    run = healthy_run(tmp_path)
+    edit_meta(run, recording={'agent_hook': False, 'llm_tap': False, 'strip_hook': True})
+    check = checks_of(run)['llm_error']
+    assert check['status'] == 'unknown' and 'agent hook' in check['note']
+
+
+def test_compare_with_only_the_reference_unhealthy_is_not_valid(tmp_path):
+    ref, this = healthy_run(tmp_path / 'ref'), healthy_run(tmp_path / 'this')
+    edit_task(ref, 'fx_late', raised='RuntimeError')
+    cmp = report.compare_reports(report.build_report(this, TASKS, CAPS), report.build_report(ref, TASKS, CAPS))
+    assert cmp['valid'] is False
+    first = report.render_compare(cmp).splitlines()[0]
+    assert f'the reference {cmp["reference"]} is unhealthy' in first and 'this run' not in first
+
+
+def test_compare_without_shared_tasks_is_not_valid(tmp_path):
+    ref, this = healthy_run(tmp_path / 'ref'), healthy_run(tmp_path / 'this')
+    ids = json.loads((this / 'output' / 'results' / 'run_meta.json').read_text())['per_task']
+    for row in ids[:4]:
+        drop_task(ref, row['id'])
+    for row in ids[4:]:
+        drop_task(this, row['id'])
+    for run, kept in ((ref, ids[4:]), (this, ids[:4])):
+        edit_meta(run, run_cfg={**json.loads((run / 'output' / 'results' / 'run_meta.json').read_text())['run_cfg'],
+                                'task_ids': [r['id'] for r in kept]})
+    cmp = report.compare_reports(report.build_report(this, TASKS, CAPS), report.build_report(ref, TASKS, CAPS))
+    assert cmp['health']['this']['verdict'] == cmp['health']['reference']['verdict'] == 'healthy'
+    assert cmp['shared'] == cmp['shared_tasks'] == 0 and cmp['valid'] is False
+    assert 'share no task' in report.render_compare(cmp).splitlines()[0]
+
+
+def test_partial_overlap_stays_valid(tmp_path):
+    cmp, text = compare_pair(tmp_path, sick=False)
+    assert cmp['shared_tasks'] == 7 and cmp['valid'] is True and text.startswith('# Comparison')

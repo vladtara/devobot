@@ -13,6 +13,11 @@ Prints one row for .docs/log/experiments.md.
 With --compare OTHER_RUN_DIR it also prints and writes RUN_DIR/compare.md and compare.json: the tasks both runs
 share, side by side, OTHER_RUN_DIR being the reference.
 
+Health is separate from score: the report states whether the run's infrastructure worked. Not health: the resolve
+count, empty patches, malformed model tool calls, a command that timed out in a session, and sessions ended by the
+time, tool-call or turn cap. These are behaviour of the config and stay in a comparison. Known gap: a server stall
+that only ends sessions at the time cap has no check.
+
 A class the run did not record is null with the reason, never 0. Harness facts cite
 the installed source under .venv/lib/python3.12/site-packages/.
 
@@ -103,6 +108,39 @@ SUMMARY_LINE = re.compile(r'(?:\d+ (?:passed|failed|errors?|skipped|deselected|x
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 GIT_HEADER = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$')
 VLLM_UP = re.compile(r'^\[\s*(\d+)s\] vLLM up at .* after (\d+)s')
+
+# Errors the harness retries (adk_eval_core/plugins/retry_plugin.py:80-90) plus litellm's timeout; a session that ends
+# on one of them lost a model call to the server or the transport. ContextWindowExceededError is the config's prompt
+# size and not among them.
+LLM_ERROR_CLASSES = {'InternalServerError', 'APIError', 'ServiceUnavailableError', 'BadGatewayError',
+                     'GatewayTimeoutError', 'RateLimitError', 'APIConnectionError', 'OverloadedError', 'OpenAIError',
+                     'Timeout'}
+# Errors a rejected request caused, so the config and not the infrastructure: litellm exceptions with HTTP 400, 401, 403,
+# 404 or 422 (litellm/exceptions.py:132-143, 182-193, 225-237, 320-331, 408-419, 551-560, 678-690, 1026-1038).
+# context_overflow is how error_class words ContextWindowExceededError.
+REQUEST_ERROR_CLASSES = {'BadRequestError', 'UnprocessableEntityError', 'NotFoundError', 'AuthenticationError',
+                         'PermissionDeniedError', 'ContentPolicyViolationError', 'UnsupportedParamsError',
+                         'context_overflow'}
+# Result errors where the tests never ran: swegemma/harness/verification.py:379, 595, 715 and evaluate.py:281. A failed
+# agent patch (verification.py:474) and a pytest run that failed or hung are results of the patch, not of the harness.
+VERIFICATION_ERRORS = ('Missing test specification', 'Failed to apply test_patch', 'Evaluation error:',
+                       'Snapshot file not found')
+HEALTH_CHECKS = {
+    'missing_tasks': 'a task id in run_cfg.task_ids has no result row',
+    'run_complete': 'run_meta.json exists; eval.py writes it only when the run ends (eval.py:588)',
+    'harness_error': 'the session ended in an error that the request did not cause (request-side errors are listed '
+                     'in the note and do not fail the check)',
+    'no_model_call': 'the task made no model call or its agent loop never started',
+    'record_error': 'eval.py failed to record the task (run_meta.json record_error)',
+    'llm_error': 'the session ended on a model call that failed at the server or transport level; the eval.py tap '
+                 'logs successful calls only (eval.py:307-312) and the harness retries up to 5 times '
+                 '(retry_plugin.py:35), so a failure that a retry recovered leaves no trace',
+    'verification_error': 'verification could not run: the result error is one of the harness setup errors; a '
+                          'test_patch that failed to apply counts only when the task has no agent patch',
+    'server_start': 'run_meta.json records vllm_startup_s (eval.py:517)',
+}
+RUN_LEVEL_REASONS = {'run_complete': 'run did not finish: no run_meta.json',
+                     'server_start': 'server_start: vllm_startup_s not recorded in run_meta.json'}
 
 SOURCES = {
     'resolved': 'harness: task_results.jsonl',
@@ -1212,6 +1250,85 @@ def cap_curve(tasks: list[dict], caps: list[float], run_cap: float | None) -> li
     return rows
 
 
+def id_list(ids: list[str], limit: int = 3) -> str:
+    return ', '.join(ids[:limit]) + (f' and {len(ids) - limit} more' if len(ids) > limit else '')
+
+
+def health_check(name: str, ids: list[str], unknown: str | None = None, run_level: bool = False,
+                 listed: str = '') -> dict:
+    """One check: failed when it fired, else unknown when the data cannot decide, else ok.
+
+    A run-level check has no task to name, so `run_level` with ids stands for one firing. `listed` is text for the
+    note about tasks that were looked at and do not fail the check.
+    """
+    fired = len(ids) if not run_level else int(bool(ids))
+    note = HEALTH_CHECKS[name] + (f'; {listed}' if listed else '')
+    if fired:
+        return {'count': fired, 'tasks': [] if run_level else ids, 'status': 'failed', 'note': note}
+    if unknown:
+        return {'count': None, 'tasks': [], 'status': 'unknown', 'note': unknown + (f'; {listed}' if listed else '')}
+    return {'count': 0, 'tasks': [], 'status': 'ok', 'note': note}
+
+
+def named(items: list[str], what: str) -> str:
+    return f'{what}: {", ".join(items)}' if items else ''
+
+
+def run_health(meta: dict | None, rows: list[dict], tasks: list[dict], recording: dict) -> dict:
+    """Whether the run's infrastructure worked, apart from its score. A failed check makes the run unhealthy."""
+    def ids(test) -> list[str]:
+        return [t['id'] for t in tasks if test(t)]
+
+    # An unresolved task keeps its error in the result row (verification.py:697), so only it can have an unknown end.
+    undecided = 'a task that did not resolve has no known session end' if any(
+        t['end'] is None and not t['resolved'] for t in tasks) else None
+    no_meta = 'no run_meta.json'
+    requested = ((meta or {}).get('run_cfg') or {}).get('task_ids')
+    have = {r['id'] for r in rows}
+    per_task = (meta or {}).get('per_task')
+    no_calls = 'a result row has no total_llm_calls' if any(r['model_calls'] is None for r in rows) else None
+    # Without the agent hook the end comes from the result error text alone, and the tap is the only call record.
+    no_hook = None if recording.get('agent_hook') else 'the run has no eval.py agent hook, so model-call failures are ' \
+        'known only from result error text'
+    request_side = [f'{t["id"]} ({t["error_class"]})' for t in tasks
+                    if t['end'] == 'error' and t['error_class'] in REQUEST_ERROR_CLASSES]
+    patch_size = {r['id']: r.get('patch_chars') for r in rows}
+    test_patch = [r['id'] for r in rows if str(r['error'] or '').startswith('Failed to apply test_patch')]
+    # The agent can cause a test_patch conflict by editing a file the test patch touches, unless it made no patch.
+    own = [i for i in test_patch if patch_size[i] == 0]
+    verification = [r['id'] for r in rows if str(r['error'] or '').startswith(VERIFICATION_ERRORS)
+                    and r['id'] not in test_patch] + own
+    checks = {
+        'run_complete': health_check('run_complete', ['run_meta.json'] if meta is None else [], run_level=True),
+        'missing_tasks': health_check(
+            'missing_tasks', [i for i in requested if i not in have] if isinstance(requested, list) else [],
+            None if isinstance(requested, list) else 'run_cfg.task_ids is not in run_meta.json'),
+        'harness_error': health_check(
+            'harness_error', ids(lambda t: t['end'] == 'error' and t['error_class'] not in REQUEST_ERROR_CLASSES),
+            undecided, listed=named(request_side, 'request-side')),
+        'no_model_call': health_check('no_model_call', ids(lambda t: t['zero_model_calls']), no_calls),
+        'record_error': health_check('record_error', [r['id'] for r in per_task or [] if 'record_error' in r],
+                                     None if isinstance(per_task, list) else no_meta),
+        'llm_error': health_check('llm_error', ids(lambda t: t['end'] == 'error' and t['error_class'] in LLM_ERROR_CLASSES),
+                                  undecided or no_hook, listed=named(request_side, 'request-side')),
+        'verification_error': health_check(
+            'verification_error', sorted(verification, key=[r['id'] for r in rows].index),
+            listed=named([i for i in test_patch if i not in own], 'test_patch conflicts with an agent patch')),
+        'server_start': health_check('server_start', ['vllm_startup_s'] if meta and meta.get('vllm_startup_s') is None
+                                     else [], no_meta if meta is None else None, run_level=True),
+    }
+    failed = {name: c for name, c in checks.items() if c['status'] == 'failed'}
+    reasons = [f'{name}: {id_list(c["tasks"])}' if c['tasks'] else RUN_LEVEL_REASONS[name] for name, c in failed.items()]
+    return {'verdict': 'unhealthy' if failed else 'healthy', 'reasons': reasons, 'checks': checks}
+
+
+def health_line(health: dict) -> str:
+    if health['verdict'] == 'unhealthy':
+        return f'Health: unhealthy ({"; ".join(health["reasons"])})'
+    unknown = sum(1 for c in health['checks'].values() if c['status'] == 'unknown')
+    return 'Health: healthy' + (f' ({unknown} check{"" if unknown == 1 else "s"} unknown)' if unknown else '')
+
+
 def build_report(run_dir: Path, tasks_path: Path | None, caps: list[float]) -> dict:
     results = locate(run_dir)
     if results is None:
@@ -1268,6 +1385,7 @@ def build_report(run_dir: Path, tasks_path: Path | None, caps: list[float]) -> d
                 'recording': recording, 'max_output_tokens': max_output, 'thinking_budget': thinking[0],
                 'call_attribution': method, **attribution,
                 'tasks_file': str(tasks_path) if gold is not None else None},
+        'health': run_health(meta, rows, tasks, recording),
         'tasks': tasks,
         'classes': classes(tasks),
         'totals': totals(tasks),
@@ -1325,6 +1443,7 @@ def timing_meta(meta: dict, report: dict, submission: Path) -> dict:
         else:
             row['agent_s'], row['agent_s_source'] = timing_agent_s(t, row, cap_s)
     out['budgets'] = report['run']['budgets']
+    out['health'] = report['health']
     if report['run']['pre_vllm_s'] is not None:
         out['pre_vllm_s'] = report['run']['pre_vllm_s']
     if submission.is_dir():
@@ -1348,6 +1467,7 @@ def fmt(value, digits: int = 1) -> str:
 def render_md(rep: dict) -> str:
     run, cls = rep['run'], rep['classes']
     lines = [f'# Run report: {run["label"]}', '',
+             health_line(rep['health']), '',
              f'Model {run["model"] or "unknown"}; {run["tasks"]} tasks, {run["resolved"]} resolved. '
              f'Results: `{run["results_dir"]}`.',
              f'Budgets: {run["budgets"]} ({run["budgets_source"] or "not found"}). '
@@ -1498,7 +1618,10 @@ def compare_reports(rep: dict, ref: dict) -> dict:
                           for k, cap in zip(('reference', 'this run'), caps))
         warnings.append(f'the runs were taken at different time caps ({taken}), so time-cap ends and agent seconds '
                         'are not comparable')
+    healths = {'reference': ref['health'], 'this': rep['health']}
     return {'this': rep['run']['label'], 'reference': ref['run']['label'], 'shared': len(shared),
+            'shared_tasks': len(shared),
+            'valid': bool(shared) and all(h['verdict'] == 'healthy' for h in healths.values()), 'health': healths,
             'only_this': [i for i in mine if i not in theirs], 'only_reference': [i for i in theirs if i not in mine],
             'budgets': {k: {'budgets': run['budgets'], 'source': run['budgets_source']} for k, run in runs.items()},
             'call_attribution': {k: run['call_attribution'] for k, run in runs.items()}, 'warnings': warnings,
@@ -1513,7 +1636,12 @@ def names(ids: list[str]) -> str:
 
 def render_compare(cmp: dict) -> str:
     budgets, calls = cmp['budgets'], cmp['call_attribution']
-    lines = [f'# Comparison: {cmp["this"]} against reference {cmp["reference"]}', '',
+    sick = [f'{who} {cmp[key]} is unhealthy ({"; ".join(cmp["health"][key]["reasons"])})'
+            for who, key in (('this run', 'this'), ('the reference', 'reference'))
+            if cmp['health'][key]['verdict'] == 'unhealthy']
+    problems = sick + ([] if cmp['shared_tasks'] else ['the runs share no task'])
+    lines = [f'Comparison not valid for a decision: {"; ".join(problems)}.', ''] if problems else []
+    lines += [f'# Comparison: {cmp["this"]} against reference {cmp["reference"]}', '',
              f'Shared tasks: {cmp["shared"]}. Only in this run: {names(cmp["only_this"])}. '
              f'Only in the reference: {names(cmp["only_reference"])}.',
              f'Budgets: reference {budgets["reference"]["budgets"]} ({budgets["reference"]["source"] or "not found"}); '
@@ -1599,6 +1727,7 @@ def main(argv: list[str] | None = None) -> int:
         (run_dir / 'timing_meta.json').write_text(
             json.dumps(timing_meta(meta, rep, results.parent / 'submission'), indent=1) + '\n')
     print(experiments_row(rep, run_date(run_dir, results)))
+    print(health_line(rep['health']))
     if ref is not None:
         cmp = compare_reports(rep, ref)
         (run_dir / 'compare.json').write_text(json.dumps(cmp, indent=1) + '\n')
