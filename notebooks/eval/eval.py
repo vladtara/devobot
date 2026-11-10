@@ -1,0 +1,606 @@
+"""Kaggle runner: evaluate a submission zip on competition dev tasks with the official harness.
+
+Inputs (attached to the kernel):
+  competition data   /kaggle/input/competitions/gemma-4-developer-agent
+  wheelhouse         /kaggle/input/datasets/metric/gemma-4-developer-agent-wheelhouse
+  model weights      /kaggle/input/models/google/gemma-4/other/<model>/2
+  run dataset        /kaggle/input/datasets/<owner>/devobot-runs  (submission.zip + run.json)
+
+run.json keys: task_ids (list) or repos (list) or "all", concurrency, label,
+optional overrides max_time_minutes, max_tool_calls, max_turns, timeout_seconds.
+Outputs land in /kaggle/working/results and a results.tar.gz for easy download.
+"""
+
+import asyncio
+import contextvars
+import glob
+import importlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+
+T_START = time.time()
+
+os.environ['TRANSFORMERS_NO_TF'] = '1'
+os.environ['TRANSFORMERS_NO_FLAX'] = '1'
+os.environ['TRANSFORMERS_OFFLINE'] = '1'
+os.environ['HF_HUB_OFFLINE'] = '1'
+os.environ['VLLM_NO_USAGE_STATS'] = '1'
+os.environ['VLLM_WORKER_MULTIPROC_METHOD'] = 'spawn'
+os.environ['VLLM_ENGINE_READY_TIMEOUT_S'] = '1200'
+os.environ['VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS'] = '1'
+os.environ['NCCL_DEBUG'] = 'WARN'
+os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] = 'True'
+os.environ['LITELLM_TELEMETRY'] = 'False'
+os.environ['LITELLM_LOG'] = 'WARNING'
+os.environ['OPENAI_API_KEY'] = os.environ.get('OPENAI_API_KEY', 'EMPTY')
+os.environ['LOCAL_API_KEY'] = os.environ.get('LOCAL_API_KEY', 'EMPTY')
+os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+os.environ['OTEL_SDK_DISABLED'] = 'true'
+os.environ['OTEL_PYTHON_DISABLED'] = 'true'
+
+for name in ('LiteLLM', 'LiteLLM Router', 'LiteLLM Proxy', 'litellm', 'httpx', 'httpcore',
+             'openai', 'urllib3', 'opentelemetry', 'opentelemetry.context'):
+    lg = logging.getLogger(name)
+    lg.setLevel(logging.WARNING)
+    if 'litellm' in name.lower():
+        lg.propagate = False
+        lg.handlers.clear()
+
+WHEELHOUSE_DIR = Path('/kaggle/input/datasets/metric/gemma-4-developer-agent-wheelhouse')
+DATA_DIR = Path('/kaggle/input/competitions/gemma-4-developer-agent')
+WORKING = Path('/kaggle/working')
+RUN_DIRS = sorted(Path('/kaggle/input/datasets').glob('*/devobot-runs'))
+assert RUN_DIRS, 'run dataset devobot-runs is not attached'
+RUN_DIR = RUN_DIRS[0]
+
+
+def log(msg: str) -> None:
+    print(f'[{time.time() - T_START:7.0f}s] {msg}', flush=True)
+
+
+# The wheelhouse is built for CPython 3.12. A kernel that lost the starter's image pin
+# runs a newer Python and would only fail later, inside pip.
+assert sys.version_info[:2] == (3, 12), (
+    f'kernel runs Python {sys.version.split()[0]}; the docker_image pin in kernel-metadata.json was not applied')
+
+# 1. Harness wheelhouse (same pins as the scorer).
+for pth_pattern in ('/usr/local/lib/python*/dist-packages/*cutlass*.pth',
+                    '/usr/local/lib/python*/site-packages/*cutlass*.pth'):
+    for pth in glob.glob(pth_pattern):
+        try:
+            os.unlink(pth)
+        except OSError:
+            pass
+tmp_whl = Path('/tmp/wheelhouse')
+tmp_whl.mkdir(parents=True, exist_ok=True)
+for w in WHEELHOUSE_DIR.glob('*.whl'):
+    if 'cutlass' in w.name.lower():
+        continue
+    # Kaggle dataset uploads strip the '+cu128' local version tag from wheel names.
+    target_name = w.name.replace('cu128', '+cu128') if ('cu128' in w.name and '+' not in w.name) else w.name
+    target = tmp_whl / target_name
+    if not target.exists():
+        try:
+            os.symlink(w, target)
+        except OSError:
+            shutil.copyfile(w, target)
+wheels = sorted(str(w) for w in tmp_whl.glob('*.whl'))
+log(f'installing {len(wheels)} wheels')
+subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '--force-reinstall', *wheels], check=True)
+importlib.invalidate_caches()
+log('wheelhouse installed')
+
+import litellm  # noqa: E402
+import torch  # noqa: E402
+import yaml  # noqa: E402
+from adk_submission import VllmConfig, VllmServer, discover_adapters  # noqa: E402
+from adk_submission.discovery import discover_declared_models  # noqa: E402
+from google.adk.agents.context_cache_config import ContextCacheConfig  # noqa: E402
+from google.adk.apps._configs import EventsCompactionConfig  # noqa: E402
+from swegemma.config import ALLOWED_ADAPTER_EXTENSIONS, EvalConfig, build_submission_limits  # noqa: E402
+from swegemma.evaluate import Evaluator  # noqa: E402
+from swegemma.harness import verification as harness_verification  # noqa: E402
+from swegemma.models import load_tasks  # noqa: E402
+
+litellm.drop_params = True
+
+
+def _version(pkg: str) -> str:
+    try:
+        return importlib_metadata.version(pkg)
+    except Exception:
+        return 'missing'
+
+
+VERSIONS = {p: _version(p) for p in ('swegemma', 'adk-submission', 'adk-eval-core', 'google-adk',
+                                     'vllm', 'litellm', 'transformers', 'torch')}
+log(f'python {sys.version.split()[0]}; ' + ', '.join(f'{k} {v}' for k, v in VERSIONS.items()))
+
+# Per-task records for run_meta.json and tools/report.py. The harness keeps the agent error, its agent
+# timer and the paths it strips from patches on objects it never returns (agent_runner.py:1045-1120,
+# context.py:436-445, tools/execution.py:103-112), so they are read on the way out of each agent run.
+# Recording must never raise into the harness.
+CURRENT_TASK: contextvars.ContextVar = contextvars.ContextVar('devobot_task', default=None)
+AGENT_RUNS: dict[str, dict] = {}
+DIFF_HEADER = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$', re.MULTILINE)
+
+
+def _diff_paths(patch) -> set:
+    return {p for pair in DIFF_HEADER.findall(patch or '') for p in pair}
+
+
+def _note_agent_run(task_id: str, context, entered: float, out, raised) -> None:
+    try:
+        run = AGENT_RUNS.setdefault(task_id, {})
+        now = time.perf_counter()
+        run['window_ts'] = [round(entered, 3), round(time.time(), 3)]
+        if context is not None:
+            started = context.agent_start_time
+            if started is not None:
+                run['agent_s'] = round(float(context.agent_elapsed_seconds), 1)
+                run['setup_s'] = round(started - context.task_start_time, 1)
+            run['pre_verify_s'] = now - context.task_start_time
+            run['patch_submitted'] = bool(context.patch_submitted)
+        if raised is not None:
+            run['raised'] = type(raised).__name__
+        if out is not None:
+            run['agent_error'] = out[1]
+            run['patch_chars'] = len(out[0] or '')
+        run['recorded'] = True
+    except Exception as e:
+        # This runs in the harness's finally path, so even the report of a failure must not raise.
+        try:
+            AGENT_RUNS.setdefault(task_id, {})['record_error'] = repr(e)
+            log(f'agent record {task_id}: {e!r}')
+        except Exception:
+            pass
+
+
+class RecordingEvaluator(Evaluator):
+    """The harness Evaluator, plus a record of each task's agent run; results are unchanged."""
+
+    async def _run_agent_sandbox(self, task, *args, **kwargs):
+        token = CURRENT_TASK.set(task.instance_id)
+        AGENT_RUNS[task.instance_id] = {'stripped': set()}
+        entered = time.time()
+        out = raised = None
+        try:
+            out = await super()._run_agent_sandbox(task, *args, **kwargs)
+            return out
+        except BaseException as e:
+            raised = e
+            raise
+        finally:
+            try:
+                CURRENT_TASK.reset(token)
+            except Exception:
+                pass
+            _note_agent_run(task.instance_id, kwargs.get('context'), entered, out, raised)
+
+
+_strip_protected = harness_verification.strip_protected_files_from_patch
+
+
+def _strip_and_record(*args, **kwargs):
+    kept = _strip_protected(*args, **kwargs)
+    run = None
+    try:
+        run = AGENT_RUNS.get(CURRENT_TASK.get())
+        if run is not None:
+            before = args[0] if args else kwargs.get('patch_text', '')
+            run['stripped'].update(_diff_paths(before) - _diff_paths(kept))
+    except Exception as e:
+        try:
+            if run is not None and 'strip_error' not in run:
+                run['strip_error'] = repr(e)
+                log(f'strip record {CURRENT_TASK.get()}: {e!r}')
+        except Exception:
+            pass
+    return kept
+
+
+# Every caller looks the name up at call time (tools/execution.py:104, agent_runner.py:1065 and 1099,
+# verification.py:436), so each strip made during an agent run is recorded.
+harness_verification.strip_protected_files_from_patch = _strip_and_record
+
+# Request tap: prompt tokens per model call and a few full requests, to see what the chat
+# template does with tool declarations, history and kept thoughts. It must never break a run,
+# so every step is guarded.
+REQ_DIR = WORKING / 'requests'
+LLM_CALLS: list[dict] = []
+_seen_calls: set = set()
+_dump_at = [1, 12, 30]  # message counts at which one full request is saved
+
+
+def _seconds(start, end):
+    try:
+        delta = end - start
+        return round(delta.total_seconds() if hasattr(delta, 'total_seconds') else float(delta), 2)
+    except Exception:
+        return None
+
+
+def _epoch(moment):
+    try:
+        return round(moment.timestamp() if hasattr(moment, 'timestamp') else float(moment), 3)
+    except Exception:
+        return None
+
+
+def _finish_reason(response_obj):
+    try:
+        reason = response_obj.choices[0].finish_reason
+        return None if reason is None else str(reason)
+    except Exception:
+        return None
+
+
+# ADK's compaction summarizer sends one user message that opens with this sentence
+# (google/adk/apps/llm_event_summarizer.py, _DEFAULT_PROMPT_TEMPLATE).
+SUMMARY_OPENING = 'The following is a conversation history between a user and an AI agent.'
+
+
+def _call_kind(messages) -> str:
+    try:
+        if len(messages) != 1:
+            return 'agent'
+        first = messages[0]
+        content = first.get('content') if isinstance(first, dict) else getattr(first, 'content', None)
+        if isinstance(content, list):
+            content = ''.join(str(p.get('text', '')) for p in content if isinstance(p, dict))
+        return 'compaction' if isinstance(content, str) and content.startswith(SUMMARY_OPENING) else 'agent'
+    except Exception:
+        return 'agent'
+
+
+def _tap(kwargs, response_obj, start_time, end_time) -> None:
+    try:
+        # Sync and async hooks can both fire for one call.
+        call_id = kwargs.get('litellm_call_id')
+        if call_id is not None:
+            if call_id in _seen_calls:
+                return
+            _seen_calls.add(call_id)
+        usage = getattr(response_obj, 'usage', None)
+        messages = kwargs.get('messages') or []
+        n = len(LLM_CALLS)
+        LLM_CALLS.append({
+            'n': n,
+            't': round(time.time() - T_START, 1),
+            'latency_s': _seconds(start_time, end_time),
+            'prompt_tokens': getattr(usage, 'prompt_tokens', None),
+            'completion_tokens': getattr(usage, 'completion_tokens', None),
+            'messages': len(messages),
+            # tools/report.py attributes calls by end_ts inside each task's window_ts; 'task' is the
+            # fallback when windows overlap and depends on litellm carrying the caller's context.
+            'task': CURRENT_TASK.get(),
+            'end_ts': _epoch(end_time),
+            'finish_reason': _finish_reason(response_obj),
+            'kind': _call_kind(messages),
+        })
+        if _dump_at and len(messages) >= _dump_at[0]:
+            _dump_at.pop(0)
+            params = dict(kwargs.get('optional_params') or {})
+            tools = params.pop('tools', None) or kwargs.get('tools')
+            REQ_DIR.mkdir(parents=True, exist_ok=True)
+            (REQ_DIR / f'request_{n:04d}.json').write_text(json.dumps(
+                {'call': n, 'model': kwargs.get('model'), 'messages': messages, 'tools': tools, 'params': params},
+                indent=1, default=str))
+    except Exception:
+        pass
+
+
+TAP_INSTALLED = False
+try:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _Tap(CustomLogger):
+        def log_success_event(self, kwargs, response_obj, start_time, end_time):
+            _tap(kwargs, response_obj, start_time, end_time)
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            _tap(kwargs, response_obj, start_time, end_time)
+
+    litellm.callbacks = [_Tap()]
+    TAP_INSTALLED = True
+except Exception as e:
+    log(f'request tap not installed: {e}')
+
+# 2. Run configuration and submission.
+run_cfg = json.loads((RUN_DIR / 'run.json').read_text())
+label = run_cfg.get('label', 'run')
+log(f'run config: {run_cfg}')
+AGENT_DIR = WORKING / 'submission'
+if AGENT_DIR.exists():
+    shutil.rmtree(AGENT_DIR)
+run_files = sorted(str(p.relative_to(RUN_DIR)) for p in RUN_DIR.rglob('*') if p.is_file())
+log('run dataset files: ' + ', '.join(run_files[:30]))
+# Kaggle unpacks an uploaded zip into a folder named after it, so the submission
+# can arrive as a zip file, as a folder, or flattened next to run.json.
+unpacked = next((d for d in (RUN_DIR / 'submission', RUN_DIR / 'submission.zip')
+                 if d.is_dir() and (d / 'agent.yaml').exists()), None)
+if (RUN_DIR / 'submission.zip').is_file():
+    with zipfile.ZipFile(RUN_DIR / 'submission.zip') as zf:
+        zf.extractall(AGENT_DIR)
+elif unpacked is not None:
+    shutil.copytree(unpacked, AGENT_DIR)
+elif (RUN_DIR / 'agent.yaml').exists():
+    shutil.copytree(RUN_DIR, AGENT_DIR, ignore=shutil.ignore_patterns('run.json', 'dataset-metadata.json'))
+assert (AGENT_DIR / 'agent.yaml').exists(), 'agent.yaml not found in the run dataset'
+
+tasks = load_tasks(DATA_DIR / 'tasks.jsonl')
+sel = run_cfg.get('task_ids')
+if sel and sel != 'all':
+    wanted = set(sel)
+    tasks = [t for t in tasks if t.instance_id in wanted]
+elif run_cfg.get('repos'):
+    wanted = set(run_cfg['repos'])
+    tasks = [t for t in tasks if t.repo in wanted]
+if run_cfg.get('limit'):
+    tasks = tasks[: int(run_cfg['limit'])]
+task_ids = [t.instance_id for t in tasks]
+log(f'{len(task_ids)} tasks selected')
+
+gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+log(f'GPUs: {gpu_count} ' + ', '.join(torch.cuda.get_device_name(i) for i in range(gpu_count)))
+
+# 3. Model, adapters, vLLM server (mirrors the scorer's setup_vllm_server).
+ALLOWED_MODEL_NAMES = frozenset({
+    'gemma-4-31b-it-qat-w4a16-ct', 'gemma-4-12b-it-qat-w4a16-ct',
+    'gemma-4-e4b-it-qat-w4a16-ct', 'gemma-4-e2b-it-qat-w4a16-ct',
+})
+MODEL_VLLM_EXTRA_ARGS = {
+    'gemma-4-12b-it-qat-w4a16-ct': ('--hf-overrides', '{"architectures": ["Gemma4ForCausalLM"], "model_type": "gemma4"}'),
+}
+declared = discover_declared_models(AGENT_DIR)
+assert len(declared) == 1, f'expected one model, got {sorted(declared)}'
+declared_model = next(iter(declared))
+assert declared_model in ALLOWED_MODEL_NAMES, declared_model
+MODEL_PATH = Path(f'/kaggle/input/models/google/gemma-4/other/{declared_model}/2')
+assert MODEL_PATH.exists(), f'model input not attached: {MODEL_PATH}'
+
+adapters = discover_adapters(str(AGENT_DIR), adapter_extensions=ALLOWED_ADAPTER_EXTENSIONS)
+adapter_map = getattr(adapters, 'adapters', None) or {}
+assert all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', n) for n in adapter_map), 'unsafe adapter name'
+detected_ranks = [r for info in adapter_map.values() if (r := getattr(info, 'rank', None)) is not None and r > 0]
+tp_size = 4 if gpu_count >= 4 else (2 if gpu_count >= 2 else 1)
+
+vllm_cfg = VllmConfig(
+    model=str(MODEL_PATH),
+    port=8000,
+    host='127.0.0.1',
+    tool_call_parser='gemma4',
+    reasoning_parser='gemma4',
+    max_model_len=32768,
+    dtype='bfloat16' if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else 'auto',
+    gpu_memory_utilization=0.90,
+    enable_auto_tool_choice=True,
+    enable_lora=bool(adapter_map),
+    max_loras=max(1, len(adapter_map)),
+    max_lora_rank=max(detected_ranks) if detected_ranks else 128,
+    scheduler_reserve_full_isl=False,
+    tensor_parallel_size=tp_size,
+    startup_timeout=60 * 20,
+    extra_args=MODEL_VLLM_EXTRA_ARGS.get(declared_model, ()),
+)
+t_vllm = time.time()
+server = VllmServer(vllm_cfg, adapter_manifest=adapters)
+server.start()
+vllm_startup_s = time.time() - t_vllm
+log(f'vLLM up at {server.base_url} (tp={tp_size}, lora={bool(adapter_map)}) after {vllm_startup_s:.0f}s')
+models = server.create_model_registry(aliases=[declared_model], model_prefix='openai/',
+                                      api_key=os.environ.get('LOCAL_API_KEY', 'EMPTY'))
+
+# 4. Budgets: submission eval_config.yaml, then run.json overrides.
+eval_file = next((c for n in ('eval_config.yaml', 'eval_config.yml') if (c := AGENT_DIR / n).is_file()), None)
+raw = yaml.safe_load(eval_file.read_text()) if eval_file else {}
+section = (raw or {}).get('evaluation', raw or {})
+for k in ('timeout_seconds', 'max_tool_calls', 'max_time_minutes', 'max_turns'):
+    if k in run_cfg:
+        section[k] = run_cfg[k]
+timeout_seconds = int(section.get('timeout_seconds', 300))
+max_tool_calls = int(section.get('max_tool_calls', 100))
+max_time_minutes = float(section.get('max_time_minutes', 60.0))
+max_turns = int(section['max_turns']) if section.get('max_turns') is not None else None
+log(f'budgets: {timeout_seconds}s cmd, {max_tool_calls} calls, {max_time_minutes} min, {max_turns} turns')
+
+limits, gen_constraints = build_submission_limits()
+RESULTS = WORKING / 'results'
+eval_config = EvalConfig(
+    tasks_path=DATA_DIR / 'tasks.jsonl',
+    snapshots_dir=DATA_DIR / 'snapshots',
+    results_dir=RESULTS,
+    submission_dir=AGENT_DIR,
+    models=models,
+    sandbox='subprocess',
+    timeout_seconds=timeout_seconds,
+    verification_timeout_seconds=300,
+    max_time_minutes=max_time_minutes,
+    max_tool_calls=max_tool_calls,
+    max_turns=max_turns,
+    task_ids=task_ids,
+    limits=limits,
+    generation_constraints=gen_constraints,
+    adapter_manifest=adapters,
+    context_cache_config=ContextCacheConfig(min_tokens=2048, ttl_seconds=1800, cache_intervals=10),
+    events_compaction_config=EventsCompactionConfig(compaction_interval=15, overlap_size=2,
+                                                    token_threshold=14336, event_retention_size=5),
+    graph_dir=str(DATA_DIR / 'graphs'),
+    embeddings_dir=str(DATA_DIR / 'embeddings'),
+    wheels_dir=DATA_DIR / 'wheels',
+    concurrency=int(run_cfg.get('concurrency', 1)),
+    display_mode='quiet',
+    verbose=False,
+)
+
+def _field(obj, *names, default=None):
+    for name in names:
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+    return default
+
+
+def _count(value):
+    return len(value) if isinstance(value, (list, tuple, dict)) else value
+
+
+def render_requests() -> None:
+    """Ask the server for the exact prompt text of each saved request."""
+    import urllib.request
+
+    root = server.base_url.rstrip('/')
+    root = root[:-3] if root.endswith('/v1') else root
+
+    def post(path: str, body: dict) -> dict:
+        req = urllib.request.Request(root + path, data=json.dumps(body, default=str).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.loads(resp.read())
+
+    for f in sorted(REQ_DIR.glob('request_*.json')):
+        try:
+            saved = json.loads(f.read_text())
+            body = {'messages': saved['messages'], 'add_generation_prompt': True}
+            if saved.get('tools'):
+                body['tools'] = saved['tools']
+            extra = (saved.get('params') or {}).get('extra_body') or {}
+            if extra.get('chat_template_kwargs'):
+                body['chat_template_kwargs'] = extra['chat_template_kwargs']
+            tok = post('/tokenize', body)
+            text = post('/detokenize', {'tokens': tok['tokens']}).get('prompt', '')
+            f.with_suffix('.rendered.txt').write_text(f"# {tok.get('count')} tokens\n{text}")
+        except Exception as e:
+            log(f'render {f.name}: {e}')
+
+
+def task_fields(r) -> dict:
+    """Per-task keys that this script's records add to run_meta.json."""
+    run = AGENT_RUNS.get(_field(r, 'task_id', 'instance_id'), {})
+    # Always present: null means the agent loop never started.
+    fields = {'agent_s': run.get('agent_s')}
+    for key in ('setup_s', 'agent_error', 'raised', 'patch_submitted', 'window_ts', 'record_error'):
+        if key in run:
+            fields[key] = run[key]
+    if fields.get('agent_error'):
+        fields['agent_error'] = str(fields['agent_error'])[:500]
+    # Verification runs unless the agent errored with no patch (evaluate.py:324); duration_seconds
+    # covers setup, agent and verification (evaluate.py:233, verification.py:685).
+    if 'pre_verify_s' in run and 'agent_error' in run and not (run['agent_error'] and not run.get('patch_chars', 0)):
+        duration = float(_field(r, 'duration_seconds', default=0.0))
+        fields['verify_s'] = round(max(0.0, duration - run['pre_verify_s']), 1)
+    if 'stripped' in run and 'strip_error' not in run:
+        fields['stripped_paths'] = sorted(run['stripped'])
+    return fields
+
+
+def write_run_meta(result, eval_s: float, resolved: int) -> None:
+    prompt_tokens = [c['prompt_tokens'] for c in LLM_CALLS if c.get('prompt_tokens')]
+    meta = {
+        'label': label,
+        'run_cfg': run_cfg,
+        'model': declared_model,
+        'adapters': sorted(adapter_map),
+        'gpus': gpu_count,
+        'python': sys.version.split()[0],
+        'versions': VERSIONS,
+        'vllm_startup_s': round(vllm_startup_s, 1),
+        'eval_wall_s': round(eval_s, 1),
+        'tasks': len(result.task_results),
+        'resolved': resolved,
+        'llm_calls': len(LLM_CALLS),
+        'prompt_tokens_max': max(prompt_tokens) if prompt_tokens else None,
+        'per_task': [
+            {'id': _field(r, 'task_id', 'instance_id'), 'repo': _field(r, 'repo'),
+             'resolved': bool(r.resolved), 'status': str(_field(r, 'status', default='')),
+             'duration_s': round(float(_field(r, 'duration_seconds', default=0.0)), 1),
+             'tool_calls': _count(_field(r, 'tool_calls')), 'llm_calls': _field(r, 'total_llm_calls'),
+             'total_tokens': _field(r, 'total_tokens'),
+             'patch_chars': len(_field(r, 'agent_patch', default='') or ''),
+             'error': str(_field(r, 'error_message', 'error', default='') or '')[:300]}
+            for r in result.task_results
+        ],
+    }
+    # Each added key and each task's fields have their own guard, so one failure costs only that part.
+    run_fields = {
+        'budgets': lambda: {'timeout_seconds': eval_config.harness.command_timeout_seconds,
+                            'max_tool_calls': eval_config.budget.tool_calls,
+                            'max_time_minutes': eval_config.budget.time_minutes,
+                            'max_turns': eval_config.budget.turns},
+        'pre_vllm_s': lambda: round(t_vllm - T_START, 1),
+        'recording': lambda: {'agent_hook': any(run.get('recorded') for run in AGENT_RUNS.values()),
+                              'llm_tap': TAP_INSTALLED, 'strip_hook': True},
+    }
+    for key, build in run_fields.items():
+        try:
+            meta[key] = build()
+        except Exception as e:
+            log(f'run_meta: {key} left out: {e!r}')
+    rows = []
+    for row, r in zip(meta['per_task'], result.task_results):
+        try:
+            row = {**row, **task_fields(r)}
+        except Exception as e:
+            log(f'run_meta: recorded fields for {row.get("id")} left out: {e!r}')
+        rows.append(row)
+    meta['per_task'] = rows
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / 'run_meta.json').write_text(json.dumps(meta, indent=1, default=str))
+    try:
+        timed = sum(1 for row in rows if row.get('agent_s') is not None)
+        reasons = sum(1 for c in LLM_CALLS if c.get('finish_reason'))
+        log(f'run_meta: agent_s for {timed}/{len(rows)} tasks, finish_reason for {reasons}/{len(LLM_CALLS)} calls')
+    except Exception as e:
+        log(f'run_meta summary: {e!r}')
+
+
+def write_tarball() -> None:
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(WORKING / 'results.tar.gz', 'w:gz') as tar:
+        tar.add(RESULTS, arcname='results')
+        if REQ_DIR.exists():
+            tar.add(REQ_DIR, arcname='results/requests')
+
+
+# 5. Run. Whatever fails after the evaluation starts, the harness output still reaches results.tar.gz.
+t_eval = time.time()
+try:
+    result = asyncio.run(RecordingEvaluator(eval_config).run())
+    eval_s = time.time() - t_eval
+    resolved = sum(1 for r in result.task_results if r.resolved)
+    log(f'resolved {resolved}/{len(result.task_results)} in {eval_s:.0f}s wall '
+        f'({eval_s / max(1, len(result.task_results)):.0f}s per task at concurrency {eval_config.concurrency})')
+    try:
+        render_requests()
+    except Exception as e:
+        log(f'render requests: {e}')
+    try:
+        write_run_meta(result, eval_s, resolved)
+    except Exception as e:
+        log(f'run_meta.json: {e!r}')
+finally:
+    try:
+        server.stop()
+    except Exception as e:  # the kernel is ending anyway
+        log(f'server stop: {e}')
+    # Written here so the model-call record survives an evaluation that raised.
+    try:
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        (RESULTS / 'llm_calls.json').write_text(json.dumps(LLM_CALLS, default=str))
+    except Exception as e:
+        log(f'llm_calls.json: {e!r}')
+    try:
+        write_tarball()
+    except Exception as e:
+        log(f'results.tar.gz: {e!r}')
+log('done')
