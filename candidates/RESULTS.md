@@ -2,7 +2,7 @@
 
 Every Kaggle dev run of a candidate config, one row per run. All runs: Gemma 4 31B, official harness, 4x L4, concurrency 1, one sample per task. Resolve counts on 6 or 12 tasks are leads, not rates: `rich_4077` alone has flipped between runs of the same config. Trace metrics come from `tools/report.py`; full comparisons are in each run's `compare.md` under `results/kaggle/<label>/output/` (not tracked).
 
-Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/dev40.txt` (20 fastapi, 20 rich). `mech12` is `data/dev_mech12.txt` (six tasks v0 resolved in `31b-v0-base1` and six of its near misses; six fastapi, six rich).
+Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/dev40.txt` (20 fastapi, 20 rich). `mech12` is `data/dev_mech12.txt` (six tasks v0 resolved in `31b-v0-base1` and six of its near misses; six fastapi, six rich). `holdout16a` is `data/holdout16a.txt` (5 fastapi, 11 rich), half of the 30 sound tasks that no config was tuned on; it is used only to validate a frozen candidate against v0.
 
 | Date | Run | Config | Tasks, cap | Resolved | What it showed |
 |---|---|---|---|---|---|
@@ -16,6 +16,8 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 | 2026-11-10 | `31b-v2think2048-mech12` | `v2-think2048` (thinking 2,048, output 5,120) | mech12, 4.5 min | 9 of 12 | Adopted for the next candidate. Against `v2`: malformed edit calls 32 to 5, identical repeats 26 to 2, cut thoughts 8 to 2, mean session 183 s against 187 s. Three tasks still end at the time cap; one of them resolved from the patch in place at the cut. |
 | 2026-11-10 | `31b-v2t06-mech12` | `v2-t06` (temperature 0.6) | mech12, 4.5 min | 8 of 12 | Rejected. Same count as 0.2 and the repeat loop stays: 22 identical repeats of a rejected `edit_file` call against 26. More empty patches (3 against 1) and more malformed arguments (27 against 18). `fastapi_5077` resolved here for the first time and `rich_3676` was lost, so the resolved set moves between runs of near-identical configs. |
 | 2026-11-10 | `31b-v2think4096-mech12` | `v2-think4096` (thinking 4,096, output 7,168) | mech12, 4.5 min | 7 of 12 | Not adopted. No malformed edit call at all (0 against 5 at 2,048), but two tasks that resolved at 2,048 were lost; `rich_3278` made 8 calls in 4.5 minutes and never edited. Worth another look only with a longer time cap. |
+| 2026-11-10 | `31b-v3-dev40` | `v3` (v2 plus exit from the edit loop, search of each changed name, no debug prints, 40 calls, thinking 2,048) | dev40, 7 min | 22 of 40 | v0 resolved 14 of these 40. All 14 kept, 8 added; fastapi 14 of 20, rich 8 of 20. Empty patches 4 against 7, scratch write failures 0 against 38, repeated calls 34 against 61, test runs 48 against 10; malformed `edit_file` calls barely moved (55 against 61). Resolved sessions end later than v0's: 13 by 4.5 min, 18 by 5.5, 22 by 7. dev40 shaped this config, so the count is biased upward. |
+| 2026-11-10 | `31b-v0-hold16a` | v0, the exact entered zip | holdout16a, 4.5 min | 5 of 16 | Reference for held-out validation. Healthy. 4 sessions ended at the time cap, 3 tasks without an edit. |
 
 ## Readings so far
 
@@ -25,6 +27,7 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 - The model copies literal commands and ignores descriptive rules.
 - For v0 the time cap was not the limit: nothing resolved after 4.5 minutes. For v2 it is: resolved tasks end as late as 258 s of 270 and one resolved at the cut.
 - The largest failure class is behaviour the issue text does not state, which no procedure change reaches.
+- The time gate limits v3 to a 5.5-minute cap (projection 10.77 h; 6 minutes projects 11.21 h and fails). On dev40, 18 of v3's 22 resolved sessions had ended by 5.5 minutes. The entered candidate is `v3-cap55`.
 
 ## Leaderboard runs
 
