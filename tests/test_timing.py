@@ -1,4 +1,5 @@
 import math
+import statistics
 
 import pytest
 
@@ -387,9 +388,15 @@ def test_malformed_run_is_a_timing_error(change, message):
         run_model([run], caps=[7.0])
 
 
-def gate_run(label='run-a', n=40, sha='a' * 64, config='c' * 64, model=MODEL):
+LIMITS = {'timeout_seconds': 120, 'max_tool_calls': 30, 'max_turns': 60}
+
+
+def gate_run(label='run-a', n=40, sha='a' * 64, config='c' * 64, model=MODEL, **budgets):
     run = make_run([task(100)] * n, label=label)
-    run.update(model=model, submission_sha256=sha, config_sha256=config)
+    run.update(model=model, submission_sha256=sha, config_sha256=config, budgets={**LIMITS, **budgets},
+               health={'verdict': 'healthy', 'reasons': [], 'checks': {}})
+    if config is None:
+        del run['config_sha256']
     return run
 
 
@@ -404,10 +411,43 @@ def test_gate_accepts_matching_runs():
     ([gate_run(model=None)], 'does not record its model'),
     ([gate_run(), gate_run(label='run-b', sha='b' * 64)], 'different submissions'),
     ([gate_run(n=6)], 'fewer than 40'),
+    ([gate_run(config=None)], 'run run-a records no config_sha256.*cccccccc'),
+    ([gate_run(), gate_run(label='run-b', config='d' * 64)], 'run run-b.*dddddddd.*cccccccc'),
 ])
 def test_gate_refusals(runs, message):
     with pytest.raises(timing.TimingError, match=message):
         timing.gate(runs, MODEL, 'c' * 64)
+
+
+def test_gate_does_not_check_config_without_a_submission_config():
+    assert timing.gate([gate_run(config=None)], MODEL, None) == ['only one run given; '
+                                                                 'ADR-009 sizes the cap from two sequential dev40 runs']
+
+
+def test_gate_refuses_a_run_without_budgets():
+    run = gate_run()
+    del run['budgets']
+    with pytest.raises(timing.TimingError, match='run run-a records no budgets'):
+        timing.gate([run], MODEL, 'c' * 64, limits=LIMITS)
+
+
+def test_gate_refuses_a_run_missing_a_limit():
+    run = gate_run()
+    del run['budgets']['max_turns']
+    with pytest.raises(timing.TimingError, match='run run-a.*max_turns.*not recorded'):
+        timing.gate([run], MODEL, 'c' * 64, limits=LIMITS)
+
+
+@pytest.mark.parametrize('key, value', [('timeout_seconds', 90), ('max_tool_calls', 40), ('max_turns', 80)])
+def test_gate_refuses_other_limits(key, value):
+    runs = [gate_run(), gate_run(label='run-b', **{key: value})]
+    with pytest.raises(timing.TimingError, match=rf'run run-b.*{key}.*{value}.*{LIMITS[key]}'):
+        timing.gate(runs, MODEL, 'c' * 64, limits=LIMITS)
+
+
+def test_gate_accepts_equal_limits_and_ignores_the_time_cap():
+    runs = [gate_run(max_time_minutes=7.0), gate_run(label='run-b', max_time_minutes=6.0)]
+    assert timing.gate(runs, MODEL, 'c' * 64, limits=LIMITS) == []
 
 
 def test_gate_allows_a_small_run_on_request():
@@ -417,8 +457,102 @@ def test_gate_allows_a_small_run_on_request():
 def test_gate_warnings():
     warnings = timing.gate([gate_run()], MODEL, 'c' * 64)
     assert len(warnings) == 1 and 'only one run' in warnings[0]
-    warnings = timing.gate([gate_run(), gate_run(label='run-b', sha=None, config=None)], MODEL, 'c' * 64)
+    warnings = timing.gate([gate_run(), gate_run(label='run-b', sha=None)], MODEL, 'c' * 64)
     assert len(warnings) == 1 and 'run-b has no submission_sha256' in warnings[0]
-    warnings = timing.gate([gate_run(), gate_run(label='run-b')], MODEL, 'd' * 64)
-    assert len(warnings) == 1 and 'prompts or sampling' in warnings[0]
-    assert 'cccccccc' in warnings[0] and 'dddddddd' in warnings[0]
+
+
+def uncertain_run(source, cap=7.0):
+    # D = 110, 420, 440. The third task runs 10 s past the 420 s cap, so o = 10.
+    tasks = [task(100, setup_s=10), dict(task(400, setup_s=20), agent_s_source=source),
+             dict(task(430, setup_s=10), agent_s_source='harness')]
+    return make_run(tasks, cap=cap)
+
+
+def expected_projection(times, startup=1200.0):
+    return (startup + 120 * 1.1 * statistics.fmean(times) + 3 * statistics.stdev(times) * math.sqrt(120)) / 3600
+
+
+@pytest.mark.parametrize('source', ['trace_upper_bound', 'time_cap'])
+def test_uncertain_row_counts_at_full_duration_plus_overshoot(source):
+    row = row_for(run_model([uncertain_run(source)], caps=[5.0]), 5.0)
+    # cap 300 s: 110, then 420 + 10, then 10 + 300 + 10
+    times = [110.0, 430.0, 320.0]
+    assert row.mean_t == pytest.approx(860 / 3, abs=1e-9)
+    assert row.projection_h == pytest.approx(expected_projection(times), abs=1e-9)
+    assert row.hit_share == pytest.approx(2 / 3)
+
+
+def test_uncertain_row_projects_higher_than_the_same_row_from_the_trace():
+    uncertain = row_for(run_model([uncertain_run('trace_upper_bound')], caps=[5.0]), 5.0)
+    exact = row_for(run_model([uncertain_run('trace')], caps=[5.0]), 5.0)
+    # the trace row is 20 + 300 + 10
+    assert exact.mean_t == pytest.approx((110 + 330 + 320) / 3, abs=1e-9)
+    assert exact.projection_h == pytest.approx(expected_projection([110.0, 330.0, 320.0]), abs=1e-9)
+    assert uncertain.projection_h > exact.projection_h
+
+
+def test_uncertain_row_below_the_cap_is_still_a_hit():
+    tasks = [task(100), dict(task(100), agent_s_source='trace_upper_bound'), task(100)]
+    uncertain = row_for(run_model([make_run(tasks)], caps=[5.0]), 5.0)
+    tasks[1]['agent_s_source'] = 'trace'
+    exact = row_for(run_model([make_run(tasks)], caps=[5.0]), 5.0)
+    assert uncertain.hits == 1 and uncertain.hit_share == pytest.approx(1 / 3)
+    assert exact.hits == 0 and exact.hit_share == 0.0
+
+
+def test_table_counts_the_uncertain_rows():
+    text = timing.format_table(run_model([uncertain_run('time_cap')], caps=[5.0]))
+    assert '; 1 counted at full duration (trace_upper_bound, time_cap)' in text
+    text = timing.format_table(run_model([uncertain_run('trace')], caps=[5.0]))
+    assert '; 0 counted at full duration' in text
+
+
+def test_gate_refuses_a_run_without_a_health_record():
+    run = gate_run()
+    del run['health']
+    with pytest.raises(timing.TimingError, match='run run-a records no health.*tools/report.py'):
+        timing.gate([run], MODEL, 'c' * 64)
+
+
+@pytest.mark.parametrize('health', [{'verdict': 'unhealthy', 'reasons': ['vllm restarted', 'llm errors 3']},
+                                    {'reasons': []}, 'healthy'])
+def test_gate_refuses_a_run_that_is_not_healthy(health):
+    run = gate_run()
+    run['health'] = health
+    with pytest.raises(timing.TimingError, match='run run-a (records no health|is not healthy)') as exc:
+        timing.gate([run], MODEL, 'c' * 64)
+    if isinstance(health, dict) and health.get('reasons'):
+        assert 'vllm restarted' in str(exc.value) and 'llm errors 3' in str(exc.value)
+
+
+def test_worst_case_counts_the_whole_duration_of_uncertain_rows():
+    # Measured at 8 min. The uncertain rows may have run 200 s of their 230 s, so 30 s outside the loop is a guess.
+    exact = [task(200, setup_s=30) for _ in range(20)]
+    uncertain = [dict(task(230), agent_s_source='trace_upper_bound') for _ in range(20)]
+    result = run_model([make_run(exact + uncertain, cap=8)], startup_minutes=7.5, caps=[7.5])
+    row = row_for(result, 7.5)
+    assert row.worst_h == pytest.approx((450 + 120 * (450 + (20 * 30 + 20 * 230) / 40)) / 3600, abs=1e-9)
+    assert row.failed == ['worst case']
+
+
+def test_overshoot_comes_only_from_rows_that_are_not_uncertain():
+    cap_s = 420.0
+    tasks = ([task(cap_s + 8) for _ in range(10)]
+             + [dict(task(cap_s), agent_s_source='time_cap') for _ in range(10)]
+             + [dict(task(cap_s + 50), agent_s_source='trace_upper_bound')]
+             + [task(100) for _ in range(20)])
+    assert run_model([make_run(tasks, cap=7)], caps=[7.0]).overshoot_s == pytest.approx(8.0)
+
+
+@pytest.mark.parametrize('source', ['unknown', 'trace_upper', 'Trace_Upper_Bound', 'estimated'])
+def test_unrecognised_source_with_a_value_is_refused(source):
+    row = {'id': 'a', 'agent_s': 30.0, 'duration_s': 40.0, 'agent_s_source': source}
+    with pytest.raises(timing.TimingError, match=f'agent_s_source {source}'):
+        run_model([make_run([row, task(100)])], caps=[7.0])
+
+
+def test_gate_refuses_a_non_numeric_limit_and_a_non_string_config():
+    with pytest.raises(timing.TimingError, match='max_tool_calls'):
+        timing.gate([gate_run(max_tool_calls='30')], MODEL, 'c' * 64, limits=LIMITS)
+    with pytest.raises(timing.TimingError, match='config_sha256'):
+        timing.gate([gate_run(config=12345)], MODEL, 'c' * 64)

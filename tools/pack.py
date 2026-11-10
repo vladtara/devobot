@@ -7,16 +7,21 @@ compilation into an ADK agent tree against the harness tool registry
 projection against the 12-hour global budget. With --timing it sizes the
 time cap instead from the timing_meta.json files that tools/report.py writes
 for measured dev runs (see timing.py, ADR-009 and ADR-011), after checking
-that the runs belong together and to this submission's model.
+that the runs belong together and to this submission's model, config and call, turn and command limits. A zip
+written after a passing check with --timing gets a .gate.json record next to it.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -59,7 +64,13 @@ def walk_agents(agent):
             yield from walk_agents(inner)
 
 
-def placeholder_problems(agent) -> list[str]:
+def warn(sink: list[str] | None, text: str) -> None:
+    print(f'warning: {text}')
+    if sink is not None:
+        sink.append(text)
+
+
+def placeholder_problems(agent, warnings: list[str] | None = None) -> list[str]:
     """ADK fills {name} from session state on every call and raises on an unknown name, which ends the task."""
     problems = []
     text = agent.instruction if isinstance(getattr(agent, 'instruction', None), str) else ''
@@ -75,7 +86,8 @@ def placeholder_problems(agent) -> list[str]:
             problems.append(f'agent {agent.name}: placeholder {match.group()!r} is not set by the harness for every task '
                             f'and would end the task; write it as {{{name}?}} or remove the braces')
         elif name not in STATE_SOMETIMES:
-            print(f'warning: agent {agent.name}: optional placeholder {match.group()!r} is unknown to the harness and renders as empty text')
+            warn(warnings, f'agent {agent.name}: optional placeholder {match.group()!r} is unknown to the harness '
+                           'and renders as empty text')
     return problems
 
 
@@ -89,7 +101,7 @@ def _has_array(schema) -> bool:
     return False
 
 
-def array_tool_problems(agent) -> list[str]:
+def array_tool_problems(agent, warnings: list[str] | None = None) -> list[str]:
     """The scorer's vLLM tool parser can hang on array arguments and stall the server for the rest of a run."""
     problems = []
     for tool in getattr(agent, 'tools', None) or []:
@@ -100,15 +112,33 @@ def array_tool_problems(agent) -> list[str]:
             wrapped = tool if hasattr(tool, '_get_declaration') else FunctionTool(tool)
             decl = wrapped._get_declaration()
         except Exception as exc:
-            print(f'warning: agent {agent.name}: could not inspect tool {name}: {exc}')
+            warn(warnings, f'agent {agent.name}: could not inspect tool {name}: {exc}')
             continue
         if decl is not None and _has_array(decl.model_dump(exclude_none=True).get('parameters')):
             problems.append(f'agent {agent.name}: tool {name} takes an array argument')
     return problems
 
 
+def eval_section(submission: Path) -> dict | None:
+    cfg = submission / 'eval_config.yaml'
+    if not cfg.exists():
+        return None
+    return (yaml.safe_load(cfg.read_text()) or {}).get('evaluation', {})
+
+
+def submission_limits(submission: Path) -> dict[str, float] | None:
+    """The limits that change how long a task runs, under the names eval.py records in budgets."""
+    section = eval_section(submission)
+    if section is None:
+        return None
+    absent = [key for key in timing.LIMIT_KEYS if section.get(key) is None]
+    if absent:
+        raise timing.TimingError(f'eval_config.yaml sets no {", ".join(absent)}, so the runs cannot be compared')
+    return {key: float(section[key]) for key in timing.LIMIT_KEYS}
+
+
 def check(submission: Path, hidden_tasks: int, setup_seconds: float, startup_minutes: float,
-          measured: timing.Result | None = None) -> list[str]:
+          measured: timing.Result | None = None, warnings: list[str] | None = None) -> list[str]:
     problems: list[str] = []
     for p in sorted(submission.rglob('*')):
         if p.is_file() and p.suffix.lower() not in ALLOWED_SUBMISSION_EXTENSIONS:
@@ -142,13 +172,11 @@ def check(submission: Path, hidden_tasks: int, setup_seconds: float, startup_min
     )
     print(f'compiled root agent: {agent.name} ({type(agent).__name__})')
     for node in walk_agents(agent):
-        problems += placeholder_problems(node)
-        problems += array_tool_problems(node)
+        problems += placeholder_problems(node, warnings)
+        problems += array_tool_problems(node, warnings)
 
-    eval_cfg = submission / 'eval_config.yaml'
-    if eval_cfg.exists():
-        data = yaml.safe_load(eval_cfg.read_text()) or {}
-        section = data.get('evaluation', {})
+    section = eval_section(submission)
+    if section is not None:
         extra = set(section) - EVAL_KEYS
         if extra:
             problems.append(f'eval_config.yaml has keys the scorer ignores: {sorted(extra)}')
@@ -159,7 +187,7 @@ def check(submission: Path, hidden_tasks: int, setup_seconds: float, startup_min
             problems += timing.judge_cap(measured, minutes)
             warning = timing.cap_warning(measured, minutes)
             if warning:
-                print(f'warning: max_time_minutes {minutes:g}: {warning}')
+                warn(warnings, f'max_time_minutes {minutes:g}: {warning}')
         else:
             worst = startup_minutes / 60 + hidden_tasks * (minutes * 60 + setup_seconds) / 3600
             print(f'worst case runtime for {hidden_tasks} tasks: {worst:.1f} h '
@@ -167,7 +195,8 @@ def check(submission: Path, hidden_tasks: int, setup_seconds: float, startup_min
             if worst > GLOBAL_BUDGET_HOURS:
                 problems.append(f'worst-case runtime {worst:.1f} h exceeds the {GLOBAL_BUDGET_HOURS:.0f} h global budget')
             elif worst > SAFE_BUDGET_HOURS:
-                print(f'warning: worst case above the {SAFE_BUDGET_HOURS} h safety line; relies on tasks finishing early')
+                warn(warnings, f'worst case above the {SAFE_BUDGET_HOURS} h safety line; '
+                          'relies on tasks finishing early')
     else:
         problems.append('eval_config.yaml missing: scorer defaults are 60 min and 100 calls per task')
     return problems
@@ -217,7 +246,7 @@ def parse_caps(text: str) -> list[float]:
     return caps
 
 
-def measure(args: argparse.Namespace, submission: Path) -> timing.Result:
+def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, list[str], tuple[str, str]]:
     """Project the candidate caps from the runs and print what they are; refusals raise TimingError."""
     runs = load_runs(args.timing)
     result = timing.project(runs, caps=parse_caps(args.caps), hidden_tasks=args.hidden_tasks,
@@ -226,12 +255,53 @@ def measure(args: argparse.Namespace, submission: Path) -> timing.Result:
     models = discover_declared_models(submission)
     full, config = report.submission_hashes(submission)
     # A submission that does not declare exactly one model gets its PROBLEM line from check().
-    warnings = timing.gate(runs, next(iter(models)) if len(models) == 1 else None, config, args.allow_small_run)
+    warnings = timing.gate(runs, next(iter(models)) if len(models) == 1 else None, config, args.allow_small_run,
+                           submission_limits(submission))
     print(timing.format_table(result))
     print(f'packing {submission.name}: submission {full[:8]}, config {config[:8]}')
     for warning in warnings:
         print(f'warning: {warning}')
-    return result
+    return result, warnings, (full, config)
+
+
+def write_gate_record(submission: Path, out: Path, measured: timing.Result, warnings: list[str],
+                      hashes: tuple[str, str]) -> Path:
+    """Vouch for the zip just written: the scorer's cap passed the timing gate against exactly these runs.
+
+    hashes are the ones the gate compared to the runs; the caller has checked the submission still has them.
+    """
+    minutes = float((eval_section(submission) or {}).get('max_time_minutes', 60))
+    row = measured.row(minutes)
+    full, config = hashes
+    record = {
+        'zip_sha256': hashlib.sha256(out.read_bytes()).hexdigest(),
+        'submission': submission.name,
+        'submission_sha256': full,
+        'config_sha256': config,
+        'max_time_minutes': minutes,
+        'projection_h': row.projection_h,
+        'worst_case_h': row.worst_h,
+        'hidden_factor': measured.hidden_factor,
+        'hidden_tasks': measured.hidden_tasks,
+        'measured_cap_minutes': measured.measured_cap_minutes,
+        'uncertain_rows': measured.uncertain_rows,
+        'runs': [{'label': r.label, 'tasks': r.tasks, 'submission_sha256': r.submission_sha256}
+                 for r in measured.runs],
+        'warnings': warnings,
+        'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'verdict': 'pass',
+    }
+    path = gate_record_path(out)
+    # A reader must never find half a record, so it appears under its name in one step.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(json.dumps(record, indent=2) + '\n')
+    os.replace(tmp, path)
+    return path
+
+
+def gate_record_path(out: Path) -> Path:
+    return out.with_suffix('.gate.json')
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -260,24 +330,35 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     submission = Path(args.submission).resolve()
     measured = None
+    warnings: list[str] = []
+    gated: tuple[str, str] | None = None
     if args.timing:
         if args.setup_seconds is not None:
             print('note: --setup-seconds is ignored with --timing; time outside the agent loop comes from the runs')
         try:
-            measured = measure(args, submission)
+            measured, warnings, gated = measure(args, submission)
         except timing.TimingError as exc:
             raise SystemExit(f'timing: {exc}')
     elif args.measured_cap_minutes is not None:
         print('note: --measured-cap-minutes is ignored without --timing')
     setup_seconds = DEFAULT_SETUP_SECONDS if args.setup_seconds is None else args.setup_seconds
     startup_minutes = DEFAULT_STARTUP_MINUTES if args.startup_minutes is None else args.startup_minutes
-    problems = check(submission, args.hidden_tasks, setup_seconds, startup_minutes, measured)
+    problems = check(submission, args.hidden_tasks, setup_seconds, startup_minutes, measured, warnings)
     for p in problems:
         print(f'PROBLEM: {p}')
     if problems:
         sys.exit(1)
     if not args.no_zip:
-        zip_submission(submission, Path(args.out))
+        out = Path(args.out)
+        # Removed before the zip changes, so a record never outlives the bytes it vouched for.
+        gate_record_path(out).unlink(missing_ok=True)
+        zip_submission(submission, out)
+        if measured is not None:
+            if report.submission_hashes(submission) != gated:
+                out.unlink()
+                print('PROBLEM: the submission changed while packing, so the zip is not what the timing gate passed')
+                sys.exit(1)
+            print(f'gate record written to {write_gate_record(submission, out, measured, warnings, gated)}')
 
 
 if __name__ == '__main__':

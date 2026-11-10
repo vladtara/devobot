@@ -9,6 +9,11 @@ s_i = duration_s - a_i, clamped at 0, is the rest of the task: setup and verific
 counts C plus the overshoot o instead. setup_s and verify_s, when a run records them, are printed as information
 and not used, so old and new runs share one definition (ADR-011).
 
+A task whose agent time is only an upper bound (trace_upper_bound, time_cap) counts D + o at every cap and as a hit.
+With s = D - a, its time at cap c is D when a <= c and D - a + c + o when a > c, so it never exceeds D + o
+whatever the true a is, and the mean and the worst case cannot be understated by an agent time that is too high.
+The sd and so the projection carry no such strict bound.
+
 A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, and the chosen cap is
 the largest eligible one the runs can measure. The share of dev tasks that hit C is printed for every candidate
 and warned about at 10% or more, but it does not block a cap. This departs from ADR-009 as written, which also
@@ -72,6 +77,9 @@ WORST_CASE_LIMIT_H = 16.0
 MIN_RUN_TASKS = 40
 DEFAULT_CAPS = (4.5, 5.0, 5.5, 6.0, 6.5, 7.0)
 
+UNCERTAIN_SOURCES = ('trace_upper_bound', 'time_cap')
+KNOWN_SOURCES = (None, 'harness', 'trace', *UNCERTAIN_SOURCES)
+LIMIT_KEYS = ('timeout_seconds', 'max_tool_calls', 'max_turns')
 SETUP_SOURCES = (
     'duration_s - agent_s (setup and verification)',
     'duration_s (agent loop never started)',
@@ -131,6 +139,8 @@ class Result:
     overshoot_s: float
     agent_s: list[float]
     setup_s: list[float]
+    duration_s: list[float]
+    uncertain: list[bool]
     setup_sources: list[str]
     recorded_means: dict[str, tuple[float, int]]
     no_agent_ids: list[str]
@@ -138,6 +148,10 @@ class Result:
     notes: list[str]
     rows: list[Row]
     chosen: float | None
+
+    @property
+    def uncertain_rows(self) -> int:
+        return sum(self.uncertain)
 
     def row(self, cap: float) -> Row:
         return _row(self, cap)
@@ -154,6 +168,8 @@ def _agent_s(task: dict, run: dict) -> float | None:
         raise TimingError(f'{name}: agent_s is only a lower bound (trace_lower_bound); '
                           're-run tools/report.py on the run for an upper bound')
     if task['agent_s'] is not None:
+        if source not in KNOWN_SOURCES:
+            raise TimingError(f'{name}: agent_s_source {source} is not one the timing tool knows')
         return float(task['agent_s'])
     if source not in (None, 'harness'):
         raise TimingError(f'{name}: agent time is unknown (agent_s null, source {source})')
@@ -217,14 +233,17 @@ def _row(result: Result, cap: float) -> Row:
     c = 60 * cap
     n = len(result.agent_s)
     cut_at = c - CUT_TOLERANCE_S
-    t = [s + (a if a < cut_at else c + result.overshoot_s) for a, s in zip(result.agent_s, result.setup_s)]
+    t = [d + result.overshoot_s if u else s + (a if a < cut_at else c + result.overshoot_s)
+         for a, s, d, u in zip(result.agent_s, result.setup_s, result.duration_s, result.uncertain)]
     mean_t = statistics.fmean(t)
     sd_t = statistics.stdev(t)
     hidden = result.hidden_tasks
     projection = (result.startup_s + hidden * result.hidden_factor * mean_t
                   + 3 * sd_t * math.sqrt(hidden)) / 3600
-    hits = sum(1 for a in result.agent_s if a >= cut_at)
-    worst = (result.startup_s + hidden * (c + result.overshoot_s + statistics.fmean(result.setup_s))) / 3600
+    hits = sum(1 for a, u in zip(result.agent_s, result.uncertain) if u or a >= cut_at)
+    # An uncertain row's own setup is unknown, and its whole duration bounds it.
+    outside = statistics.fmean(d if u else s for s, d, u in zip(result.setup_s, result.duration_s, result.uncertain))
+    worst = (result.startup_s + hidden * (c + result.overshoot_s + outside)) / 3600
     failed = []
     if not projection < PROJECTION_LIMIT_H:
         failed.append('projection')
@@ -255,7 +274,9 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
     agent_s = [0.0 if a is None else a for a in agents]
     used = {source for _, source in setups}
     cap_s = 60 * measured
-    over = [a - cap_s for a in agent_s if a >= cap_s]
+    uncertain = [t.get('agent_s_source') in UNCERTAIN_SOURCES for t, _ in pairs]
+    # An uncertain agent time is a stand-in, so it says nothing about how far a cut task overruns.
+    over = [a - cap_s for a, u in zip(agent_s, uncertain) if a >= cap_s and not u]
     recorded = {key: [float(t[key]) for t, _ in pairs if t.get(key) is not None] for key in ('setup_s', 'verify_s')}
     notes = []
     if measured_cap_minutes is not None and all(s.cap_source != FLAG_CAP_SOURCE for s in summaries):
@@ -269,6 +290,8 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
         overshoot_s=statistics.fmean(over) if over else 0.0,
         agent_s=agent_s,
         setup_s=[s for s, _ in setups],
+        duration_s=[float(t['duration_s']) for t, _ in pairs],
+        uncertain=uncertain,
         setup_sources=[s for s in SETUP_SOURCES if s in used],
         recorded_means={k: (statistics.fmean(v), len(v)) for k, v in recorded.items() if v},
         no_agent_ids=[str(t.get('id')) for (t, _), a in zip(pairs, agents) if a is None],
@@ -283,11 +306,54 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
     return result
 
 
-def gate(runs: list[dict], model: str | None, config_sha256: str | None, allow_small_run: bool = False) -> list[str]:
+def _check_config(runs: list[dict], config_sha256: str) -> None:
+    for run in runs:
+        recorded = run.get('config_sha256')
+        if recorded is not None and not isinstance(recorded, str):
+            raise TimingError(f'run {run.get("label")} has a config_sha256 that is not a string: {recorded!r}')
+        if recorded is None:
+            raise TimingError(f'run {run.get("label")} records no config_sha256; the submission has '
+                              f'{config_sha256[:8]}')
+        if recorded != config_sha256:
+            raise TimingError(f'run {run.get("label")} measured config {recorded[:8]} (prompts or sampling), '
+                              f'but the submission has {config_sha256[:8]}')
+
+
+def _check_health(run: dict) -> None:
+    health = run.get('health')
+    if not isinstance(health, dict):
+        raise TimingError(f'run {run.get("label")} records no health verdict; re-run tools/report.py on the run '
+                          'to write timing_meta.json with one')
+    if health.get('verdict') != 'healthy':
+        reasons = health.get('reasons')
+        detail = '; '.join(str(r) for r in reasons) if isinstance(reasons, list) and reasons else 'no reason given'
+        raise TimingError(f'run {run.get("label")} is not healthy (verdict {health.get("verdict")!r}): {detail}')
+
+
+def _check_limits(runs: list[dict], limits: dict[str, float]) -> None:
+    for run in runs:
+        budgets = run.get('budgets')
+        if not isinstance(budgets, dict):
+            raise TimingError(f'run {run.get("label")} records no budgets, so its call, turn and command limits '
+                              'are not known')
+        for key in LIMIT_KEYS:
+            if budgets.get(key) is None:
+                raise TimingError(f'run {run.get("label")}: {key} is not recorded in its budgets; '
+                                  f'the submission has {limits[key]:g}')
+            if isinstance(budgets[key], bool) or not isinstance(budgets[key], (int, float)):
+                raise TimingError(f'run {run.get("label")}: {key} in its budgets is not a number: {budgets[key]!r}')
+            if budgets[key] != limits[key]:
+                raise TimingError(f'run {run.get("label")}: {key} was {budgets[key]:g}, '
+                                  f'but the submission has {limits[key]:g}')
+
+
+def gate(runs: list[dict], model: str | None, config_sha256: str | None, allow_small_run: bool = False,
+         limits: dict[str, float] | None = None) -> list[str]:
     """Refuse runs that cannot size this submission's cap together; return warnings about what remains.
 
-    model and config_sha256 describe the submission being packed. config_sha256 leaves eval_config.yaml out: the
-    runs are used to change the time cap in it, so only the prompts and sampling have to match.
+    model and config_sha256 describe the submission being packed, and limits holds its timeout_seconds,
+    max_tool_calls and max_turns. config_sha256 leaves eval_config.yaml out, and the runs are used to change the time
+    cap in it, so the limits are compared separately: they change how long a task runs.
     """
     labels = Counter(str(run.get('label')) for run in runs)
     twice = sorted(label for label, n in labels.items() if n > 1)
@@ -299,6 +365,7 @@ def gate(runs: list[dict], model: str | None, config_sha256: str | None, allow_s
             raise TimingError(f'run {label} does not record its model; the submission declares {model}')
         if model is not None and run.get('model') != model:
             raise TimingError(f'run {label} used {run["model"]}, but the submission declares {model}')
+        _check_health(run)
         n = len(run.get('per_task') or [])
         if n < MIN_RUN_TASKS and not allow_small_run:
             raise TimingError(f'run {label} has {n} tasks, fewer than {MIN_RUN_TASKS}; '
@@ -311,11 +378,10 @@ def gate(runs: list[dict], model: str | None, config_sha256: str | None, allow_s
                 'or the submission' for label, sha in hashes.items() if sha is None]
     if len(runs) == 1:
         warnings.append('only one run given; ADR-009 sizes the cap from two sequential dev40 runs')
-    configs = sorted({run.get('config_sha256') for run in runs} - {None})
-    if config_sha256 is not None and configs and configs != [config_sha256]:
-        warnings.append(f'the runs measured prompts or sampling other than the submission being packed (runs config '
-                        f'{", ".join(c[:8] for c in configs)}, submission config {config_sha256[:8]}), so their '
-                        'times may not hold for it')
+    if config_sha256 is not None:
+        _check_config(runs, config_sha256)
+    if limits is not None:
+        _check_limits(runs, limits)
     return warnings
 
 
@@ -357,7 +423,8 @@ def format_table(result: Result) -> str:
         f'timing: {len(result.agent_s)} tasks in {len(result.runs)} run{"s" if len(result.runs) > 1 else ""}, '
         f'measured at {result.measured_cap_minutes:g} min, startup {result.startup_s / 60:.1f} min '
         f'({result.startup_source}), hidden factor {result.hidden_factor:g}, {result.hidden_tasks} hidden tasks',
-        f'agent_s sources: {_counts(dict(sorted(sources.items())))}',
+        f'agent_s sources: {_counts(dict(sorted(sources.items())))}; {result.uncertain_rows} counted at full '
+        f'duration ({", ".join(UNCERTAIN_SOURCES)})',
     ]
     for run in result.runs:
         sha = f'submission {run.submission_sha256[:8]}' if run.submission_sha256 else 'submission sha256 missing'

@@ -1,8 +1,11 @@
+import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 
 import report
 
@@ -73,16 +76,20 @@ def test_json_literal_in_prompt_is_accepted(pack, sub):
     assert run_check(pack, sub) == []
 
 
-def write_timing_meta(path: Path, submission: Path, label='dev40-a', n=40, cap=4.5, model=MODEL, cut=0) -> Path:
+def write_timing_meta(path: Path, submission: Path, label='dev40-a', n=40, cap=4.5, model=MODEL, cut=0,
+                      limits: dict | None = None, source='harness') -> Path:
     """A timing_meta.json as tools/report.py writes it for a run of `submission`; `cut` tasks end at the cap."""
     full, config = report.submission_hashes(submission)
-    tasks = [{'id': f't{k}', 'agent_s': 100.0 + 3 * k, 'duration_s': 110.0 + 3 * k, 'agent_s_source': 'harness'}
+    section = yaml.safe_load((submission / 'eval_config.yaml').read_text())['evaluation']
+    budgets = {k: section[k] for k in ('timeout_seconds', 'max_tool_calls', 'max_turns')}
+    budgets.update(limits or {}, max_time_minutes=cap)
+    tasks = [{'id': f't{k}', 'agent_s': 100.0 + 3 * k, 'duration_s': 110.0 + 3 * k, 'agent_s_source': source}
              for k in range(n - cut)]
     tasks += [{'id': f'c{k}', 'agent_s': cap * 60, 'duration_s': cap * 60 + 10, 'agent_s_source': 'harness'}
               for k in range(cut)]
     path.write_text(json.dumps({
         'label': label, 'model': model, 'vllm_startup_s': 400.0, 'pre_vllm_s': 100.0,
-        'run_cfg': {'label': label, 'concurrency': 1}, 'budgets': {'max_time_minutes': cap}, 'per_task': tasks,
+        'run_cfg': {'label': label, 'concurrency': 1}, 'budgets': budgets, 'health': {'verdict': 'healthy', 'reasons': [], 'checks': {}}, 'per_task': tasks,
         'submission_sha256': full, 'config_sha256': config}))
     return path
 
@@ -137,6 +144,11 @@ def test_timing_problem_when_the_cap_is_not_measurable(pack, sub, tmp_path, caps
     (lambda tmp, sub: [str(tmp / 'a.json'), str(tmp / 'other.json')], 'different submissions'),
     (lambda tmp, sub: [str(tmp / 'e4b.json')], 'gemma-4-e4b'),
     (lambda tmp, sub: [str(tmp / 'no-tasks.json')], 'per_task'),
+    (lambda tmp, sub: [str(tmp / 'calls.json')], 'max_tool_calls was 40'),
+    (lambda tmp, sub: [str(tmp / 'config.json')], 'measured config'),
+    (lambda tmp, sub: [str(tmp / 'no-budgets.json'), '--measured-cap-minutes', '4.5'], 'records no budgets'),
+    (lambda tmp, sub: [str(tmp / 'no-health.json')], 'records no health verdict'),
+    (lambda tmp, sub: [str(tmp / 'unhealthy.json')], 'llm errors 3'),
 ])
 def test_timing_refusals_exit_through_the_timing_message(pack, sub, tmp_path, capsys, setup, message):
     (tmp_path / 'bad.json').write_text('{"label": ')
@@ -148,7 +160,13 @@ def test_timing_refusals_exit_through_the_timing_message(pack, sub, tmp_path, ca
     shutil.copytree(sub, other)
     append_prompt(other, 'Be brief.')
     write_timing_meta(tmp_path / 'other.json', other, label='dev40-b')
+    write_timing_meta(tmp_path / 'calls.json', sub, limits={'max_tool_calls': 40})
     meta = json.loads((tmp_path / 'a.json').read_text())
+    (tmp_path / 'config.json').write_text(json.dumps({**meta, 'config_sha256': 'f' * 64}))
+    (tmp_path / 'no-budgets.json').write_text(json.dumps({k: v for k, v in meta.items() if k != 'budgets'}))
+    (tmp_path / 'no-health.json').write_text(json.dumps({k: v for k, v in meta.items() if k != 'health'}))
+    (tmp_path / 'unhealthy.json').write_text(json.dumps(
+        {**meta, 'health': {'verdict': 'unhealthy', 'reasons': ['llm errors 3'], 'checks': {}}}))
     del meta['per_task']
     (tmp_path / 'no-tasks.json').write_text(json.dumps(meta))
     with pytest.raises(SystemExit) as exc:
@@ -165,3 +183,100 @@ def test_ignored_flags_are_noted(pack, sub, tmp_path, capsys):
     assert 'note: --measured-cap-minutes is ignored: every run records the cap it was taken at' in out
     pack.main([str(sub), '--no-zip', '--measured-cap-minutes', '4'])
     assert 'note: --measured-cap-minutes is ignored without --timing' in capsys.readouterr().out
+
+
+GATE_KEYS = {'zip_sha256', 'submission', 'submission_sha256', 'config_sha256', 'max_time_minutes', 'projection_h',
+             'worst_case_h', 'hidden_factor', 'hidden_tasks', 'measured_cap_minutes', 'uncertain_rows', 'runs',
+             'warnings', 'created', 'verdict'}
+
+
+def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub, cut=8, source='trace_upper_bound')
+    out = tmp_path / 'out' / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    record_path = out.parent / 'submission.gate.json'
+    record = json.loads(record_path.read_text(encoding='utf-8'))
+    full, config = report.submission_hashes(sub)
+    assert set(record) == GATE_KEYS
+    assert record['zip_sha256'] == hashlib.sha256(out.read_bytes()).hexdigest()
+    assert (record['submission'], record['submission_sha256'], record['config_sha256']) == ('submission', full, config)
+    assert record['verdict'] == 'pass' and record['max_time_minutes'] == 4.5 and record['measured_cap_minutes'] == 4.5
+    assert record['hidden_tasks'] == 120 and record['hidden_factor'] == 1.1 and record['uncertain_rows'] == 32
+    assert record['runs'] == [{'label': 'dev40-a', 'tasks': 40, 'submission_sha256': full}]
+    assert any('hit share 1.00' in w for w in record['warnings'])
+    assert any('only one run' in w for w in record['warnings'])
+    assert isinstance(record['projection_h'], float) and isinstance(record['worst_case_h'], float)
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', record['created'])
+    assert record_path.read_text(encoding='utf-8').startswith('{\n  "')
+    assert f'gate record written to {record_path}' in capsys.readouterr().out
+
+
+def test_zip_without_timing_gets_no_record_and_loses_a_stale_one(pack, sub, tmp_path):
+    out = tmp_path / 'submission.zip'
+    stale = tmp_path / 'submission.gate.json'
+    stale.write_text('{}')
+    pack.main([str(sub), '--out', str(out)])
+    assert out.exists() and not stale.exists()
+
+
+def test_no_record_with_no_zip(pack, sub, tmp_path):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    pack.main([str(sub), '--no-zip', '--out', str(tmp_path / 'submission.zip'), '--timing', str(meta)])
+    assert not (tmp_path / 'submission.gate.json').exists()
+
+
+def test_no_record_when_a_check_fails(pack, sub, tmp_path):
+    meta = write_timing_meta(tmp_path / 'a.json', sub, cap=4.0)
+    out = tmp_path / 'submission.zip'
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--out', str(out), '--timing', str(meta), '--caps', '4'])
+    assert exc.value.code == 1
+    assert not out.exists() and not (tmp_path / 'submission.gate.json').exists()
+    append_prompt(sub, 'Use {foo} here.')
+    meta = write_timing_meta(tmp_path / 'b.json', sub)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    assert exc.value.code == 1
+    assert not out.exists() and not (tmp_path / 'submission.gate.json').exists()
+
+
+def test_record_holds_the_warnings_that_check_prints(pack, sub, tmp_path, capsys):
+    append_prompt(sub, 'Hint: {foo?}')
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    printed = [line.removeprefix('warning: ') for line in capsys.readouterr().out.splitlines()
+               if line.startswith('warning: ')]
+    record = json.loads((tmp_path / 'submission.gate.json').read_text())
+    assert any("optional placeholder '{foo?}'" in w for w in record['warnings'])
+    assert sorted(record['warnings']) == sorted(printed)
+
+
+def test_submission_changed_while_packing_is_refused(pack, sub, tmp_path, capsys, monkeypatch):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'submission.zip'
+    zip_submission = pack.zip_submission
+
+    def edit_then_zip(submission, target):
+        append_prompt(submission, 'Added after the gate.')
+        zip_submission(submission, target)
+
+    monkeypatch.setattr(pack, 'zip_submission', edit_then_zip)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    assert exc.value.code == 1
+    assert 'PROBLEM: the submission changed while packing' in capsys.readouterr().out
+    assert not out.exists() and not (tmp_path / 'submission.gate.json').exists()
+
+
+def test_gate_record_is_written_through_a_temporary_file(pack, sub, tmp_path, monkeypatch):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'out' / 'submission.zip'
+    replaced = []
+    real_replace = pack.os.replace
+    monkeypatch.setattr(pack.os, 'replace', lambda src, dst: (replaced.append((Path(src), Path(dst))),
+                                                              real_replace(src, dst)))
+    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    assert len(replaced) == 1 and replaced[0][1] == out.parent / 'submission.gate.json'
+    assert replaced[0][0].parent == out.parent and not replaced[0][0].exists()
+    assert sorted(p.name for p in out.parent.iterdir()) == ['submission.gate.json', 'submission.zip']
