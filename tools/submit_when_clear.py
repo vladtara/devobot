@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 COMPETITION = 'gemma-4-developer-agent'
 
@@ -46,15 +47,57 @@ def state(row: dict[str, str]) -> str:
     return (row.get('status') or '').rsplit('.', 1)[-1].upper()
 
 
-def main() -> int:
+class Decision(NamedTuple):
+    action: str  # done, wait, stop or submit
+    reason: str
+    ref: str | None = None  # the watched submission, None until it exists
+
+
+def decide(rows: list[dict[str, str]], message: str,
+           after: str | None = None, after_message: str | None = None) -> Decision:
+    if any((r.get('description') or '') == message for r in rows):
+        return Decision('done', 'a submission with this message already exists; nothing to do')
+
+    if after is not None:
+        watched = next((r for r in rows if r.get('ref') == after), None)
+        if watched is None:
+            return Decision('stop', f'submission {after} not found in the listing')
+    else:
+        matches = [r for r in rows if (r.get('description') or '') == after_message]
+        if not matches:
+            return Decision('wait', f'waiting for a submission described {after_message!r} to appear')
+        # Dates are zero-padded ISO text, so string order is time order.
+        watched = max(matches, key=lambda r: r.get('date') or '')
+
+    ref = watched.get('ref')
+    st = state(watched)
+    score = (watched.get('publicScore') or '').strip()
+    pending = [r.get('ref') for r in rows if state(r) == 'PENDING']
+    if st == 'PENDING' or pending:
+        return Decision('wait', f'waiting: {ref} state={st} pending={pending}', ref)
+    # An errored or unscored run means the package shape may be broken, and
+    # the next entry shares that shape, so a person should look first.
+    if st != 'COMPLETE' or not score:
+        return Decision('stop', f'watched {ref} ended as state={st} publicScore={score!r}; not submitting', ref)
+    return Decision('submit', f'watched {ref} scored {score}', ref)
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--zip', required=True, help='submission zip to send')
     ap.add_argument('--message', required=True, help='submission description; also used to detect an earlier send')
-    ap.add_argument('--after', required=True, help='ref of the submission that must finish first')
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument('--after', help='ref of the submission that must finish first')
+    which.add_argument('--after-message', help='description of the submission that must finish first, '
+                       'for one that is not submitted yet')
     ap.add_argument('--poll-minutes', type=float, default=10.0)
     ap.add_argument('--max-hours', type=float, default=72.0)
     ap.add_argument('--dry-run', action='store_true', help='print the parsed state and exit')
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     deadline = time.monotonic() + args.max_hours * 3600
     while time.monotonic() < deadline:
@@ -63,32 +106,28 @@ def main() -> int:
             time.sleep(args.poll_minutes * 60)
             continue
 
-        if any((r.get('description') or '') == args.message for r in rows):
-            log('a submission with this message already exists; nothing to do')
+        d = decide(rows, args.message, args.after, args.after_message)
+        if d.action == 'done':
+            log(d.reason)
             return 0
-
-        watched = next((r for r in rows if r.get('ref') == args.after), None)
-        if watched is None:
-            log(f'submission {args.after} not found in the listing')
-            return 2
-        st = state(watched)
-        score = (watched.get('publicScore') or '').strip()
-        pending = [r.get('ref') for r in rows if state(r) == 'PENDING']
         if args.dry_run:
-            log(f'watched {args.after}: state={st} publicScore={score!r} pending={pending}')
+            if d.ref is None:
+                log(d.reason)
+                return 2 if d.action == 'stop' else 0
+            watched = next(r for r in rows if r.get('ref') == d.ref)
+            pending = [r.get('ref') for r in rows if state(r) == 'PENDING']
+            score = (watched.get('publicScore') or '').strip()
+            log(f'watched {d.ref}: state={state(watched)} publicScore={score!r} pending={pending}')
             return 0
-
-        if st == 'PENDING' or pending:
-            log(f'waiting: {args.after} state={st} pending={pending}')
+        if d.action == 'wait':
+            log(d.reason)
             time.sleep(args.poll_minutes * 60)
             continue
-        # An errored or unscored run means the package shape may be broken, and
-        # the next entry shares that shape, so a person should look first.
-        if st != 'COMPLETE' or not score:
-            log(f'watched {args.after} ended as state={st} publicScore={score!r}; not submitting')
+        if d.action == 'stop':
+            log(d.reason)
             return 2
 
-        log(f'watched {args.after} scored {score}; submitting {args.zip}')
+        log(f'{d.reason}; submitting {args.zip}')
         try:
             res = subprocess.run(
                 ['kaggle', 'competitions', 'submit', COMPETITION, '-f', args.zip, '-m', args.message],
