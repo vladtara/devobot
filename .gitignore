@@ -18,3 +18,4 @@ submission.zip
 .idea/
 .vscode/
 .docs
+.claude/settings.local.json
