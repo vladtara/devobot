@@ -25,3 +25,11 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 - The model copies literal commands and ignores descriptive rules.
 - For v0 the time cap was not the limit: nothing resolved after 4.5 minutes. For v2 it is: resolved tasks end as late as 258 s of 270 and one resolved at the cut.
 - The largest failure class is behaviour the issue text does not state, which no procedure change reaches.
+
+## Leaderboard runs
+
+Public scores, one row per scored run. One submission per day is allowed (`max_daily_submissions` 1). Repeats of one config are pooled by their mean (ADR-010).
+
+| Sent (UTC) | Ref | Config | Public score | Note |
+|---|---|---|---|---|
+| 2026-11-10 13:47 | 58203007 | E4B v0 (`submission-e4b/`): single agent, six tools, 30 calls, 4.25 min cap | 0.03 | Finished before 21:03 UTC, at most 7.3 hours after it was sent. |
