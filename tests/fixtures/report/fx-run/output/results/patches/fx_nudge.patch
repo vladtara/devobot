@@ -1,0 +1,10 @@
+diff --git a/pkg/io.py b/pkg/io.py
+index 3f1c2aa..8b0d9e1 100644
+--- a/pkg/io.py
++++ b/pkg/io.py
+@@ -5,4 +5,5 @@ def write(path, text):
+     with open(path, "w") as fh:
+         fh.write(text)
++        fh.flush()
+     return len(text)
+ 

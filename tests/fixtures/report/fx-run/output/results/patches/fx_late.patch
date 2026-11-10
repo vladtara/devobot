@@ -1,0 +1,10 @@
+diff --git a/pkg/fmt.py b/pkg/fmt.py
+index 3f1c2aa..8b0d9e1 100644
+--- a/pkg/fmt.py
++++ b/pkg/fmt.py
+@@ -201,4 +201,4 @@ def width(text):
+     for ch in text:
+         if ch == "\t":
+-            total += 4
++            total += 8
+         else:

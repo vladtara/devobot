@@ -1,0 +1,312 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "agent": {
+    "name": "adk-eval-core",
+    "version": "1.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "You are a careful software engineer.",
+      "extra": {
+        "event_type": "system_instruction",
+        "elapsed_s": 10.0,
+        "timestamp": 1800001010.0,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "You are evaluating a software engineering task.",
+      "extra": {
+        "event_type": "task_prompt",
+        "elapsed_s": 10.0,
+        "timestamp": 1800001010.0,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "message": "Read the loader first.",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3",
+          "function_name": "read_file",
+          "arguments": {
+            "filepath": "pkg/core.py",
+            "start_line\"": 10
+          },
+          "extra": {
+            "elapsed_s": 15.0,
+            "timestamp": 1800001015.0,
+            "author": "coder"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"pkg/core.py\", \"content\": \"...\", \"start_line\": 1, \"end_line\": 40, \"total_lines\": 40, \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 16.0,
+          "timestamp": 1800001016.0,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3007,
+        "completion_tokens": 1100,
+        "total_tokens": 4107
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 15.0,
+        "timestamp": 1800001015.0,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 4,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_5",
+          "function_name": "write_file",
+          "arguments": {
+            "filepath": "/tmp/repro.py",
+            "content": "import pkg\n"
+          },
+          "extra": {
+            "elapsed_s": 20.0,
+            "timestamp": 1800001020.0,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3407,
+              "completion_tokens": 120,
+              "total_tokens": 3527
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"error\", \"error_type\": \"FileWriteError\", \"error_message\": \"Path traversal detected: '/tmp/repro.py' escapes workspace root.\"}",
+        "extra": {
+          "tool_name": "write_file",
+          "elapsed_s": 20.5,
+          "timestamp": 1800001020.5,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3407,
+        "completion_tokens": 120,
+        "total_tokens": 3527
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 20.0,
+        "timestamp": 1800001020.0,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 5,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_7",
+          "function_name": "edit_file",
+          "arguments": {
+            "filepath": "pkg/core.py",
+            "old_string": "        return None\n",
+            "new_string": "        return None\n    data = data.strip()\n"
+          },
+          "extra": {
+            "elapsed_s": 30.0,
+            "timestamp": 1800001030.0,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3807,
+              "completion_tokens": 120,
+              "total_tokens": 3927
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"pkg/core.py\", \"occurrences\": 1, \"strategy\": \"exact\", \"diff\": \"@@ edited @@\", \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "edit_file",
+          "elapsed_s": 31.0,
+          "timestamp": 1800001031.0,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3807,
+        "completion_tokens": 120,
+        "total_tokens": 3927
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 30.0,
+        "timestamp": 1800001030.0,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 6,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "python -c \"import pkg\""
+          },
+          "extra": {
+            "elapsed_s": 50.0,
+            "timestamp": 1800001050.0,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 1707,
+              "completion_tokens": 120,
+              "total_tokens": 1827
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 55.0,
+          "timestamp": 1800001055.0,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 1707,
+        "completion_tokens": 120,
+        "total_tokens": 1827
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 50.0,
+        "timestamp": 1800001050.0,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 7,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_11",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "timeout 30 python -m pytest tests/test_core.py -q --tb=line | tail -n 30"
+          },
+          "extra": {
+            "elapsed_s": 60.0,
+            "timestamp": 1800001060.0,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 2107,
+              "completion_tokens": 120,
+              "total_tokens": 2227
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"1 passed in 0.12s\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 62.0,
+          "timestamp": 1800001062.0,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 2107,
+        "completion_tokens": 120,
+        "total_tokens": 2227
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 60.0,
+        "timestamp": 1800001060.0,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 8,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_13",
+          "function_name": "submit_patch",
+          "arguments": {},
+          "extra": {
+            "elapsed_s": 69.0,
+            "timestamp": 1800001069.0,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 2507,
+              "completion_tokens": 120,
+              "total_tokens": 2627
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"patch_size\": 210, \"files_changed\": 1}",
+        "extra": {
+          "tool_name": "submit_patch",
+          "elapsed_s": 70.0,
+          "timestamp": 1800001070.0,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 2507,
+        "completion_tokens": 120,
+        "total_tokens": 2627
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 69.0,
+        "timestamp": 1800001069.0,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 9,
+      "source": "agent",
+      "message": "The loader now strips input before parsing.",
+      "metrics": {
+        "prompt_tokens": 2907,
+        "completion_tokens": 120,
+        "total_tokens": 3027
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "final",
+        "elapsed_s": 75.0,
+        "timestamp": 1800001075.0,
+        "author": "coder"
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 19449,
+    "total_completion_tokens": 1820,
+    "total_cached_tokens": 0,
+    "total_tokens": 21269,
+    "total_steps": 9
+  }
+}

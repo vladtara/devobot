@@ -1,0 +1,16 @@
+{
+ "label": "fx-run",
+ "concurrency": 1,
+ "task_ids": [
+  "fx_submit",
+  "fx_timecap",
+  "fx_toolcap",
+  "fx_turncap",
+  "fx_nudge",
+  "fx_overflow",
+  "fx_zero",
+  "fx_late",
+  "fx_setup"
+ ],
+ "max_time_minutes": 7.0
+}

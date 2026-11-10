@@ -1,0 +1,10 @@
+diff --git a/pkg/core.py b/pkg/core.py
+index 3f1c2aa..8b0d9e1 100644
+--- a/pkg/core.py
++++ b/pkg/core.py
+@@ -11,4 +11,5 @@ def load(path):
+     if not data:
+         return None
++    data = data.strip()
+     return parse(data)
+ 

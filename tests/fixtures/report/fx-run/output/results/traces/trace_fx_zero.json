@@ -1,0 +1,38 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "agent": {
+    "name": "adk-eval-core",
+    "version": "1.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "You are a careful software engineer.",
+      "extra": {
+        "event_type": "system_instruction",
+        "elapsed_s": 10.0,
+        "timestamp": 1800002460.6,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "You are evaluating a software engineering task.",
+      "extra": {
+        "event_type": "task_prompt",
+        "elapsed_s": 10.0,
+        "timestamp": 1800002460.6,
+        "author": "harness"
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 0,
+    "total_completion_tokens": 0,
+    "total_cached_tokens": 0,
+    "total_tokens": 0,
+    "total_steps": 2
+  }
+}
