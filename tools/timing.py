@@ -1,0 +1,392 @@
+"""Choose the per-task time cap from measured sequential runs (ADR-009, amended by ADR-011).
+
+Input is the parsed timing_meta.json that tools/report.py writes for each concurrency-1 dev run; a raw
+run_meta.json of the current notebooks/eval/eval.py also works. The math is pure: no harness imports, no file
+access.
+
+For a candidate cap C, task i takes t_i = s_i + min(a_i, C), where a_i is its agent-loop seconds and
+s_i = duration_s - a_i, clamped at 0, is the rest of the task: setup and verification. A task cut at the cap
+counts C plus the overshoot o instead. setup_s and verify_s, when a run records them, are printed as information
+and not used, so old and new runs share one definition (ADR-011).
+
+A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, and the chosen cap is
+the largest eligible one the runs can measure. The share of dev tasks that hit C is printed for every candidate
+and warned about at 10% or more, but it does not block a cap. This departs from ADR-009 as written, which also
+asked for a share under 10%: the share falls as C rises while the projection rises, so as a condition it could
+only veto, and a veto on every cap makes no submission safer (.docs/adr/ADR-011-hit-share-is-a-warning.md).
+
+Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
+site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
+- per_task duration_s is the whole task: evaluate.py:233 starts the clock before container setup, evaluate.py:363
+  hands it to verification, and harness/verification.py:685 stops it after the tests ran. It covers setup, the
+  agent loop and verification. Whether the scorer's 12 hours count verification is not verified (ADR-011), so
+  s_i keeps it.
+- max_time_minutes caps only the agent loop, but the loop's own clock is not
+  the cap's clock. asyncio.timeout(time_minutes * 60) is created at
+  harness/agent_runner.py:725 and fixes its deadline at that call
+  (asyncio/timeouts.py:146, loop.time() + delay). The agent clock starts later,
+  at harness/agent_runner.py:780 (context.start_agent_session), and freezes at
+  :1046 (stop_agent_session). The between-turn checks (:867, :925) read
+  context.elapsed_seconds, which is that agent clock (context.py:453-457), so
+  they can only fire after the hard deadline has passed. The setup gap
+  between :725 and :780 is milliseconds, so a cut task can record just under
+  the cap, and CUT_TOLERANCE_S treats such a task as cut. The unwind up to
+  :1046 can take seconds. run_command_tool is synchronous
+  (tools/execution.py:149, :158), the harness drives the agent with
+  runner.run_async (harness/agent_runner.py:806), and ADK awaits the tool
+  call directly (google/adk/flows/llm_flows/functions.py:1100-1106), which
+  runs a synchronous tool body to completion
+  (google/adk/tools/function_tool.py:237-238). The timeout's cancel therefore
+  arrives only after a command in flight returns. That command's timeout is
+  max(5, int(remaining)) (tools/execution.py:37), so on the subprocess
+  sandbox, which kills the process group at the timeout
+  (adk_eval_core/sandbox/subprocess_sandbox.py:81, :112), a task can run
+  about 5 s past the deadline. The overshoot term o carries this overrun.
+  The Docker sandbox wraps commands in `timeout -k 5s` (sandbox/docker.py:705)
+  and can add about 5 s more; the bound above is for the subprocess sandbox.
+- agent_s_source says where a_i comes from: harness (the eval.py record of the harness agent timer; a raw
+  run_meta.json has no source and is read the same way), trace, trace_upper_bound (the trace gave only a lower
+  bound, so an upper bound stands in) or time_cap (no usable trace and the session ended at the cap). A null
+  agent_s from the harness means the agent loop never started. The harness reports agent_duration as 0.0 in that
+  case (context.py:438-439); the model counts it as zero agent seconds and the whole duration as s_i. Any other
+  agent time that is not known is refused rather than read as zero: a null from another source, a lower bound
+  (trace_lower_bound), a row whose eval.py record failed (record_error) unless tools/report.py rebuilt it from the
+  trace, and a null in a run whose eval.py agent hook recorded no task.
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+HIDDEN_TASKS = 120
+CUT_TOLERANCE_S = 1.0
+HIDDEN_FACTOR_FLOOR = 1.10
+EXCLUDED_CAP_MINUTES = 8.0
+PROJECTION_LIMIT_H = 11.0
+HIT_SHARE_LIMIT = 0.10
+WORST_CASE_LIMIT_H = 16.0
+MIN_RUN_TASKS = 40
+DEFAULT_CAPS = (4.5, 5.0, 5.5, 6.0, 6.5, 7.0)
+
+SETUP_SOURCES = (
+    'duration_s - agent_s (setup and verification)',
+    'duration_s (agent loop never started)',
+)
+RAW_SOURCE = 'harness (raw run_meta.json)'
+FLAG_CAP_SOURCE = '--measured-cap-minutes'
+
+
+class TimingError(ValueError):
+    pass
+
+
+@dataclass
+class Row:
+    cap: float
+    measurable: bool
+    mean_t: float = 0.0
+    sd_t: float = 0.0
+    projection_h: float = 0.0
+    hit_share: float = 0.0
+    worst_h: float = 0.0
+    failed: list[str] = field(default_factory=list)
+    hits: int = 0
+    tasks: int = 0
+
+    @property
+    def eligible(self) -> bool:
+        return self.measurable and not self.failed
+
+    @property
+    def hit_warning(self) -> str | None:
+        if not self.measurable or self.hit_share < HIT_SHARE_LIMIT:
+            return None
+        return f'hit share {self.hit_share:.2f}: the cap binds for {self.hits} of {self.tasks} dev tasks'
+
+
+@dataclass
+class RunSummary:
+    label: str
+    tasks: int
+    model: str | None
+    cap: float
+    cap_source: str
+    startup_s: float
+    startup_source: str
+    sources: dict[str, int]
+    submission_sha256: str | None
+
+
+@dataclass
+class Result:
+    measured_cap_minutes: float
+    startup_s: float
+    startup_source: str
+    hidden_tasks: int
+    hidden_factor: float
+    overshoot_s: float
+    agent_s: list[float]
+    setup_s: list[float]
+    setup_sources: list[str]
+    recorded_means: dict[str, tuple[float, int]]
+    no_agent_ids: list[str]
+    runs: list[RunSummary]
+    notes: list[str]
+    rows: list[Row]
+    chosen: float | None
+
+    def row(self, cap: float) -> Row:
+        return _row(self, cap)
+
+
+def _agent_s(task: dict, run: dict) -> float | None:
+    """The task's agent seconds, None when the loop never started; agent time that is not known is refused."""
+    source = task.get('agent_s_source')
+    name = f'task {task.get("id")}'
+    if 'record_error' in task and source in (None, 'harness'):
+        raise TimingError(f'{name}: its eval.py record failed (record_error), so agent_s is not known; '
+                          'pass the timing_meta.json that tools/report.py writes for the run')
+    if source == 'trace_lower_bound':
+        raise TimingError(f'{name}: agent_s is only a lower bound (trace_lower_bound); '
+                          're-run tools/report.py on the run for an upper bound')
+    if task['agent_s'] is not None:
+        return float(task['agent_s'])
+    if source not in (None, 'harness'):
+        raise TimingError(f'{name}: agent time is unknown (agent_s null, source {source})')
+    if source is None and (run.get('recording') or {}).get('agent_hook') is False:
+        raise TimingError(f'{name}: the eval.py agent hook recorded no task in run {run.get("label")}, so a null '
+                          'agent_s does not mean the loop never started; pass the timing_meta.json that '
+                          'tools/report.py writes for the run')
+    return None
+
+
+def _task_setup(task: dict, agent: float | None) -> tuple[float, str]:
+    if task.get('duration_s') is None:
+        raise TimingError(f'task {task.get("id")} has no duration_s')
+    if agent is None:
+        return float(task['duration_s']), SETUP_SOURCES[1]
+    return max(0.0, float(task['duration_s']) - agent), SETUP_SOURCES[0]
+
+
+def _run_cap(run: dict, flag: float | None) -> tuple[float, str]:
+    budgets = run.get('budgets') or {}
+    cfg = run.get('run_cfg') or {}
+    for value, source in ((budgets.get('max_time_minutes'), 'budgets'), (cfg.get('max_time_minutes'), 'run_cfg'),
+                          (flag, FLAG_CAP_SOURCE)):
+        if value is not None:
+            return float(value), source
+    raise TimingError('run_meta does not record the time cap it was taken at; pass --measured-cap-minutes')
+
+
+def _run_startup(run: dict) -> tuple[float, str]:
+    if run.get('pre_vllm_s') is None:
+        return float(run['vllm_startup_s']), ('vllm_startup_s only; pre_vllm_s is not recorded, so startup is '
+                                              'understated by an unknown amount')
+    return float(run['vllm_startup_s']) + float(run['pre_vllm_s']), 'vllm_startup_s + pre_vllm_s'
+
+
+def _summarize(run: dict, number: int, flag: float | None) -> RunSummary:
+    label = str(run.get('label') or f'run {number}')
+    tasks = run.get('per_task')
+    if not isinstance(tasks, list) or not tasks:
+        raise TimingError(f'{label}: per_task is missing or empty')
+    if not all(isinstance(t, dict) for t in tasks):
+        raise TimingError(f'{label}: per_task holds an entry that is not an object')
+    if run.get('vllm_startup_s') is None:
+        raise TimingError(f'{label} does not record vllm_startup_s')
+    concurrency = (run.get('run_cfg') or {}).get('concurrency')
+    if concurrency != 1:
+        raise TimingError(f'timing runs must use concurrency 1 (ADR-009), found {concurrency}')
+    if any('agent_s' not in t for t in tasks):
+        raise TimingError('a run_meta predates the agent-time field (per_task agent_s); '
+                          're-take the run with the current notebooks/eval/eval.py')
+    cap, cap_source = _run_cap(run, flag)
+    startup, startup_source = _run_startup(run)
+    sources = Counter(t.get('agent_s_source', RAW_SOURCE) for t in tasks)
+    return RunSummary(label, len(tasks), run.get('model'), cap, cap_source, startup, startup_source,
+                      dict(sorted(sources.items())), run.get('submission_sha256'))
+
+
+def _row(result: Result, cap: float) -> Row:
+    if cap > result.measured_cap_minutes:
+        return Row(cap, measurable=False)
+    c = 60 * cap
+    n = len(result.agent_s)
+    cut_at = c - CUT_TOLERANCE_S
+    t = [s + (a if a < cut_at else c + result.overshoot_s) for a, s in zip(result.agent_s, result.setup_s)]
+    mean_t = statistics.fmean(t)
+    sd_t = statistics.stdev(t)
+    hidden = result.hidden_tasks
+    projection = (result.startup_s + hidden * result.hidden_factor * mean_t
+                  + 3 * sd_t * math.sqrt(hidden)) / 3600
+    hits = sum(1 for a in result.agent_s if a >= cut_at)
+    worst = (result.startup_s + hidden * (c + result.overshoot_s + statistics.fmean(result.setup_s))) / 3600
+    failed = []
+    if not projection < PROJECTION_LIMIT_H:
+        failed.append('projection')
+    if not worst < WORST_CASE_LIMIT_H:
+        failed.append('worst case')
+    return Row(cap, True, mean_t, sd_t, projection, hits / n, worst, failed, hits, n)
+
+
+def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks: int = HIDDEN_TASKS,
+            hidden_factor: float = HIDDEN_FACTOR_FLOOR, startup_minutes: float | None = None,
+            measured_cap_minutes: float | None = None) -> Result:
+    if hidden_factor < HIDDEN_FACTOR_FLOOR:
+        raise TimingError(f'hidden factor {hidden_factor} is below the {HIDDEN_FACTOR_FLOOR:.2f} floor (ADR-009)')
+    if any(c >= EXCLUDED_CAP_MINUTES for c in caps):
+        raise TimingError(f'a candidate of {EXCLUDED_CAP_MINUTES:.0f} minutes or more is not allowed (ADR-009)')
+    if not runs:
+        raise TimingError('no run given')
+    summaries = [_summarize(run, k, measured_cap_minutes) for k, run in enumerate(runs, start=1)]
+    caps_taken = {s.cap for s in summaries}
+    if len(caps_taken) > 1:
+        raise TimingError(f'runs were taken at different caps: {sorted(caps_taken)}')
+    measured = summaries[0].cap
+    pairs = [(t, run) for run in runs for t in run['per_task']]
+    if len(pairs) < 2:
+        raise TimingError('need at least 2 tasks for a standard deviation')
+    agents = [_agent_s(t, run) for t, run in pairs]
+    setups = [_task_setup(t, a) for (t, _), a in zip(pairs, agents)]
+    agent_s = [0.0 if a is None else a for a in agents]
+    used = {source for _, source in setups}
+    cap_s = 60 * measured
+    over = [a - cap_s for a in agent_s if a >= cap_s]
+    recorded = {key: [float(t[key]) for t, _ in pairs if t.get(key) is not None] for key in ('setup_s', 'verify_s')}
+    notes = []
+    if measured_cap_minutes is not None and all(s.cap_source != FLAG_CAP_SOURCE for s in summaries):
+        notes.append('--measured-cap-minutes is ignored: every run records the cap it was taken at')
+    result = Result(
+        measured_cap_minutes=measured,
+        startup_s=max(s.startup_s for s in summaries) if startup_minutes is None else startup_minutes * 60,
+        startup_source='largest measured' if startup_minutes is None else '--startup-minutes',
+        hidden_tasks=hidden_tasks,
+        hidden_factor=hidden_factor,
+        overshoot_s=statistics.fmean(over) if over else 0.0,
+        agent_s=agent_s,
+        setup_s=[s for s, _ in setups],
+        setup_sources=[s for s in SETUP_SOURCES if s in used],
+        recorded_means={k: (statistics.fmean(v), len(v)) for k, v in recorded.items() if v},
+        no_agent_ids=[str(t.get('id')) for (t, _), a in zip(pairs, agents) if a is None],
+        runs=summaries,
+        notes=notes,
+        rows=[],
+        chosen=None,
+    )
+    result.rows = [_row(result, cap) for cap in caps]
+    eligible = [r.cap for r in result.rows if r.eligible]
+    result.chosen = max(eligible) if eligible else None
+    return result
+
+
+def gate(runs: list[dict], model: str | None, config_sha256: str | None, allow_small_run: bool = False) -> list[str]:
+    """Refuse runs that cannot size this submission's cap together; return warnings about what remains.
+
+    model and config_sha256 describe the submission being packed. config_sha256 leaves eval_config.yaml out: the
+    runs are used to change the time cap in it, so only the prompts and sampling have to match.
+    """
+    labels = Counter(str(run.get('label')) for run in runs)
+    twice = sorted(label for label, n in labels.items() if n > 1)
+    if twice:
+        raise TimingError(f'run {twice[0]} is given more than once')
+    for run in runs:
+        label = run.get('label')
+        if model is not None and run.get('model') is None:
+            raise TimingError(f'run {label} does not record its model; the submission declares {model}')
+        if model is not None and run.get('model') != model:
+            raise TimingError(f'run {label} used {run["model"]}, but the submission declares {model}')
+        n = len(run.get('per_task') or [])
+        if n < MIN_RUN_TASKS and not allow_small_run:
+            raise TimingError(f'run {label} has {n} tasks, fewer than {MIN_RUN_TASKS}; '
+                              'pass --allow-small-run to use it anyway')
+    hashes = {run.get('label'): run.get('submission_sha256') for run in runs}
+    if len(set(hashes.values()) - {None}) > 1:
+        raise TimingError('the runs measured different submissions: '
+                          + ', '.join(f'{label} {sha[:8]}' for label, sha in hashes.items() if sha))
+    warnings = [f'run {label} has no submission_sha256, so it cannot be checked against the other runs '
+                'or the submission' for label, sha in hashes.items() if sha is None]
+    if len(runs) == 1:
+        warnings.append('only one run given; ADR-009 sizes the cap from two sequential dev40 runs')
+    configs = sorted({run.get('config_sha256') for run in runs} - {None})
+    if config_sha256 is not None and configs and configs != [config_sha256]:
+        warnings.append(f'the runs measured prompts or sampling other than the submission being packed (runs config '
+                        f'{", ".join(c[:8] for c in configs)}, submission config {config_sha256[:8]}), so their '
+                        'times may not hold for it')
+    return warnings
+
+
+def judge_cap(result: Result, cap: float) -> list[str]:
+    if cap >= EXCLUDED_CAP_MINUTES:
+        return [f'max_time_minutes {cap:g} is {EXCLUDED_CAP_MINUTES:.0f} minutes or more, which ADR-009 does not allow']
+    row = result.row(cap)
+    if not row.measurable:
+        return [f'max_time_minutes {cap:g} is not measurable: the runs were taken at {result.measured_cap_minutes:g} min']
+    if row.failed:
+        return [f'max_time_minutes {cap:g} is not eligible under ADR-009 and ADR-011: failed {", ".join(row.failed)}']
+    return []
+
+
+def cap_warning(result: Result, cap: float) -> str | None:
+    if cap >= EXCLUDED_CAP_MINUTES:
+        return None
+    return result.row(cap).hit_warning
+
+
+def format_cap(result: Result, cap: float) -> str:
+    """The row of the submission's own cap, printed also when it is not a candidate."""
+    row = result.row(cap)
+    if not row.measurable:
+        return f'submission cap {cap:g} min: not measurable, the runs were taken at {result.measured_cap_minutes:g} min'
+    return (f'submission cap {cap:g} min: projection {row.projection_h:.2f} h, hit share {row.hit_share:.2f}, '
+            f'worst case {row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s)')
+
+
+def _counts(counts: dict[str, int]) -> str:
+    return ', '.join(f'{name} {n}' for name, n in counts.items())
+
+
+def format_table(result: Result) -> str:
+    sources: Counter = Counter()
+    for run in result.runs:
+        sources.update(run.sources)
+    lines = [
+        f'timing: {len(result.agent_s)} tasks in {len(result.runs)} run{"s" if len(result.runs) > 1 else ""}, '
+        f'measured at {result.measured_cap_minutes:g} min, startup {result.startup_s / 60:.1f} min '
+        f'({result.startup_source}), hidden factor {result.hidden_factor:g}, {result.hidden_tasks} hidden tasks',
+        f'agent_s sources: {_counts(dict(sorted(sources.items())))}',
+    ]
+    for run in result.runs:
+        sha = f'submission {run.submission_sha256[:8]}' if run.submission_sha256 else 'submission sha256 missing'
+        lines.append(f'run {run.label}: {run.tasks} tasks, model {run.model or "unknown"}, cap {run.cap:g} min '
+                     f'({run.cap_source}), startup {run.startup_s:.1f} s ({run.startup_source}), '
+                     f'agent_s {_counts(run.sources)}, {sha}')
+    lines += [f'note: {note}' for note in result.notes]
+    lines.append(f'time outside the agent loop: {"; ".join(result.setup_sources)}')
+    if result.recorded_means:
+        means = ', '.join(f'mean {key} {mean:.1f} s over {n} task{"s" if n > 1 else ""}'
+                          for key, (mean, n) in result.recorded_means.items())
+        lines.append(f'information only, not used: {means}')
+    lines.append(f'overshoot past the measured cap: {result.overshoot_s:.1f} s')
+    if result.no_agent_ids:
+        lines.append(f'tasks whose agent loop never started (whole duration counted): {", ".join(result.no_agent_ids)}')
+    lines.append(f'{"cap":>6} {"mean t":>8} {"sd t":>8} {"proj h":>8} {"hit":>6} {"worst h":>8}  verdict')
+    for r in result.rows:
+        if not r.measurable:
+            lines.append(f'{r.cap:>6g} {"":>8} {"":>8} {"":>8} {"":>6} {"":>8}  not measurable')
+            continue
+        verdict = 'eligible' if r.eligible else 'failed: ' + ', '.join(r.failed)
+        if r.hit_warning:
+            verdict += f'; warning: {r.hit_warning}'
+        lines.append(f'{r.cap:>6g} {r.mean_t:>8.1f} {r.sd_t:>8.1f} {r.projection_h:>8.2f} '
+                     f'{r.hit_share:>6.2f} {r.worst_h:>8.2f}  {verdict}')
+    measurable = [r for r in result.rows if r.measurable]
+    if any(r.hit_warning for r in measurable):
+        under = min((r.cap for r in measurable if not r.hit_warning), default=None)
+        lines.append(f'hit share falls under {HIT_SHARE_LIMIT:.2f} first at {under:g} min' if under is not None else
+                     f'hit share stays at {HIT_SHARE_LIMIT:.2f} or more at every measurable candidate')
+    lines.append(f'chosen cap: {result.chosen:g} min' if result.chosen is not None else 'no candidate cap is eligible')
+    return '\n'.join(lines)
