@@ -292,7 +292,8 @@ def test_the_real_scored_runs_file_parses_and_gives_a_floor_of_at_least_1_44(pac
 GATE_KEYS = {'zip_sha256', 'submission', 'submission_sha256', 'config_sha256', 'max_time_minutes', 'projection_h',
              'worst_case_h', 'hidden_factor', 'hidden_tasks', 'measured_cap_minutes', 'uncertain_rows', 'runs',
              'hidden_factor_floor', 'hidden_factor_source', 'scored_runs_path', 'scored_runs_sha256',
-             'scored_runs_default', 'warnings', 'created', 'verdict'}
+             'scored_runs_default', 'warnings', 'created', 'verdict', 'paired_bound_h', 'paired_reference', 'eligible_by', 'paired_reference_dev_timing',
+             'paired_reference_dev_timing_sha256'}
 
 
 def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
@@ -308,10 +309,13 @@ def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
     assert record['verdict'] == 'pass' and record['max_time_minutes'] == 4.5 and record['measured_cap_minutes'] == 4.5
     assert record['hidden_tasks'] == 120 and record['hidden_factor'] == 1.1 and record['uncertain_rows'] == 32
     assert record['hidden_factor_floor'] == 1.1 and record['hidden_factor_source'] is None
+    assert (record['paired_bound_h'], record['paired_reference'], record['eligible_by']) == (None, None, 'projection')
+    assert record['paired_reference_dev_timing'] is None and record['paired_reference_dev_timing_sha256'] is None
     scored_path = tmp_path / 'scored.json'
     assert record['scored_runs_path'] == str(scored_path) and record['scored_runs_default'] is False
     assert record['scored_runs_sha256'] == hashlib.sha256(scored_path.read_bytes()).hexdigest()
-    assert any('not the default' in w and str(scored_path) in w for w in record['warnings'])
+    assert any('not the default' in w and str(scored_path) in w and 'floor and the paired reference' in w
+               for w in record['warnings'])
     assert record['runs'] == [{'label': 'dev40-a', 'tasks': 40, 'submission_sha256': full}]
     assert any('hit share 1.00' in w for w in record['warnings'])
     assert any('only one run' in w for w in record['warnings'])
@@ -401,3 +405,96 @@ def test_gate_record_names_the_scored_run_that_sets_the_floor(pack, sub, tmp_pat
     record = json.loads((tmp_path / 'submission.gate.json').read_text())
     assert record['hidden_factor'] == 1.48 and record['hidden_factor_floor'] == 1.48
     assert record['hidden_factor_source'] == 'r1'
+
+
+def paired_scored(tmp_path: Path, sub: Path, done='2026-11-11T10:00:00Z', key=True) -> Path:
+    """A scored run whose dev run has the candidate's own tasks, so D(k) is the 5 s overrun and bound = T_ref + 120 * 5 / 3600."""
+    entry = dict(SCORED, scored_by_utc=done, dev_run='ref-dev')
+    if key:
+        entry['dev_timing_meta'] = str(write_timing_meta(tmp_path / 'ref.json', sub, label='ref-dev'))
+    return scored_file(tmp_path, [entry])
+
+
+def test_a_cap_that_fails_the_projection_packs_by_the_paired_bound(pack, sub, tmp_path, capsys):
+    # Factor 2.5 puts the projection near 14 h; the bound is T_ref = 10 h plus 120 * 5 / 3600 for the overrun.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = paired_scored(tmp_path, sub)
+    out = tmp_path / 'out' / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(scored), '--timing', str(meta),
+               '--hidden-factor', '2.5'])
+    text = capsys.readouterr().out
+    assert 'eligible (paired bound against r1)' in text and 'PROBLEM' not in text
+    assert 'paired bound 10.17 h against r1, eligible by paired bound' in text
+    record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
+    assert record['paired_bound_h'] == pytest.approx(10 + 120 * 5 / 3600, abs=1e-9)
+    assert (record['paired_reference'], record['eligible_by']) == ('r1', 'paired bound')
+    ref_file = tmp_path / 'ref.json'
+    assert record['paired_reference_dev_timing'] == str(ref_file)
+    assert record['paired_reference_dev_timing_sha256'] == hashlib.sha256(ref_file.read_bytes()).hexdigest()
+
+
+def test_a_cap_that_passes_the_projection_keeps_its_figures_when_a_bound_exists(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'out' / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(paired_scored(tmp_path, sub)), '--timing', str(meta)])
+    record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
+    assert record['paired_bound_h'] == pytest.approx(10 + 120 * 5 / 3600, abs=1e-9)
+    assert (record['paired_reference'], record['eligible_by']) == ('r1', 'projection')
+    assert 'eligible by projection' in capsys.readouterr().out
+
+
+def test_a_cap_that_fails_both_rules_is_refused_with_both_reasons(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = paired_scored(tmp_path, sub, done='2026-11-11T11:30:00Z')
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '2.5'])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert 'PROBLEM: max_time_minutes 4.5 is not eligible' in out
+    assert 'failed projection' in out and 'paired bound 11.67 h against r1 is over 11 h' in out
+
+
+def test_a_scored_run_without_a_dev_timing_file_gives_no_bound(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(paired_scored(tmp_path, sub, key=False)), '--timing', str(meta)])
+    out = capsys.readouterr().out
+    assert 'paired bound against r1 not available at 4.5 min: the scored run names no dev_timing_meta' in out
+
+
+def test_a_dev_timing_file_that_is_missing_gives_no_bound_and_no_error(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    entry = dict(SCORED, dev_timing_meta=str(tmp_path / 'absent.json'))
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
+    out = capsys.readouterr().out
+    assert 'not available at 4.5 min: cannot read' in out and 'absent.json' in out and 'PROBLEM' not in out
+
+
+def test_a_relative_dev_timing_path_is_read_from_the_repository_root(pack):
+    entry = dict(SCORED, dev_timing_meta='no/such/dir/timing_meta.json')
+    refs = pack.load_references([entry])
+    assert refs[0].unavailable.startswith('cannot read ' + str(ROOT / 'no/such/dir/timing_meta.json'))
+
+
+def test_the_real_scored_run_names_a_dev_timing_file(pack):
+    [entry] = pack.load_scored_runs(pack.SCORED_RUNS)
+    assert entry['dev_timing_meta'] == 'results/kaggle/31b-v0-base1/output/timing_meta.json'
+
+
+def test_a_dev_timing_file_of_another_run_gives_no_bound(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    entry = dict(SCORED, dev_run='ref-dev', dev_timing_meta=str(write_timing_meta(tmp_path / 'ref.json', sub,
+                                                                                   label='other-run')))
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
+    out = capsys.readouterr().out
+    assert "is run 'other-run', but the scored run names dev_run 'ref-dev'" in out
+
+
+def test_a_malformed_dev_timing_file_gives_no_bound_and_no_traceback(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    ref_path = write_timing_meta(tmp_path / 'ref.json', sub, label='ref-dev')
+    ref = json.loads(ref_path.read_text())
+    del ref['per_task'][3]['agent_s']
+    ref_path.write_text(json.dumps(ref))
+    entry = dict(SCORED, dev_run='ref-dev', dev_timing_meta=str(ref_path))
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
+    assert 'not available at 4.5 min: the reference dev run is not well formed' in capsys.readouterr().out

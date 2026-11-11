@@ -118,7 +118,7 @@ def test_hit_share_warns_without_deciding_the_choice():
     assert row_for(result, 5.5).hit_warning is None
     assert result.chosen == 7.0
     text = timing.format_table(result)
-    assert 'eligible; warning: hit share 0.10' in text
+    assert 'eligible (projection); warning: hit share 0.10' in text
     assert 'hit share falls under 0.10 first at 5.5 min' in text
 
 
@@ -278,7 +278,8 @@ def test_submission_cap_row():
     line = timing.format_cap(result, 5.0)
     row = result.row(5.0)
     assert line == (f'submission cap 5 min: projection {row.projection_h:.2f} h, hit share 0.20, worst case '
-                    f'{row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s)')
+                    f'{row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s), '
+                    'paired bound not available, eligible by projection')
     assert timing.format_cap(result, 6.5) == 'submission cap 6.5 min: not measurable, the runs were taken at 6 min'
 
 
@@ -634,3 +635,318 @@ def test_worst_case_scales_the_time_outside_the_loop_by_the_hidden_factor():
     tasks = [task(a, setup_s=15, verify_s=5) for a in (100, 200, 300, 400)]
     result = run_model([make_run(tasks, cap=7)], startup_minutes=10.0, caps=[7.0], hidden_factor=1.5)
     assert row_for(result, 7.0).worst_h == pytest.approx((600 + 120 * (420 + 1.5 * 20)) / 3600, abs=1e-9)
+
+
+def ids(tasks):
+    return [dict(t, id=name) for t, name in zip(tasks, 'abc')]
+
+
+def reference(tasks, cap=4.0, done='2026-11-11T06:00:00Z', measured=7.0, key='x.json', run_cap=None, label='x',
+              model=MODEL, health=True, hidden=120, **entry):
+    """A scored run whose dev run is `tasks`: 00:00 to 06:00 is T_ref = 6 h with 120 hidden tasks, startup 600 s."""
+    row = dict(scored(done=done, hidden=hidden), cap_minutes=cap, dev_run='x', **entry)
+    if key is not None:
+        row['dev_timing_meta'] = key
+    run = make_run(tasks, cap=measured if run_cap is None else run_cap, label=label)
+    run['model'] = model
+    if health:
+        run['health'] = {'verdict': 'healthy', 'reasons': [], 'checks': {}}
+    return timing.scored_reference(row, 1, run, None)
+
+
+def bound(cand_tasks, cap, ref, measured=7.0, **kwargs):
+    kwargs.setdefault('startup_minutes', 10.0)
+    result = run_model([make_run(cand_tasks, cap=measured)], caps=[cap], references=[ref], **kwargs)
+    return result.row(cap)
+
+
+def test_paired_bound_at_a_peak_between_two_grid_points():
+    # Candidate cap 2 min (ceiling 125 s), reference cap 4 min (ceiling 240 s). D(k) = min(60k, 125) - min(20k, 240)
+    # is 40 at k = 1 and peaks at the candidate's kink k = 125 / 60 = 2.0833 with 125 - 125 / 3 = 250 / 3, between
+    # the old grid points 2.05 and 2.10. s_cand 15, s_ref 10, so 5 s are added.
+    cand = ids([task(60, setup_s=15)] * 3)
+    ref = reference(ids([task(20, setup_s=10)] * 3), cap=4.0)
+    row = bound(cand, 2.0, ref)
+    assert row.paired_h == pytest.approx(6 + 120 * (250 / 3 + 5) / 3600, abs=1e-9)
+    assert row.paired_ref == 'r1'
+
+
+def test_paired_bound_at_a_peak_beyond_k_equal_to_four():
+    # Candidate [10 x 3] at cap 2 (ceiling 125) against [5 x 3] at cap 4 (ceiling 240): D(k) = min(10k, 125) - 5k
+    # peaks at k = 12.5 with 125 - 62.5 = 62.5 (D(1) is 5). Setup is 10 s on both sides.
+    cand = ids([task(10, setup_s=10)] * 3)
+    ref = reference(ids([task(5, setup_s=10)] * 3), cap=4.0)
+    assert bound(cand, 2.0, ref).paired_h == pytest.approx(6 + 120 * 62.5 / 3600, abs=1e-9)
+
+
+def test_paired_bound_at_k_equal_to_one():
+    # Candidate [60 x 3] at cap 2 (ceiling 125) against reference [100 x 3] at cap 4 (ceiling 240):
+    # D(k) = min(60k, 125) - min(100k, 240) is -40 at k = 1 and falls after. s_cand 5 is under s_ref 10, so add 0.
+    # bound = 6 + 120 * (-40) / 3600
+    cand = ids([task(60, setup_s=5)] * 3)
+    ref = reference(ids([task(100, setup_s=10)] * 3), cap=4.0)
+    assert bound(cand, 2.0, ref).paired_h == pytest.approx(6 - 120 * 40 / 3600, abs=1e-9)
+
+
+def test_paired_bound_at_the_very_large_k():
+    # Same agent times [40, 100, 400] for both. Cap 3 min (ceiling 185 s) against cap 2 min (ceiling 120 s).
+    # At very large k every session sits at its ceiling: (555 - 360) / 3 = 65. At k = 4 it is only
+    # (160 + 185 + 185 - 160 - 120 - 120) / 3 = 43.33, and D never exceeds 65. bound = 6 + 120 * 65 / 3600
+    tasks = [task(40, setup_s=10), task(100, setup_s=10), task(400, setup_s=10)]
+    ref = reference(ids(tasks), cap=2.0)
+    assert bound(ids(tasks), 3.0, ref).paired_h == pytest.approx(6 + 120 * 65 / 3600, abs=1e-9)
+
+
+def test_a_task_that_never_started_counts_zero_agent_seconds():
+    # Candidate [0, 60, 60] at cap 2 (ceiling 125), reference [10, 20, 20] at cap 4 (ceiling 240).
+    # D(k) = (2 min(60k, 125)) / 3 - (min(10k, 240) + 2 min(20k, 240)) / 3 is 70 / 3 at k = 1 and peaks at
+    # k = 125 / 60: (250 - 625 / 6) / 3 = 48.61. Setup: 30, 0, 0 against 0, 0, 0, so s_cand 10 is added.
+    never = {'agent_s': None, 'duration_s': 30.0, 'agent_s_source': 'harness'}
+    cand = ids([never, task(60), task(60)])
+    ref = reference(ids([task(10), task(20), task(20)]), cap=4.0)
+    row = bound(cand, 2.0, ref)
+    assert row.paired_h == pytest.approx(6 + 120 * ((250 - 625 / 6) / 3 + 10) / 3600, abs=1e-9)
+
+
+def test_a_reference_task_that_never_started_counts_zero_agent_seconds():
+    # Reference [never, 60, 60] at cap 2 (ceiling 120) against candidate [60 x 3] at cap 2 (ceiling 125). A zero for
+    # the first reference task makes D(k) = (3 min(60k, 125) - 2 min(60k, 120)) / 3, which is 20 at k = 1 and
+    # 45 from k = 2.0833 on. Counted as a full session instead, it would be 5 there. s_ref 10 is over s_cand 0.
+    never = {'agent_s': None, 'duration_s': 30.0, 'agent_s_source': 'harness'}
+    ref = reference(ids([never, task(60), task(60)]), cap=2.0)
+    assert bound(ids([task(60)] * 3), 2.0, ref).paired_h == pytest.approx(6 + 120 * 45 / 3600, abs=1e-9)
+
+
+def test_duplicate_task_ids_in_a_run_are_averaged_per_id():
+    # Candidate a: 60 and 100, b: 60 at cap 3 (ceiling 185), reference a: 60, b: 60 at cap 3 (ceiling 180).
+    # Per id the candidate is a = (min(60k, 185) + min(100k, 185)) / 2 and b = min(60k, 185). D(k) = 10k up to
+    # k = 1.85, where it is 18.5, and falls after. A plain mean of the three rows would give 24.67 there.
+    cand = [dict(task(60), id='a'), dict(task(100), id='a'), dict(task(60), id='b')]
+    ref = reference([dict(task(60), id='a'), dict(task(60), id='b')], cap=3.0)
+    assert bound(cand, 3.0, ref).paired_h == pytest.approx(6 + 120 * 18.5 / 3600, abs=1e-9)
+
+
+def test_the_number_of_hidden_tasks_comes_from_the_entry():
+    # The peak case again with 100 hidden tasks in the entry and in the run: 6 + 100 * (250 / 3 + 5) / 3600.
+    cand = ids([task(60, setup_s=15)] * 3)
+    ref = reference(ids([task(20, setup_s=10)] * 3), cap=4.0, hidden=100)
+    assert bound(cand, 2.0, ref, hidden_tasks=100).paired_h == pytest.approx(6 + 100 * (250 / 3 + 5) / 3600, abs=1e-9)
+
+
+def test_a_different_number_of_hidden_tasks_gives_no_bound():
+    ref = reference(ids([task(60, setup_s=10)] * 3), cap=2.0, hidden=100)
+    row = bound(ids([task(60, setup_s=10)] * 3), 2.0, ref, hidden_tasks=120)
+    assert row.paired_h is None
+    assert 'the entry has 100 hidden tasks and the run asks for 120' in row.paired_unavailable[0][1]
+
+
+def test_a_longer_startup_than_the_reference_adds_the_difference():
+    # The k = 1 case with a candidate startup of 20 min against the entry's 10 min: 600 s, one sixth of an hour.
+    # A shorter startup adds nothing.
+    cand = ids([task(60, setup_s=5)] * 3)
+    ref = reference(ids([task(100, setup_s=10)] * 3), cap=4.0)
+    longer = bound(cand, 2.0, ref, startup_minutes=20.0)
+    assert longer.paired_h == pytest.approx(6 - 120 * 40 / 3600 + 600 / 3600, abs=1e-9)
+    assert bound(cand, 2.0, ref, startup_minutes=5.0).paired_h == pytest.approx(6 - 120 * 40 / 3600, abs=1e-9)
+
+
+def test_the_reference_bounded_against_itself_is_above_its_interval_by_the_overrun():
+    # Both runs are the same [40, 100, 400] at cap 4 (ceilings 245 and 240). The overrun on the candidate's ceiling
+    # only makes D(k) 5 for the task at 400 at every k, and 5 for all three from k = 245 / 40 on: D = 5 s.
+    # The bound is above the interval of 10.95 h by 120 * 5 / 3600.
+    tasks = [task(40, setup_s=10), task(100, setup_s=20), task(400, setup_s=15)]
+    ref = reference(ids(tasks), cap=4.0, done='2026-11-11T10:57:00Z')
+    assert bound(ids(tasks), 4.0, ref).paired_h == pytest.approx(10.95 + 120 * 5 / 3600, abs=1e-9)
+
+
+def test_the_table_takes_the_smallest_bound_over_the_scored_runs():
+    # Same tasks, D = 5 s at cap 3 against cap 3 (ceilings 185 and 180).
+    tasks = ids([task(100, setup_s=10)] * 3)
+    far = reference(tasks, cap=3.0, done='2026-11-11T09:00:00Z', ref='far')
+    near = reference(tasks, cap=3.0, done='2026-11-11T08:00:00Z', ref='near')
+    result = run_model([make_run(tasks, cap=7.0)], caps=[3.0], references=[far, near], startup_minutes=10.0)
+    row = result.row(3.0)
+    assert row.paired_h == pytest.approx(8 + 120 * 5 / 3600, abs=1e-9) and row.paired_ref == 'near'
+
+
+@pytest.mark.parametrize('done, eligible', [('2026-11-11T10:00:00Z', True), ('2026-11-11T10:00:36Z', False)])
+def test_a_bound_of_exactly_the_limit_is_eligible(done, eligible):
+    # Candidate [300 x 3] at cap 2 sits at its ceiling 125 at every k, reference [95 x 3] at cap 4 gives
+    # min(95k, 240): D(k) = 125 - 95k is 30 at k = 1. With T_ref 10 h the bound is exactly 10 + 120 * 30 / 3600 = 11.
+    # The second case is 36 s (0.01 h) later. A factor of 3 fails the projection.
+    cand = ids([task(300, setup_s=10)] * 3)
+    ref = reference(ids([task(95, setup_s=10)] * 3), cap=4.0, done=done)
+    row = bound(cand, 2.0, ref, hidden_factor=3.0)
+    assert row.paired_h == (11.0 if eligible else pytest.approx(11.01, abs=1e-12))
+    assert row.failed == ['projection'] and row.eligible is eligible
+    assert row.paired_ok is eligible
+
+
+def test_an_interval_of_exactly_twelve_hours_is_accepted():
+    ref = reference(ids([task(60, setup_s=10)] * 3), cap=2.0, done='2026-11-11T12:00:00Z')
+    row = bound(ids([task(60, setup_s=10)] * 3), 2.0, ref)
+    assert row.paired_unavailable == [] and row.paired_h is not None and row.paired_h > 12.0
+
+
+@pytest.mark.parametrize('why, ref_kwargs, message', [
+    ('no dev timing key', {'key': None}, 'names no dev_timing_meta'),
+    ('interval too long', {'done': '2026-11-11T12:00:01Z'}, 'at most 12 h'),
+    ('reference measured under its cap', {'run_cap': 3.0, 'cap': 4.0}, 'measured at 3 min'),
+    ('reference ids differ', {'mismatch': True}, 'task ids'),
+    ('file is another run', {'label': 'other'}, "is run 'other', but the scored run names dev_run 'x'"),
+    ('file is another model', {'model': 'gemma-4-12b-it-qat-w4a16-ct'}, 'model gemma-4-12b-it-qat-w4a16-ct'),
+    ('file has no model', {'model': None}, 'no model'),
+    ('file has no health verdict', {'health': False}, 'records no health verdict'),
+])
+def test_a_bound_that_does_not_exist_says_why(why, ref_kwargs, message):
+    cand = ids([task(60, setup_s=10)] * 3)
+    ref_tasks = ids([task(60, setup_s=10)] * 3)
+    ref_kwargs = dict(ref_kwargs)
+    if ref_kwargs.pop('mismatch', False):
+        ref_tasks[2] = dict(ref_tasks[2], id='z')
+    ref = reference(ref_tasks, **{'cap': 2.0, **ref_kwargs})
+    row = bound(cand, 2.0, ref)
+    assert row.paired_h is None and row.paired_ref is None
+    assert [(r, text) for r, text in row.paired_unavailable if message in text] == row.paired_unavailable
+    assert len(row.paired_unavailable) == 1
+
+
+def test_a_scored_run_that_names_no_dev_run_has_no_bound():
+    entry = {k: v for k, v in dict(scored(), cap_minutes=2.0, dev_timing_meta='x.json').items() if k != 'dev_run'}
+    ref = timing.scored_reference(entry, 1, make_run(ids([task(60)] * 3), label='x'), None)
+    assert 'names no dev_run' in bound(ids([task(60)] * 3), 2.0, ref).paired_unavailable[0][1]
+
+
+def test_a_reference_that_is_not_healthy_has_no_bound():
+    ref = reference(ids([task(60)] * 3), cap=2.0)
+    ref.run['health'] = {'verdict': 'unhealthy', 'reasons': ['vllm restarted']}
+    row = bound(ids([task(60)] * 3), 2.0, ref)
+    assert row.paired_h is None and 'is not healthy' in row.paired_unavailable[0][1]
+    assert 'vllm restarted' in row.paired_unavailable[0][1]
+
+
+def test_an_interval_below_the_reference_own_dev_time_gives_no_bound():
+    # Reference [60 x 3] with 10 s outside the loop at cap 2: 70 s per task, so at k = 1 the run takes
+    # 600 + 120 * 70 = 9000 s = 2.50 h. An interval of 1 h would be a run faster than our kernel.
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0, done='2026-11-11T01:00:00Z'))
+    assert row.paired_h is None
+    assert 'interval of 1.00 h' in row.paired_unavailable[0][1] and '2.50 h' in row.paired_unavailable[0][1]
+
+
+def test_an_interval_equal_to_the_reference_own_dev_time_is_accepted():
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0, done='2026-11-11T02:30:00Z'))
+    assert row.paired_unavailable == [] and row.paired_h is not None
+
+
+def test_the_reference_dev_time_counts_a_cut_session_at_the_cap_and_the_overshoot():
+    # Reference [60, 300] with 10 s outside the loop, taken at cap 3 (180 s) with the 300 s task 5 s past it, so the
+    # overshoot is 5 s: t = 70 and 10 + 180 + 5 = 195, mean 132.5, 600 + 120 * 132.5 = 16500 s = 4.58 h.
+    ref_tasks = [dict(task(60, setup_s=10), id='a'), dict(task(185, setup_s=10), id='b')]
+    row = bound([dict(task(60, setup_s=10), id='a'), dict(task(185, setup_s=10), id='b')], 3.0,
+                reference(ref_tasks, cap=3.0, measured=3.0, done='2026-11-11T04:30:00Z'))
+    assert row.paired_h is None and '4.58 h' in row.paired_unavailable[0][1]
+
+
+@pytest.mark.parametrize('change, message', [
+    (lambda t: t.pop('agent_s'), 'not well formed'),
+    (lambda t: t.update(agent_s='slow'), 'not well formed'),
+    (lambda t: t.update(agent_s=None, agent_s_source='trace'), 'agent time is unknown'),
+    (lambda t: t.update(agent_s_source='trace_lower_bound'), 'trace_lower_bound'),
+    (lambda t: t.pop('duration_s'), 'has no duration_s'),
+])
+def test_a_reference_with_a_row_that_cannot_be_read_has_no_bound(change, message):
+    ref_tasks = ids([task(60, setup_s=10)] * 3)
+    change(ref_tasks[1])
+    row = bound(ids([task(60, setup_s=10)] * 3), 2.0, reference(ref_tasks, cap=2.0))
+    assert row.paired_h is None and message in row.paired_unavailable[0][1]
+
+
+def test_a_missing_reference_file_is_a_reason_not_an_error():
+    ref = timing.scored_reference(dict(scored(), cap_minutes=4.5, dev_timing_meta='absent.json'), 1, None,
+                                  'cannot read absent.json: No such file or directory')
+    row = bound(ids([task(60)] * 3), 2.0, ref)
+    assert row.paired_h is None and 'cannot read absent.json' in row.paired_unavailable[0][1]
+
+
+def test_a_candidate_with_a_row_at_full_duration_has_no_bound():
+    cand = ids([task(60), task(60), dict(task(60), agent_s_source='time_cap')])
+    ref = reference(ids([task(60)] * 3), cap=2.0)
+    row = bound(cand, 2.0, ref)
+    assert row.paired_h is None and 'counted at full duration' in row.paired_unavailable[0][1]
+
+
+def test_a_reference_with_a_row_at_full_duration_has_no_bound():
+    ref_tasks = ids([task(60), task(60), dict(task(60), agent_s_source='trace_upper_bound')])
+    row = bound(ids([task(60)] * 3), 2.0, reference(ref_tasks, cap=2.0))
+    assert row.paired_h is None and 'counted at full duration' in row.paired_unavailable[0][1]
+
+
+def test_a_candidate_without_task_ids_has_no_bound():
+    row = bound([task(60)] * 3, 2.0, reference(ids([task(60)] * 3), cap=2.0))
+    assert row.paired_h is None and 'task ids' in row.paired_unavailable[0][1]
+
+
+def test_a_cap_above_the_measured_cap_has_no_bound_and_is_not_measurable():
+    ref = reference(ids([task(60)] * 3), cap=2.0)
+    row = bound(ids([task(60)] * 3), 3.0, ref, measured=2.5)
+    assert not row.measurable and row.paired_h is None and not row.eligible
+
+
+def test_a_cap_that_fails_the_projection_is_eligible_by_the_bound_and_chosen():
+    # a = 100 s, s = 10 s. Cap 1.5 (cut at 90 s) gives t = 100 and cap 3 gives t = 110. With factor 3 and 10 min of
+    # startup: (600 + 120 * 3 * 110) / 3600 = 11.17 fails at 3, (600 + 120 * 3 * 100) / 3600 = 10.17 passes at 1.5.
+    # Reference [100 x 3] at cap 3 (ceiling 180), T_ref 6 h: at cap 3 (ceiling 185) D peaks at 5 s, so 6 + 120 * 5 / 3600.
+    # At cap 1.5 (ceiling 95): D = 95 - 100 = -5 at k = 1, so 6 - 120 * 5 / 3600.
+    tasks = ids([task(100, setup_s=10)] * 3)
+    ref = reference(tasks, cap=3.0)
+    result = run_model([make_run(tasks, cap=7.0)], caps=[1.5, 3.0], hidden_factor=3.0, references=[ref],
+                       startup_minutes=10.0)
+    low, high = result.row(1.5), result.row(3.0)
+    assert low.failed == [] and low.eligible_by == 'projection'
+    assert high.failed == ['projection'] and high.eligible and high.eligible_by == 'paired bound'
+    assert high.paired_h == pytest.approx(6 + 120 * 5 / 3600, abs=1e-9)
+    assert low.paired_h == pytest.approx(6 - 120 * 5 / 3600, abs=1e-9)
+    assert result.chosen == 3.0
+    assert timing.judge_cap(result, 3.0) == []
+    table = timing.format_table(result)
+    assert 'eligible (paired bound against r1)' in table and 'eligible (projection, paired bound against r1)' in table
+    assert 'paired h' in table
+
+
+def test_a_cap_that_passes_the_projection_without_a_bound_is_eligible_by_the_projection():
+    tasks = ids([task(100, setup_s=10)] * 3)
+    ref = reference(tasks, cap=3.0, key=None)
+    result = run_model([make_run(tasks, cap=7.0)], caps=[1.5], references=[ref])
+    row = result.row(1.5)
+    assert row.eligible and row.eligible_by == 'projection' and row.paired_h is None
+    table = timing.format_table(result)
+    assert 'eligible (projection)' in table and 'n/a' in table
+    assert 'paired bound against r1 not available at 1.5 min: the scored run names no dev_timing_meta' in table
+
+
+def test_a_cap_that_fails_both_rules_lists_both_failures():
+    # T_ref of 11.5 h with D = 5 s gives a bound of 11.67, over the 11.0 limit; the projection fails with factor 3.
+    tasks = ids([task(100, setup_s=10)] * 3)
+    ref = reference(tasks, cap=3.0, done='2026-11-11T11:30:00Z')
+    result = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0, references=[ref],
+                       startup_minutes=10.0)
+    assert not result.row(3.0).eligible and result.chosen is None
+    [problem] = timing.judge_cap(result, 3.0)
+    assert 'failed projection' in problem and 'paired bound 11.67 h against r1 is over 11 h' in problem
+    assert 'failed: projection; paired bound 11.67 h against r1 is over 11 h' in timing.format_table(result)
+
+
+def test_the_submission_cap_line_shows_both_figures_and_the_rule():
+    tasks = ids([task(100, setup_s=10)] * 3)
+    ref = reference(tasks, cap=3.0)
+    result = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0, references=[ref],
+                       startup_minutes=10.0)
+    line = timing.format_cap(result, 3.0)
+    row = result.row(3.0)
+    assert f'projection {row.projection_h:.2f} h' in line
+    assert 'paired bound 6.17 h against r1' in line and 'eligible by paired bound' in line
+    plain = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0)
+    assert 'paired bound not available' in timing.format_cap(plain, 3.0)
+    assert 'not eligible' in timing.format_cap(plain, 3.0)

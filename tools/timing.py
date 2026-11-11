@@ -18,11 +18,22 @@ The hidden factor, scorer to dev per-task time, has a floor from the scored runs
 1.10 and the largest implied factor, each an upper bound (the interval includes any queue wait). The worst-case row
 scales the time outside the agent loop by it; the three-sigma term uses dev spread unscaled.
 
-A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, and the chosen cap is
-the largest eligible one the runs can measure. The share of dev tasks that hit C is printed for every candidate
-and warned about at 10% or more, but it does not block a cap. This departs from ADR-009 as written, which also
-asked for a share under 10%: the share falls as C rises while the projection rises, so as a condition it could
-only veto, and a veto on every cap makes no submission safer (.docs/adr/ADR-011-hit-share-is-a-warning.md).
+A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, or when its paired
+bound (below) is at most 11 h, and the chosen cap is the largest eligible one the runs can measure. The share of
+dev tasks that hit C is printed for every candidate and warned about at 10% or more, but it does not block a cap.
+This departs from ADR-009 as written, which also asked for a share under 10%: the share falls as C rises while the
+projection rises, so as a condition it could only veto, and a veto on every cap makes no submission safer
+(.docs/adr/ADR-011-hit-share-is-a-warning.md).
+
+The paired bound is T_ref + (N * (max over k >= 1 of D(k) + max(0, s_cand - s_ref)) + max(0, startup_cand -
+startup_ref)) / 3600 against a scored run whose dev run is on file (dev_timing_meta: its label is the entry's dev_run,
+its model the candidate's, and it is healthy). D(k) is the mean of min(k * a_cand, 60 * C + 5) minus that of
+min(k * a_ref, 60 * C_ref) over the dev tasks, taken at k = 1, at every kink and very large k, where 5 s is the overrun
+of a command in flight (harness/agent_runner.py:725 and tools/execution.py:37 below). The bound holds for every k of
+at least 1 and any overhead, because both cancel against the reference, and it assumes the scorer slows both configs
+alike. Queue wait in the reference interval only makes the bound larger. It is an estimate from the dev tasks: going
+from them to the hidden tasks adds a sampling error it does not include (about 0.3 h at one standard deviation on
+today's data), and the limit of 11.0 h leaves one hour for that and for night-to-night variation.
 
 Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
 site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
@@ -77,6 +88,11 @@ CUT_TOLERANCE_S = 1.0
 HIDDEN_FACTOR_FLOOR = 1.10
 EXCLUDED_CAP_MINUTES = 8.0
 PROJECTION_LIMIT_H = 11.0
+PAIRED_LIMIT_H = 11.0
+MAX_INTERVAL_H = 12.0
+OVERRUN_S = 5.0
+# Every session that started is at its ceiling.
+K_LARGE = 1e9
 HIT_SHARE_LIMIT = 0.10
 WORST_CASE_LIMIT_H = 16.0
 MIN_RUN_TASKS = 40
@@ -105,6 +121,24 @@ class Floor:
 
 
 @dataclass
+class Reference:
+    """A scored run and, when it is on file, its dev run; unavailable says why the run cannot be used."""
+    ref: str
+    cap_minutes: float | None
+    interval_h: float
+    hidden_tasks: int
+    startup_s: float
+    run: dict | None
+    unavailable: str | None
+    dev_timing_path: str | None = None
+    dev_timing_sha256: str | None = None
+
+
+class _NotAvailable(Exception):
+    pass
+
+
+@dataclass
 class Row:
     cap: float
     measurable: bool
@@ -116,10 +150,23 @@ class Row:
     failed: list[str] = field(default_factory=list)
     hits: int = 0
     tasks: int = 0
+    paired_h: float | None = None
+    paired_ref: str | None = None
+    paired_unavailable: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def paired_ok(self) -> bool:
+        return self.paired_h is not None and self.paired_h <= PAIRED_LIMIT_H
 
     @property
     def eligible(self) -> bool:
-        return self.measurable and not self.failed
+        return self.measurable and (not self.failed or self.paired_ok)
+
+    @property
+    def eligible_by(self) -> str | None:
+        if not self.eligible:
+            return None
+        return 'projection' if not self.failed else 'paired bound'
 
     @property
     def hit_warning(self) -> str | None:
@@ -153,6 +200,7 @@ class Result:
     setup_s: list[float]
     duration_s: list[float]
     uncertain: list[bool]
+    task_ids: list[str | None]
     setup_sources: list[str]
     recorded_means: dict[str, tuple[float, int]]
     no_agent_ids: list[str]
@@ -161,6 +209,7 @@ class Result:
     rows: list[Row]
     chosen: float | None
     floor: 'Floor | None' = None
+    references: list[Reference] = field(default_factory=list)
 
     @property
     def uncertain_rows(self) -> int:
@@ -262,7 +311,111 @@ def _row(result: Result, cap: float) -> Row:
         failed.append('projection')
     if not worst < WORST_CASE_LIMIT_H:
         failed.append('worst case')
-    return Row(cap, True, mean_t, sd_t, projection, hits / n, worst, failed, hits, n)
+    row = Row(cap, True, mean_t, sd_t, projection, hits / n, worst, failed, hits, n)
+    _pair(row, result)
+    return row
+
+
+def _observations(agents: Sequence[float], setups: Sequence[float],
+                  task_ids: Sequence[str | None]) -> dict[str, list[tuple[float, float]]]:
+    if any(name is None for name in task_ids):
+        raise _NotAvailable('a dev task has no id, and task ids are needed to match the two runs')
+    by_id: dict[str, list[tuple[float, float]]] = {}
+    for name, a, s in zip(task_ids, agents, setups):
+        by_id.setdefault(name, []).append((a, s))
+    return by_id
+
+
+def _reference_rows(ref: Reference, model: str | None) -> tuple[list[float], list[float], list[str | None], float]:
+    """The reference dev run's agent seconds, setup seconds, ids and overshoot, once it is known to be usable."""
+    run = ref.run
+    _check_health(run)
+    if run.get('model') is None:
+        raise _NotAvailable('the reference dev run records no model')
+    if run.get('model') != model:
+        raise _NotAvailable(f'the reference dev run used model {run.get("model")}, the candidate run {model}')
+    cap, _ = _run_cap(run, None)
+    if cap < ref.cap_minutes:
+        raise _NotAvailable(f'the reference dev run was measured at {cap:g} min, under its cap of {ref.cap_minutes:g}')
+    tasks = run.get('per_task')
+    if not isinstance(tasks, list) or not tasks or not all(isinstance(t, dict) for t in tasks):
+        raise _NotAvailable('the reference dev run has no per_task list')
+    if any(t.get('agent_s_source') in UNCERTAIN_SOURCES for t in tasks):
+        raise _NotAvailable('the reference dev run has a row counted at full duration (uncertain agent time)')
+    agents = [_agent_s(t, run) for t in tasks]
+    setups = [_task_setup(t, a)[0] for t, a in zip(tasks, agents)]
+    over = [a - 60 * cap for a in agents if a is not None and a >= 60 * cap]
+    overshoot = statistics.fmean(over) if over else 0.0
+    return [0.0 if a is None else a for a in agents], setups, [t.get('id') for t in tasks], overshoot
+
+
+def _reference_dev_time_h(ref: Reference, agents: list[float], setups: list[float], overshoot: float) -> float:
+    """The reference's own run at k = 1 and its cap, counting a task's time the way the table does."""
+    c = 60 * ref.cap_minutes
+    cut_at = c - CUT_TOLERANCE_S
+    mean_t = statistics.fmean(s + (a if a < cut_at else c + overshoot) for a, s in zip(agents, setups))
+    return (ref.startup_s + ref.hidden_tasks * mean_t) / 3600
+
+
+def _mean_over_tasks(by_id: dict[str, list[tuple[float, float]]], k: float, ceiling: float) -> float:
+    return statistics.fmean(statistics.fmean(min(k * a, ceiling) for a, _ in obs) for obs in by_id.values())
+
+
+def _mean_setup(by_id: dict[str, list[tuple[float, float]]]) -> float:
+    return statistics.fmean(statistics.fmean(s for _, s in obs) for obs in by_id.values())
+
+
+def _k_points(*runs: tuple[dict[str, list[tuple[float, float]]], float]) -> set[float]:
+    """D is piecewise linear in k with kinks where a session reaches its ceiling, so its maximum over k >= 1 is at
+    one of these points, at 1, or in the limit."""
+    points = {1.0, K_LARGE}
+    for by_id, ceiling in runs:
+        points.update(ceiling / a for obs in by_id.values() for a, _ in obs if a > 0 and ceiling / a >= 1.0)
+    return points
+
+
+def _paired_bound(result: Result, cap: float, ref: Reference) -> float:
+    if ref.unavailable:
+        raise _NotAvailable(ref.unavailable)
+    if ref.hidden_tasks != result.hidden_tasks:
+        raise _NotAvailable(f'the entry has {ref.hidden_tasks} hidden tasks and the run asks for '
+                            f'{result.hidden_tasks}')
+    if result.uncertain_rows:
+        raise _NotAvailable(f'{result.uncertain_rows} candidate dev rows are counted at full duration '
+                            '(uncertain agent time)')
+    cand = _observations(result.agent_s, result.setup_s, result.task_ids)
+    try:
+        agents, setups, names, overshoot = _reference_rows(ref, result.runs[0].model)
+    except TimingError as exc:
+        raise _NotAvailable(f'the reference dev run cannot be read: {exc}')
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _NotAvailable(f'the reference dev run is not well formed ({type(exc).__name__}: {exc})')
+    theirs = _observations(agents, setups, names)
+    if set(cand) != set(theirs):
+        raise _NotAvailable('the candidate and reference dev runs do not cover the same task ids')
+    floor_h = _reference_dev_time_h(ref, agents, setups, overshoot)
+    if ref.interval_h < floor_h:
+        raise _NotAvailable(f'the interval of {ref.interval_h:.2f} h is under the reference\'s own dev time of '
+                            f'{floor_h:.2f} h at k = 1, so the scored run would have beaten our kernel')
+    ceiling_cand = 60 * cap + OVERRUN_S
+    ceiling_ref = 60 * ref.cap_minutes
+    worst = max(_mean_over_tasks(cand, k, ceiling_cand) - _mean_over_tasks(theirs, k, ceiling_ref)
+                for k in _k_points((cand, ceiling_cand), (theirs, ceiling_ref)))
+    extra = max(0.0, _mean_setup(cand) - _mean_setup(theirs))
+    startup = max(0.0, result.startup_s - ref.startup_s)
+    return ref.interval_h + (ref.hidden_tasks * (worst + extra) + startup) / 3600
+
+
+def _pair(row: Row, result: Result) -> None:
+    """The smallest paired bound over the scored runs that have one; the others say why they do not."""
+    for ref in result.references:
+        try:
+            value = _paired_bound(result, row.cap, ref)
+        except _NotAvailable as exc:
+            row.paired_unavailable.append((ref.ref, str(exc)))
+            continue
+        if row.paired_h is None or value < row.paired_h:
+            row.paired_h, row.paired_ref = value, ref.ref
 
 
 def _scored_time(entry: dict, key: str, name: str) -> datetime:
@@ -306,6 +459,32 @@ def _implied_factor(entry: object, number: int) -> tuple[str, float]:
     return ref, (interval - startup) / (hidden * task_s)
 
 
+def scored_reference(entry: dict, number: int, run: dict | None, unavailable: str | None,
+                     sha256: str | None = None) -> Reference:
+    """A scored run as a reference for the paired bound; run is its dev timing file, None when it is not on file."""
+    ref, _ = _implied_factor(entry, number)
+    name = f'scored run {ref}'
+    interval = _scored_time(entry, 'scored_by_utc', name) - _scored_time(entry, 'sent_utc', name)
+    interval_h = interval.total_seconds() / 3600
+    hidden = int(_scored_number(entry, 'hidden_tasks', name))
+    startup = _scored_number(entry, 'startup_s', name, positive=False)
+    if 'dev_timing_meta' not in entry:
+        unavailable = 'the scored run names no dev_timing_meta'
+    elif 'cap_minutes' not in entry:
+        unavailable = 'the scored run names no cap_minutes'
+    elif 'dev_run' not in entry:
+        unavailable = 'the scored run names no dev_run'
+    if unavailable is None and run is None:
+        unavailable = 'the reference dev run is not on file'
+    if unavailable is None and run.get('label') != entry['dev_run']:
+        unavailable = (f'the dev timing file is run {run.get("label")!r}, '
+                       f'but the scored run names dev_run {entry["dev_run"]!r}')
+    if unavailable is None and not 0 < interval_h <= MAX_INTERVAL_H:
+        unavailable = f'the interval of {interval_h:.2f} h is not above 0 h and at most {MAX_INTERVAL_H:g} h'
+    cap = _scored_number(entry, 'cap_minutes', name) if 'cap_minutes' in entry else None
+    return Reference(ref, cap, interval_h, hidden, startup, run, unavailable, entry.get('dev_timing_meta'), sha256)
+
+
 def implied_factors(entries: list) -> list[tuple[str, float]]:
     """Each scored run's (ref, implied hidden factor); an upper bound, since the interval includes any queue wait."""
     if not isinstance(entries, list):
@@ -328,7 +507,7 @@ def hidden_factor_floor(entries: list) -> Floor:
 
 def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks: int = HIDDEN_TASKS,
             hidden_factor: float = HIDDEN_FACTOR_FLOOR, startup_minutes: float | None = None,
-            measured_cap_minutes: float | None = None) -> Result:
+            measured_cap_minutes: float | None = None, references: Sequence[Reference] = ()) -> Result:
     if hidden_factor < HIDDEN_FACTOR_FLOOR:
         raise TimingError(f'hidden factor {hidden_factor} is below the {HIDDEN_FACTOR_FLOOR:.2f} floor (ADR-009)')
     if any(c >= EXCLUDED_CAP_MINUTES for c in caps):
@@ -366,6 +545,7 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
         setup_s=[s for s, _ in setups],
         duration_s=[float(t['duration_s']) for t, _ in pairs],
         uncertain=uncertain,
+        task_ids=[t.get('id') for t, _ in pairs],
         setup_sources=[s for s in SETUP_SOURCES if s in used],
         recorded_means={k: (statistics.fmean(v), len(v)) for k, v in recorded.items() if v},
         no_agent_ids=[str(t.get('id')) for (t, _), a in zip(pairs, agents) if a is None],
@@ -373,6 +553,7 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
         notes=notes,
         rows=[],
         chosen=None,
+        references=list(references),
     )
     result.rows = [_row(result, cap) for cap in caps]
     eligible = [r.cap for r in result.rows if r.eligible]
@@ -465,9 +646,22 @@ def judge_cap(result: Result, cap: float) -> list[str]:
     row = result.row(cap)
     if not row.measurable:
         return [f'max_time_minutes {cap:g} is not measurable: the runs were taken at {result.measured_cap_minutes:g} min']
-    if row.failed:
-        return [f'max_time_minutes {cap:g} is not eligible under ADR-009 and ADR-011: failed {", ".join(row.failed)}']
+    if not row.eligible:
+        return [f'max_time_minutes {cap:g} is not eligible under ADR-009 and ADR-011: failed {", ".join(row.failed)}'
+                + _paired_failure(row)]
     return []
+
+
+def _paired_failure(row: Row) -> str:
+    if row.paired_h is None:
+        return ''
+    return f'; paired bound {row.paired_h:.2f} h against {row.paired_ref} is over {PAIRED_LIMIT_H:g} h'
+
+
+def _paired_text(row: Row) -> str:
+    if row.paired_h is None:
+        return 'paired bound not available'
+    return f'paired bound {row.paired_h:.2f} h against {row.paired_ref}'
 
 
 def cap_warning(result: Result, cap: float) -> str | None:
@@ -482,11 +676,30 @@ def format_cap(result: Result, cap: float) -> str:
     if not row.measurable:
         return f'submission cap {cap:g} min: not measurable, the runs were taken at {result.measured_cap_minutes:g} min'
     return (f'submission cap {cap:g} min: projection {row.projection_h:.2f} h, hit share {row.hit_share:.2f}, '
-            f'worst case {row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s)')
+            f'worst case {row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s), '
+            f'{_paired_text(row)}, {"eligible by " + row.eligible_by if row.eligible else "not eligible"}')
 
 
 def _counts(counts: dict[str, int]) -> str:
     return ', '.join(f'{name} {n}' for name, n in counts.items())
+
+
+def _verdict(row: Row) -> str:
+    if row.eligible:
+        rules = [] if row.failed else ['projection']
+        if row.paired_ok:
+            rules.append(f'paired bound against {row.paired_ref}')
+        return f'eligible ({", ".join(rules)})'
+    return 'failed: ' + ', '.join(row.failed) + _paired_failure(row)
+
+
+def _unavailable_lines(rows: list[Row]) -> list[str]:
+    caps: dict[tuple[str, str], list[float]] = {}
+    for r in rows:
+        for key in r.paired_unavailable:
+            caps.setdefault(key, []).append(r.cap)
+    return [f'paired bound against {ref} not available at {", ".join(f"{c:g}" for c in at)} min: {why}'
+            for (ref, why), at in caps.items()]
 
 
 def format_table(result: Result) -> str:
@@ -514,17 +727,20 @@ def format_table(result: Result) -> str:
     lines.append(f'overshoot past the measured cap: {result.overshoot_s:.1f} s')
     if result.no_agent_ids:
         lines.append(f'tasks whose agent loop never started (whole duration counted): {", ".join(result.no_agent_ids)}')
-    lines.append(f'{"cap":>6} {"mean t":>8} {"sd t":>8} {"proj h":>8} {"hit":>6} {"worst h":>8}  verdict')
+    lines.append(f'{"cap":>6} {"mean t":>8} {"sd t":>8} {"proj h":>8} {"hit":>6} {"worst h":>8} {"paired h":>8}  '
+                 'verdict')
     for r in result.rows:
         if not r.measurable:
-            lines.append(f'{r.cap:>6g} {"":>8} {"":>8} {"":>8} {"":>6} {"":>8}  not measurable')
+            lines.append(f'{r.cap:>6g} {"":>8} {"":>8} {"":>8} {"":>6} {"":>8} {"":>8}  not measurable')
             continue
-        verdict = 'eligible' if r.eligible else 'failed: ' + ', '.join(r.failed)
+        verdict = _verdict(r)
+        paired = 'n/a' if r.paired_h is None else f'{r.paired_h:.2f}'
         if r.hit_warning:
             verdict += f'; warning: {r.hit_warning}'
         lines.append(f'{r.cap:>6g} {r.mean_t:>8.1f} {r.sd_t:>8.1f} {r.projection_h:>8.2f} '
-                     f'{r.hit_share:>6.2f} {r.worst_h:>8.2f}  {verdict}')
+                     f'{r.hit_share:>6.2f} {r.worst_h:>8.2f} {paired:>8}  {verdict}')
     measurable = [r for r in result.rows if r.measurable]
+    lines += _unavailable_lines(measurable)
     if any(r.hit_warning for r in measurable):
         under = min((r.cap for r in measurable if not r.hit_warning), default=None)
         lines.append(f'hit share falls under {HIT_SHARE_LIMIT:.2f} first at {under:g} min' if under is not None else

@@ -6,6 +6,7 @@
     "scored_by_utc": "2026-11-11T11:01:21Z",
     "dev_mean_task_s": 226.4,
     "dev_run": "31b-v0-base1",
+    "dev_timing_meta": "results/kaggle/31b-v0-base1/output/timing_meta.json",
     "cap_minutes": 4.5,
     "startup_s": 450.0,
     "hidden_tasks": 120,

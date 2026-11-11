@@ -8,7 +8,8 @@ projection against the 12-hour global budget. With --timing it sizes the
 time cap instead from the timing_meta.json files that tools/report.py writes
 for measured dev runs (see timing.py, ADR-009 and ADR-011), after checking
 that the runs belong together and to this submission's model, config and call, turn and command limits, and takes
-the hidden factor's floor from the scored runs in data/scored_runs.json. A zip
+the hidden factor's floor from the scored runs in data/scored_runs.json and, for the scored runs that name their dev
+timing file, a paired bound that can make a cap eligible (timing.py). A zip
 written after a passing check with --timing gets a .gate.json record next to it.
 """
 
@@ -45,7 +46,8 @@ ALLOWED_MODELS = {
     'gemma-4-e2b-it-qat-w4a16-ct',
 }
 EVAL_KEYS = {'timeout_seconds', 'max_tool_calls', 'max_time_minutes', 'max_turns'}
-SCORED_RUNS = Path(__file__).resolve().parent.parent / 'data' / 'scored_runs.json'
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCORED_RUNS = REPO_ROOT / 'data' / 'scored_runs.json'
 GLOBAL_BUDGET_HOURS = 12.0
 SAFE_BUDGET_HOURS = 10.5
 DEFAULT_SETUP_SECONDS = 45.0
@@ -224,19 +226,23 @@ def zip_submission(submission: Path, out: Path) -> None:
     print(f'wrote {out} ({out.stat().st_size / 1e6:.2f} MB on disk, {total / 1e6:.2f} MB unpacked, {len(names)} files)')
 
 
+def read_run(path: Path) -> tuple[dict, str]:
+    """A timing file and the sha256 of the bytes that were parsed."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise timing.TimingError(f'cannot read {path}: {exc.strerror}')
+    try:
+        run = json.loads(data.decode('utf-8'))
+    except ValueError as exc:
+        raise timing.TimingError(f'{path} is not valid JSON: {exc}')
+    if not isinstance(run, dict):
+        raise timing.TimingError(f'{path} does not hold a JSON object')
+    return run, hashlib.sha256(data).hexdigest()
+
+
 def load_runs(paths: list[Path]) -> list[dict]:
-    runs = []
-    for path in paths:
-        try:
-            run = json.loads(path.read_text(encoding='utf-8'))
-        except OSError as exc:
-            raise timing.TimingError(f'cannot read {path}: {exc.strerror}')
-        except ValueError as exc:
-            raise timing.TimingError(f'{path} is not valid JSON: {exc}')
-        if not isinstance(run, dict):
-            raise timing.TimingError(f'{path} does not hold a JSON object')
-        runs.append(run)
-    return runs
+    return [read_run(path)[0] for path in paths]
 
 
 def load_scored_runs(path: Path) -> list:
@@ -249,6 +255,21 @@ def load_scored_runs(path: Path) -> list:
     if not isinstance(entries, list):
         raise timing.TimingError(f'{path} is not a list of scored runs')
     return entries
+
+
+def load_references(entries: list) -> list[timing.Reference]:
+    """The scored runs as references for the paired bound; a dev timing file that cannot be read is a reason."""
+    references = []
+    for number, entry in enumerate(entries, start=1):
+        run, why, sha = None, None, None
+        if isinstance(entry, dict) and entry.get('dev_timing_meta') is not None:
+            path = REPO_ROOT / str(entry['dev_timing_meta'])
+            try:
+                run, sha = read_run(path)
+            except timing.TimingError as exc:
+                why = str(exc)
+        references.append(timing.scored_reference(entry, number, run, why, sha))
+    return references
 
 
 def finite_float(text: str) -> float:
@@ -291,12 +312,13 @@ def parse_caps(text: str) -> list[float]:
 
 def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, list[str], tuple[str, str]]:
     """Project the candidate caps from the runs and print what they are; refusals raise TimingError."""
-    floor = timing.hidden_factor_floor(load_scored_runs(args.scored_runs))
+    entries = load_scored_runs(args.scored_runs)
+    floor = timing.hidden_factor_floor(entries)
     factor = resolve_hidden_factor(args.hidden_factor, floor)
     runs = load_runs(args.timing)
     result = timing.project(runs, caps=parse_caps(args.caps), hidden_tasks=args.hidden_tasks,
                             hidden_factor=factor, startup_minutes=args.startup_minutes,
-                            measured_cap_minutes=args.measured_cap_minutes)
+                            measured_cap_minutes=args.measured_cap_minutes, references=load_references(entries))
     result.floor = floor
     models = discover_declared_models(submission)
     full, config = report.submission_hashes(submission)
@@ -308,7 +330,7 @@ def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, 
     print(f'packing {submission.name}: submission {full[:8]}, config {config[:8]}')
     if not is_default_scored_runs(args.scored_runs):
         warnings.append(f'scored runs file {args.scored_runs} is not the default data/scored_runs.json, so the '
-                        'hidden-factor floor may not be the repository\'s')
+                        'hidden-factor floor and the paired reference may not be the repository\'s')
     for warning in warnings:
         print(f'warning: {warning}')
     return result, warnings, (full, config)
@@ -323,6 +345,7 @@ def write_gate_record(submission: Path, out: Path, measured: timing.Result, warn
     minutes = float((eval_section(submission) or {}).get('max_time_minutes', 60))
     row = measured.row(minutes)
     full, config = hashes
+    paired = next((r for r in measured.references if r.ref == row.paired_ref), None) if row.paired_ref else None
     record = {
         'zip_sha256': hashlib.sha256(out.read_bytes()).hexdigest(),
         'submission': submission.name,
@@ -334,6 +357,11 @@ def write_gate_record(submission: Path, out: Path, measured: timing.Result, warn
         'hidden_factor': measured.hidden_factor,
         'hidden_factor_floor': measured.floor.value,
         'hidden_factor_source': measured.floor.ref,
+        'paired_bound_h': row.paired_h,
+        'paired_reference': row.paired_ref,
+        'eligible_by': row.eligible_by,
+        'paired_reference_dev_timing': paired.dev_timing_path if paired else None,
+        'paired_reference_dev_timing_sha256': paired.dev_timing_sha256 if paired else None,
         'scored_runs_path': str(scored_runs),
         'scored_runs_sha256': hashlib.sha256(scored_runs.read_bytes()).hexdigest(),
         'scored_runs_default': is_default_scored_runs(scored_runs),
