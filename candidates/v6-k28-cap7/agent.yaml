@@ -1,0 +1,16 @@
+name: coder
+model: gemma-4-31b-it-qat-w4a16-ct
+instruction: !include prompts/system.md
+# No graph tools: get_code_subgraph takes an array argument, which can hang the
+# vLLM tool parser for the rest of a run, and public comparisons show no gain
+# from the other two.
+# No read_file: in the v3 dev run 34 of 40 sessions used it although the prompt
+# asks for sed windows, and its output was about half of what filled the
+# context before the first compaction.
+tools:
+  - run_command
+  - edit_file
+  - write_file
+  - get_status
+  - submit_patch
+generate_content_config: !include configs/sampling.yaml
