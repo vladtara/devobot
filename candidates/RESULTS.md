@@ -31,6 +31,13 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 - Docker view. The owner's assumption is that the scorer runs the harness's Docker sandbox. In the local Docker sweep (`data/docker/soundness.jsonl`) 47 of the 129 public tasks are sound (38 rich, 9 fastapi), against 72 on the Kaggle kernel, and no requests or httpx task is. On the tasks that are sound in both: dev40 (20 tasks: 18 rich, 2 fastapi) v0 5, v3 8; holdout16a (14 tasks: 10 rich, 4 fastapi) v0 4, v3-cap55 6. v3's lead holds there. Kaggle kernels cannot run Docker, so runs stay on the Kaggle sandbox and this subset is reported next to every result.
 - The time gate limits v3 to a 5.5-minute cap (projection 10.77 h; 6 minutes projects 11.21 h and fails). On dev40, 18 of v3's 22 resolved sessions had ended by 5.5 minutes. The entered candidate is `v3-cap55`.
 
+## What the first 31B score says
+
+- v0 scored 0.12 public: 7 of 58 tasks. On dev it resolves 31% to 35%. Dev overstates the hidden set by about a factor of three for this config.
+- The public notebooks near the top are one config family (28 calls, 8-minute cap, thinking 4,096). By a public census their exact files average 9 to 10 of 58 per draw with a spread of about 1.5 tasks; the 0.22 and 0.24 on the board are best draws. v0 is 2 to 3 tasks below that family. Public reports put lowered time caps at 0.13 to 0.15 (`.docs/research/research_notes/.../competitor_intelligence.md`).
+- Time. v0's run took at most 10.95 hours, against 7.7 expected from dev timing: per task about 325 s on the scorer against 226 s on our kernel, a factor of 1.43 if the entry did not wait in a queue. The time gate's hidden factor of 1.10 was too low; from here it is 1.43 until a run shows otherwise. With that factor the gate allows v3 at most 3.75 minutes (projection 10.63 h); v0 itself would have been refused at 4.5.
+- So on the scorer the 12-hour budget leaves roughly 260 s of agent time per task on average. Time spent on rejected calls, repeats and thoughts cut at the budget is paid for in solved tasks.
+
 ## Leaderboard runs
 
 Public scores, one row per scored run. One submission per day is allowed (`max_daily_submissions` 1). Repeats of one config are pooled by their mean (ADR-010).
@@ -38,4 +45,4 @@ Public scores, one row per scored run. One submission per day is allowed (`max_d
 | Sent (UTC) | Ref | Config | Public score | Note |
 |---|---|---|---|---|
 | 2026-11-10 13:47 | 58203007 | E4B v0 (`submission-e4b/`): single agent, six tools, 30 calls, 4.25 min cap | 0.03 | Finished before 21:03 UTC, at most 7.3 hours after it was sent. |
-| 2026-11-11 00:04 | 58218140 | 31B v0 (`submission/`): single agent, six tools, 30 calls, 4.5 min cap | pending | Dev: 14 of 40 on dev40, 5 of 16 on holdout16a. Time gate: 9.19 h projected. |
+| 2026-11-11 00:04 | 58218140 | 31B v0 (`submission/`): single agent, six tools, 30 calls, 4.5 min cap | 0.12 | 7 of the 58 public tasks. Finished between 10:57 and 11:01 UTC, at most 10.95 hours after it was sent (queue wait included). Dev: 14 of 40 on dev40, 5 of 16 on holdout16a. The time gate had projected 9.19 h with a hidden factor of 1.10. |
