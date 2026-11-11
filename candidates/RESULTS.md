@@ -28,6 +28,7 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 - The model copies literal commands and ignores descriptive rules.
 - For v0 the time cap was not the limit: nothing resolved after 4.5 minutes. For v2 it is: resolved tasks end as late as 258 s of 270 and one resolved at the cut.
 - The largest failure class is behaviour the issue text does not state, which no procedure change reaches.
+- Docker view. The owner's assumption is that the scorer runs the harness's Docker sandbox. In the local Docker sweep (`data/docker/soundness.jsonl`) 47 of the 129 public tasks are sound (38 rich, 9 fastapi), against 72 on the Kaggle kernel, and no requests or httpx task is. On the tasks that are sound in both: dev40 (20 tasks: 18 rich, 2 fastapi) v0 5, v3 8; holdout16a (14 tasks: 10 rich, 4 fastapi) v0 4, v3-cap55 6. v3's lead holds there. Kaggle kernels cannot run Docker, so runs stay on the Kaggle sandbox and this subset is reported next to every result.
 - The time gate limits v3 to a 5.5-minute cap (projection 10.77 h; 6 minutes projects 11.21 h and fails). On dev40, 18 of v3's 22 resolved sessions had ended by 5.5 minutes. The entered candidate is `v3-cap55`.
 
 ## Leaderboard runs
