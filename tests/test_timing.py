@@ -1,3 +1,4 @@
+import itertools
 import math
 import statistics
 
@@ -584,8 +585,8 @@ def test_the_largest_implied_factor_sets_the_floor():
 
 
 def test_an_old_floor_holds_when_no_run_implies_more():
-    # 3 h with 600 s startup over 120 tasks of 200 s is 0.43, under the 1.10 guess.
-    floor = timing.hidden_factor_floor([scored(done='2026-11-11T03:00:00Z')])
+    # 10 h with 600 s startup over 120 tasks of 290 s is 1.017, under the 1.10 guess.
+    floor = timing.hidden_factor_floor([scored(task_s=290.0)])
     assert (floor.value, floor.ref) == (1.10, None)
 
 
@@ -642,16 +643,20 @@ def ids(tasks):
 
 
 def reference(tasks, cap=4.0, done='2026-11-11T06:00:00Z', measured=7.0, key='x.json', run_cap=None, label='x',
-              model=MODEL, health=True, hidden=120, **entry):
-    """A scored run whose dev run is `tasks`: 00:00 to 06:00 is T_ref = 6 h with 120 hidden tasks, startup 600 s."""
-    row = dict(scored(done=done, hidden=hidden), cap_minutes=cap, dev_run='x', **entry)
+              model=MODEL, health=True, hidden=120, dev_run='x', ref_startup=600.0, file_sha=None, **entry):
+    """A scored run whose dev run is `tasks`: 00:00 to 06:00 is T_ref = 6 h with 120 hidden tasks, startup 600 s.
+
+    label=None leaves the label out of the dev file; file_sha is the hash of that file as the loader computed it."""
+    row = dict(scored(done=done, hidden=hidden, task_s=1.0), cap_minutes=cap, dev_run=dev_run, **entry)
     if key is not None:
         row['dev_timing_meta'] = key
-    run = make_run(tasks, cap=measured if run_cap is None else run_cap, label=label)
+    run = make_run(tasks, cap=measured if run_cap is None else run_cap, label=label, startup=ref_startup)
+    if label is None:
+        del run['label']
     run['model'] = model
     if health:
         run['health'] = {'verdict': 'healthy', 'reasons': [], 'checks': {}}
-    return timing.scored_reference(row, 1, run, None)
+    return timing.scored_reference(row, 1, run, None, file_sha)
 
 
 def bound(cand_tasks, cap, ref, measured=7.0, **kwargs):
@@ -950,3 +955,122 @@ def test_the_submission_cap_line_shows_both_figures_and_the_rule():
     plain = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0)
     assert 'paired bound not available' in timing.format_cap(plain, 3.0)
     assert 'not eligible' in timing.format_cap(plain, 3.0)
+
+
+def test_an_implied_factor_below_one_refuses_the_gate_and_names_the_entry():
+    # 00:00 to 05:00 is 5 h; with 600 s startup and 120 tasks of 200 s the run would have to take 24600 s = 6.83 h.
+    entry = scored(done='2026-11-11T05:00:00Z')
+    with pytest.raises(timing.TimingError) as exc:
+        timing.hidden_factor_floor([entry])
+    text = str(exc.value)
+    assert 'scored run r1' in text and '5.00 h' in text and '6.83 h' in text
+    assert 'sent_utc' in text and 'scored_by_utc' in text
+
+
+def test_an_implied_factor_of_exactly_one_is_accepted():
+    # 36000 s with 600 s startup over 120 tasks of 295 s: 35400 / 35400.
+    floor = timing.hidden_factor_floor([scored(task_s=295.0)])
+    assert floor.implied == 1.0 and (floor.value, floor.ref) == (1.10, None)
+    with pytest.raises(timing.TimingError, match='scored run r1'):
+        timing.hidden_factor_floor([scored(task_s=295.01)])
+
+
+def test_a_factor_below_one_refuses_even_when_another_entry_is_fine():
+    with pytest.raises(timing.TimingError, match='scored run bad'):
+        timing.hidden_factor_floor([scored('good'), scored('bad', done='2026-11-11T01:00:00Z')])
+
+
+PIN = 'a' * 64
+OTHER = 'b' * 64
+
+
+def test_a_pinned_dev_timing_file_with_the_same_hash_gives_a_bound_and_no_warning():
+    tasks = ids([task(60, setup_s=10)] * 3)
+    ref = reference(tasks, cap=2.0, dev_timing_sha256=PIN, file_sha=PIN)
+    row = bound(tasks, 2.0, ref)
+    assert row.paired_h is not None and row.paired_unavailable == []
+    assert timing.reference_warnings([ref]) == []
+
+
+def test_a_pinned_dev_timing_file_with_another_hash_gives_no_bound():
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0, dev_timing_sha256=PIN, file_sha=OTHER))
+    assert row.paired_h is None
+    [(_, text)] = row.paired_unavailable
+    assert PIN[:12] in text and OTHER[:12] in text and PIN[:13] not in text and OTHER[:13] not in text
+
+
+def test_a_dev_timing_hash_that_is_not_a_string_gives_no_bound():
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0, dev_timing_sha256=12, file_sha=OTHER))
+    assert row.paired_h is None and 'dev_timing_sha256 is not a string' in row.paired_unavailable[0][1]
+
+
+def test_an_unpinned_dev_timing_file_still_gives_a_bound_and_a_warning():
+    tasks = ids([task(60, setup_s=10)] * 3)
+    ref = reference(tasks, cap=2.0, file_sha=OTHER)
+    assert bound(tasks, 2.0, ref).paired_h is not None
+    assert timing.reference_warnings([ref]) == ['entry r1 does not pin its dev timing file (no dev_timing_sha256)']
+    assert timing.reference_warnings([reference(tasks, cap=2.0, key=None)]) == []
+
+
+@pytest.mark.parametrize('why, kwargs', [
+    ('dev_run null', {'dev_run': None}),
+    ('dev_run empty and label empty', {'dev_run': '', 'label': ''}),
+    ('dev_run not a string', {'dev_run': 5, 'label': 5}),
+    ('dev_run null and the label absent', {'dev_run': None, 'label': None}),
+    ('label absent', {'label': None}),
+])
+def test_a_dev_run_that_is_not_a_matching_non_empty_string_gives_no_bound(why, kwargs):
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0, **kwargs))
+    assert row.paired_h is None and len(row.paired_unavailable) == 1
+
+
+@pytest.mark.parametrize('file_startup, available', [(600.0, True), (601.0, True), (599.0, True), (601.5, False),
+                                                      (598.9, False), (1200.0, False)])
+def test_the_reference_startup_must_match_the_entry_within_a_second(file_startup, available):
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0, ref_startup=file_startup))
+    assert (row.paired_h is not None) is available
+    if not available:
+        [(_, text)] = row.paired_unavailable
+        assert f'{file_startup:g}' in text and '600' in text
+
+
+def test_a_reference_row_with_an_id_that_cannot_be_hashed_gives_no_bound_and_no_traceback():
+    ref_tasks = ids([task(60, setup_s=10)] * 3)
+    ref_tasks[1] = dict(ref_tasks[1], id=['b'])
+    row = bound(ids([task(60, setup_s=10)] * 3), 2.0, reference(ref_tasks, cap=2.0))
+    assert row.paired_h is None and 'not well formed' in row.paired_unavailable[0][1]
+
+
+@pytest.mark.parametrize('field, value', [('agent_s', float('nan')), ('agent_s', float('inf')),
+                                          ('duration_s', float('nan')), ('duration_s', float('inf'))])
+def test_a_non_finite_reference_time_gives_no_bound(field, value):
+    ref_tasks = ids([task(60, setup_s=10)] * 3)
+    ref_tasks[1] = dict(ref_tasks[1], **{field: value})
+    row = bound(ids([task(60, setup_s=10)] * 3), 2.0, reference(ref_tasks, cap=2.0))
+    assert row.paired_h is None and 'not a finite number' in row.paired_unavailable[0][1]
+
+
+def test_a_bound_that_is_not_finite_is_not_reported(monkeypatch):
+    # No dev input reaches an infinite bound (the rows themselves would fail first), so the guard is driven directly.
+    values = itertools.cycle([float('inf'), 0.0])
+    monkeypatch.setattr(timing, '_mean_setup', lambda by_id: next(values))
+    tasks = ids([task(60, setup_s=10)] * 3)
+    row = bound(tasks, 2.0, reference(tasks, cap=2.0))
+    assert row.paired_h is None and 'the bound is not a finite number' in row.paired_unavailable[0][1]
+
+
+def test_an_entry_that_is_not_available_does_not_hide_a_bound_from_the_next():
+    tasks = ids([task(60, setup_s=10)] * 3)
+    bad_tasks = list(tasks)
+    bad_tasks[1] = dict(bad_tasks[1], id=['b'])
+    good = reference(tasks, cap=2.0)
+    broken = reference(bad_tasks, cap=2.0)
+    broken.ref = 'broken'
+    result = run_model([make_run(tasks, cap=7.0)], caps=[2.0], references=[broken, good], startup_minutes=10.0)
+    row = result.row(2.0)
+    assert row.paired_ref == 'r1' and row.paired_h is not None and row.paired_h < 11.0
+    assert [r for r, _ in row.paired_unavailable] == ['broken']

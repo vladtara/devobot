@@ -7,6 +7,7 @@
     "dev_mean_task_s": 226.4,
     "dev_run": "31b-v0-base1",
     "dev_timing_meta": "results/kaggle/31b-v0-base1/output/timing_meta.json",
+    "dev_timing_sha256": "fa572643e27047d760c3b2ec2bafbdd368c1e1fbf450102382fca705d6234c5b",
     "cap_minutes": 4.5,
     "startup_s": 450.0,
     "hidden_tasks": 120,

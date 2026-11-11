@@ -27,13 +27,14 @@ projection rises, so as a condition it could only veto, and a veto on every cap 
 
 The paired bound is T_ref + (N * (max over k >= 1 of D(k) + max(0, s_cand - s_ref)) + max(0, startup_cand -
 startup_ref)) / 3600 against a scored run whose dev run is on file (dev_timing_meta: its label is the entry's dev_run,
-its model the candidate's, and it is healthy). D(k) is the mean of min(k * a_cand, 60 * C + 5) minus that of
-min(k * a_ref, 60 * C_ref) over the dev tasks, taken at k = 1, at every kink and very large k, where 5 s is the overrun
-of a command in flight (harness/agent_runner.py:725 and tools/execution.py:37 below). The bound holds for every k of
-at least 1 and any overhead, because both cancel against the reference, and it assumes the scorer slows both configs
-alike. Queue wait in the reference interval only makes the bound larger. It is an estimate from the dev tasks: going
-from them to the hidden tasks adds a sampling error it does not include (about 0.3 h at one standard deviation on
-today's data), and the limit of 11.0 h leaves one hour for that and for night-to-night variation.
+its model the candidate's, it is healthy and its startup is the entry's). D(k) is the mean of min(k * a_cand,
+60 * C + 5) minus that of min(k * a_ref, 60 * C_ref) over the dev tasks, taken at k = 1, at every kink and very large
+k, where 5 s is the overrun of a command in flight (harness/agent_runner.py:725 and tools/execution.py:37 below). The
+bound holds for every k of at least 1 and any overhead, because both cancel against the reference. It assumes that
+hidden tasks stretch both configs' sessions alike and that the scorer slows both alike. Queue wait in the reference
+interval only makes the bound larger. It is an estimate from the dev tasks: going from them to the hidden tasks adds a
+sampling error it does not include (about 0.3 h at one standard deviation on today's data), and the limit of 11.0 h
+leaves one hour for that and for night-to-night variation.
 
 Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
 site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
@@ -85,6 +86,7 @@ from datetime import datetime
 
 HIDDEN_TASKS = 120
 CUT_TOLERANCE_S = 1.0
+STARTUP_TOLERANCE_S = 1.0
 HIDDEN_FACTOR_FLOOR = 1.10
 EXCLUDED_CAP_MINUTES = 8.0
 PROJECTION_LIMIT_H = 11.0
@@ -132,6 +134,7 @@ class Reference:
     unavailable: str | None
     dev_timing_path: str | None = None
     dev_timing_sha256: str | None = None
+    pinned_sha256: object = None
 
 
 class _NotAvailable(Exception):
@@ -344,6 +347,10 @@ def _reference_rows(ref: Reference, model: str | None) -> tuple[list[float], lis
         raise _NotAvailable('the reference dev run has a row counted at full duration (uncertain agent time)')
     agents = [_agent_s(t, run) for t in tasks]
     setups = [_task_setup(t, a)[0] for t, a in zip(tasks, agents)]
+    # float('nan') passes max(0.0, ...) as 0.0, so the raw seconds are checked, not the clamped setup.
+    if not all(a is None or math.isfinite(a) for a in agents) or not all(math.isfinite(float(t['duration_s']))
+                                                                         for t in tasks):
+        raise _NotAvailable('a reference dev row has an agent time or duration that is not a finite number')
     over = [a - 60 * cap for a in agents if a is not None and a >= 60 * cap]
     overshoot = statistics.fmean(over) if over else 0.0
     return [0.0 if a is None else a for a in agents], setups, [t.get('id') for t in tasks], overshoot
@@ -386,11 +393,15 @@ def _paired_bound(result: Result, cap: float, ref: Reference) -> float:
     cand = _observations(result.agent_s, result.setup_s, result.task_ids)
     try:
         agents, setups, names, overshoot = _reference_rows(ref, result.runs[0].model)
+        theirs = _observations(agents, setups, names)
+        startup_ref, _ = _run_startup(ref.run)
     except TimingError as exc:
         raise _NotAvailable(f'the reference dev run cannot be read: {exc}')
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _NotAvailable(f'the reference dev run is not well formed ({type(exc).__name__}: {exc})')
-    theirs = _observations(agents, setups, names)
+    if not math.isfinite(startup_ref) or abs(startup_ref - ref.startup_s) > STARTUP_TOLERANCE_S:
+        raise _NotAvailable(f'the dev timing file records a startup of {startup_ref:g} s, but the entry says '
+                            f'{ref.startup_s:g} s, so the entry does not describe that file')
     if set(cand) != set(theirs):
         raise _NotAvailable('the candidate and reference dev runs do not cover the same task ids')
     floor_h = _reference_dev_time_h(ref, agents, setups, overshoot)
@@ -403,7 +414,10 @@ def _paired_bound(result: Result, cap: float, ref: Reference) -> float:
                 for k in _k_points((cand, ceiling_cand), (theirs, ceiling_ref)))
     extra = max(0.0, _mean_setup(cand) - _mean_setup(theirs))
     startup = max(0.0, result.startup_s - ref.startup_s)
-    return ref.interval_h + (ref.hidden_tasks * (worst + extra) + startup) / 3600
+    value = ref.interval_h + (ref.hidden_tasks * (worst + extra) + startup) / 3600
+    if not math.isfinite(value):
+        raise _NotAvailable('the bound is not a finite number')
+    return value
 
 
 def _pair(row: Row, result: Result) -> None:
@@ -456,7 +470,12 @@ def _implied_factor(entry: object, number: int) -> tuple[str, float]:
     task_s = _scored_number(entry, 'dev_mean_task_s', name)
     startup = _scored_number(entry, 'startup_s', name, positive=False)
     hidden = _scored_number(entry, 'hidden_tasks', name)
-    return ref, (interval - startup) / (hidden * task_s)
+    implied = (interval - startup) / (hidden * task_s)
+    if implied < 1.0:
+        raise TimingError(f'{name}: the interval of {interval / 3600:.2f} h is under the dev time it would have to '
+                          f'exceed, {(startup + hidden * task_s) / 3600:.2f} h, so the scorer would have been '
+                          'faster than our kernel; check sent_utc and scored_by_utc')
+    return ref, implied
 
 
 def scored_reference(entry: dict, number: int, run: dict | None, unavailable: str | None,
@@ -476,13 +495,28 @@ def scored_reference(entry: dict, number: int, run: dict | None, unavailable: st
         unavailable = 'the scored run names no dev_run'
     if unavailable is None and run is None:
         unavailable = 'the reference dev run is not on file'
-    if unavailable is None and run.get('label') != entry['dev_run']:
-        unavailable = (f'the dev timing file is run {run.get("label")!r}, '
-                       f'but the scored run names dev_run {entry["dev_run"]!r}')
+    dev_run, label = entry.get('dev_run'), run.get('label') if run is not None else None
+    if unavailable is None and (not isinstance(dev_run, str) or not dev_run or label != dev_run):
+        unavailable = (f'the dev timing file is run {label!r}, '
+                       f'but the scored run names dev_run {dev_run!r}, which must be a non-empty string that '
+                       'is the file\'s label')
+    pinned = entry.get('dev_timing_sha256')
+    if unavailable is None and pinned is not None:
+        if not isinstance(pinned, str):
+            unavailable = f'dev_timing_sha256 is not a string: {pinned!r}'
+        elif pinned != sha256:
+            unavailable = (f'the dev timing file has sha256 {str(sha256)[:12]}, but the entry pins '
+                           f'{pinned[:12]}')
     if unavailable is None and not 0 < interval_h <= MAX_INTERVAL_H:
         unavailable = f'the interval of {interval_h:.2f} h is not above 0 h and at most {MAX_INTERVAL_H:g} h'
     cap = _scored_number(entry, 'cap_minutes', name) if 'cap_minutes' in entry else None
-    return Reference(ref, cap, interval_h, hidden, startup, run, unavailable, entry.get('dev_timing_meta'), sha256)
+    return Reference(ref, cap, interval_h, hidden, startup, run, unavailable, entry.get('dev_timing_meta'), sha256,
+                     pinned)
+
+
+def reference_warnings(references: Sequence[Reference]) -> list[str]:
+    return [f'entry {r.ref} does not pin its dev timing file (no dev_timing_sha256)'
+            for r in references if r.dev_timing_path is not None and r.pinned_sha256 is None]
 
 
 def implied_factors(entries: list) -> list[tuple[str, float]]:

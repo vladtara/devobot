@@ -407,11 +407,16 @@ def test_gate_record_names_the_scored_run_that_sets_the_floor(pack, sub, tmp_pat
     assert record['hidden_factor_source'] == 'r1'
 
 
-def paired_scored(tmp_path: Path, sub: Path, done='2026-11-11T10:00:00Z', key=True) -> Path:
-    """A scored run whose dev run has the candidate's own tasks, so D(k) is the 5 s overrun and bound = T_ref + 120 * 5 / 3600."""
-    entry = dict(SCORED, scored_by_utc=done, dev_run='ref-dev')
+def paired_scored(tmp_path: Path, sub: Path, done='2026-11-11T10:00:00Z', key=True, pin=None) -> Path:
+    """A scored run whose dev run has the candidate's own tasks, so D(k) is the 5 s overrun and bound = T_ref + 120 * 5 / 3600.
+
+    pin is None for an entry that does not pin its file, True for the file's own hash, or a hash to pin."""
+    entry = dict(SCORED, scored_by_utc=done, dev_run='ref-dev', startup_s=500.0)
     if key:
-        entry['dev_timing_meta'] = str(write_timing_meta(tmp_path / 'ref.json', sub, label='ref-dev'))
+        path = write_timing_meta(tmp_path / 'ref.json', sub, label='ref-dev')
+        entry['dev_timing_meta'] = str(path)
+        if pin is not None:
+            entry['dev_timing_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest() if pin is True else pin
     return scored_file(tmp_path, [entry])
 
 
@@ -498,3 +503,51 @@ def test_a_malformed_dev_timing_file_gives_no_bound_and_no_traceback(pack, sub, 
     entry = dict(SCORED, dev_run='ref-dev', dev_timing_meta=str(ref_path))
     pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
     assert 'not available at 4.5 min: the reference dev run is not well formed' in capsys.readouterr().out
+
+
+def test_an_entry_that_does_not_pin_its_dev_timing_file_warns_in_the_output_and_the_record(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'out' / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(paired_scored(tmp_path, sub)), '--timing', str(meta)])
+    text = capsys.readouterr().out
+    warning = 'entry r1 does not pin its dev timing file (no dev_timing_sha256)'
+    assert f'warning: {warning}' in text and 'paired bound 10.17 h against r1' in text
+    record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
+    assert warning in record['warnings'] and record['paired_bound_h'] is not None
+
+
+def test_a_pinned_dev_timing_file_gives_a_bound_and_no_pin_warning(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(paired_scored(tmp_path, sub, pin=True)),
+               '--timing', str(meta)])
+    text = capsys.readouterr().out
+    assert 'does not pin' not in text and 'not available' not in text and 'paired bound 10.17 h' in text
+
+
+def test_a_dev_timing_file_that_differs_from_its_pin_gives_no_bound(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    actual = hashlib.sha256((write_timing_meta(tmp_path / 'ref.json', sub, label='ref-dev')).read_bytes()).hexdigest()
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(paired_scored(tmp_path, sub, pin='f' * 64)),
+               '--timing', str(meta)])
+    text = capsys.readouterr().out
+    assert f'sha256 {actual[:12]}, but the entry pins {"f" * 12}' in text and 'paired bound 10.17 h' not in text
+
+
+def test_the_real_scored_run_pins_its_dev_timing_file(pack):
+    [entry] = pack.load_scored_runs(pack.SCORED_RUNS)
+    [ref] = pack.load_references([entry])
+    assert ref.pinned_sha256 == ref.dev_timing_sha256 and ref.unavailable is None
+
+
+def test_an_entry_whose_scorer_would_have_beaten_our_kernel_refuses_the_gate(pack, sub, tmp_path, capsys):
+    # 00:00 to 01:00 against a dev time of 6.83 h: the factor is under 1.0, so the times are mistyped.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    entry = dict(SCORED, scored_by_utc='2026-11-11T01:00:00Z')
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
+    captured = capsys.readouterr()
+    assert exc.value.code not in (0, None)
+    message = str(exc.value.code)
+    assert message.startswith('timing: ') and 'scored run r1' in message and '1.00 h' in message
+    assert '6.83 h' in message and 'sent_utc and scored_by_utc' in message
+    assert captured.out == '' and 'Traceback' not in captured.err
