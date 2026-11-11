@@ -35,6 +35,10 @@ hidden tasks stretch both configs' sessions alike and that the scorer slows both
 interval only makes the bound larger. It is an estimate from the dev tasks: going from them to the hidden tasks adds a
 sampling error it does not include (about 0.3 h at one standard deviation on today's data), and the limit of 11.0 h
 leaves one hour for that and for night-to-night variation.
+Sessions that do not solve their task run longer, and the hidden set has far more of them than dev, so a candidate that
+solves more dev tasks than the reference looks faster than it will be. The bound is therefore also taken with both
+configs weighted to the reference's public solve rate (the entry's public_resolved and public_tasks; the candidate's
+share is capped at its own dev share), and the gate uses the larger of the two bounds.
 
 Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
 site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
@@ -135,10 +139,29 @@ class Reference:
     dev_timing_path: str | None = None
     dev_timing_sha256: str | None = None
     pinned_sha256: object = None
+    public_resolved: int | None = None
+    public_tasks: int | None = None
 
 
 class _NotAvailable(Exception):
     pass
+
+
+@dataclass
+class Paired:
+    """The paired bound in hours both ways, with the solve shares that weight the reweighted one."""
+    plain_h: float
+    reweighted_h: float
+    share_ref: float
+    share_cand: float
+
+    @property
+    def value(self) -> float:
+        return max(self.plain_h, self.reweighted_h)
+
+    @property
+    def by(self) -> str:
+        return 'reweighted' if self.reweighted_h > self.plain_h else 'plain'
 
 
 @dataclass
@@ -155,7 +178,28 @@ class Row:
     tasks: int = 0
     paired_h: float | None = None
     paired_ref: str | None = None
+    paired: Paired | None = None
     paired_unavailable: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def paired_plain_h(self) -> float | None:
+        return None if self.paired is None else self.paired.plain_h
+
+    @property
+    def paired_reweighted_h(self) -> float | None:
+        return None if self.paired is None else self.paired.reweighted_h
+
+    @property
+    def paired_by(self) -> str | None:
+        return None if self.paired is None else self.paired.by
+
+    @property
+    def paired_share_ref(self) -> float | None:
+        return None if self.paired is None else self.paired.share_ref
+
+    @property
+    def paired_share_cand(self) -> float | None:
+        return None if self.paired is None else self.paired.share_cand
 
     @property
     def paired_ok(self) -> bool:
@@ -204,6 +248,7 @@ class Result:
     duration_s: list[float]
     uncertain: list[bool]
     task_ids: list[str | None]
+    resolved: list[object]
     setup_sources: list[str]
     recorded_means: dict[str, tuple[float, int]]
     no_agent_ids: list[str]
@@ -319,18 +364,25 @@ def _row(result: Result, cap: float) -> Row:
     return row
 
 
-def _observations(agents: Sequence[float], setups: Sequence[float],
-                  task_ids: Sequence[str | None]) -> dict[str, list[tuple[float, float]]]:
+Observations = dict[str, list[tuple[float, float, bool]]]
+
+
+def _observations(agents: Sequence[float], setups: Sequence[float], task_ids: Sequence[str | None],
+                  resolved: Sequence[object], side: str) -> Observations:
     if any(name is None for name in task_ids):
         raise _NotAvailable('a dev task has no id, and task ids are needed to match the two runs')
-    by_id: dict[str, list[tuple[float, float]]] = {}
-    for name, a, s in zip(task_ids, agents, setups):
-        by_id.setdefault(name, []).append((a, s))
+    if not all(isinstance(r, bool) for r in resolved):
+        raise _NotAvailable(f'a {side} dev row has no boolean resolved flag')
+    by_id: Observations = {}
+    for name, a, s, r in zip(task_ids, agents, setups, resolved):
+        by_id.setdefault(name, []).append((a, s, r))
     return by_id
 
 
-def _reference_rows(ref: Reference, model: str | None) -> tuple[list[float], list[float], list[str | None], float]:
-    """The reference dev run's agent seconds, setup seconds, ids and overshoot, once it is known to be usable."""
+def _reference_rows(ref: Reference, model: str | None) -> tuple[list[float], list[float], list[str | None],
+                                                                list[object], float]:
+    """The reference dev run's agent seconds, setup seconds, ids, resolved flags and overshoot, once it is known to
+    be usable."""
     run = ref.run
     _check_health(run)
     if run.get('model') is None:
@@ -353,7 +405,8 @@ def _reference_rows(ref: Reference, model: str | None) -> tuple[list[float], lis
         raise _NotAvailable('a reference dev row has an agent time or duration that is not a finite number')
     over = [a - 60 * cap for a in agents if a is not None and a >= 60 * cap]
     overshoot = statistics.fmean(over) if over else 0.0
-    return [0.0 if a is None else a for a in agents], setups, [t.get('id') for t in tasks], overshoot
+    return ([0.0 if a is None else a for a in agents], setups, [t.get('id') for t in tasks],
+            [t.get('resolved') for t in tasks], overshoot)
 
 
 def _reference_dev_time_h(ref: Reference, agents: list[float], setups: list[float], overshoot: float) -> float:
@@ -364,36 +417,55 @@ def _reference_dev_time_h(ref: Reference, agents: list[float], setups: list[floa
     return (ref.startup_s + ref.hidden_tasks * mean_t) / 3600
 
 
-def _mean_over_tasks(by_id: dict[str, list[tuple[float, float]]], k: float, ceiling: float) -> float:
-    return statistics.fmean(statistics.fmean(min(k * a, ceiling) for a, _ in obs) for obs in by_id.values())
+def _mean_over_tasks(by_id: Observations, k: float, ceiling: float) -> float:
+    return statistics.fmean(statistics.fmean(min(k * a, ceiling) for a, _, _ in obs) for obs in by_id.values())
 
 
-def _mean_setup(by_id: dict[str, list[tuple[float, float]]]) -> float:
-    return statistics.fmean(statistics.fmean(s for _, s in obs) for obs in by_id.values())
+def _weighted_mean(by_id: Observations, k: float, ceiling: float, share: float) -> float:
+    """share * mean over solved ids + (1 - share) * mean over unsolved ids; an id is solved only when every one of
+    its observations is. Without a solved id the mean over the unsolved ones stands alone."""
+    solved, unsolved = [], []
+    for obs in by_id.values():
+        mean = statistics.fmean(min(k * a, ceiling) for a, _, _ in obs)
+        (solved if all(r for _, _, r in obs) else unsolved).append(mean)
+    if not solved:
+        return statistics.fmean(unsolved)
+    return share * statistics.fmean(solved) + (1 - share) * statistics.fmean(unsolved)
 
 
-def _k_points(*runs: tuple[dict[str, list[tuple[float, float]]], float]) -> set[float]:
+def _solved_ids(by_id: Observations) -> int:
+    return sum(1 for obs in by_id.values() if all(r for _, _, r in obs))
+
+
+def _mean_setup(by_id: Observations) -> float:
+    return statistics.fmean(statistics.fmean(s for _, s, _ in obs) for obs in by_id.values())
+
+
+def _k_points(*runs: tuple[Observations, float]) -> set[float]:
     """D is piecewise linear in k with kinks where a session reaches its ceiling, so its maximum over k >= 1 is at
     one of these points, at 1, or in the limit."""
     points = {1.0, K_LARGE}
     for by_id, ceiling in runs:
-        points.update(ceiling / a for obs in by_id.values() for a, _ in obs if a > 0 and ceiling / a >= 1.0)
+        points.update(ceiling / a for obs in by_id.values() for a, _, _ in obs if a > 0 and ceiling / a >= 1.0)
     return points
 
 
-def _paired_bound(result: Result, cap: float, ref: Reference) -> float:
+def _paired_bound(result: Result, cap: float, ref: Reference) -> Paired:
     if ref.unavailable:
         raise _NotAvailable(ref.unavailable)
+    if ref.public_resolved is None or ref.public_tasks is None:
+        raise _NotAvailable('the scored run names no public_resolved and public_tasks, and the plain bound alone '
+                            'understates for a candidate that solves more tasks')
     if ref.hidden_tasks != result.hidden_tasks:
         raise _NotAvailable(f'the entry has {ref.hidden_tasks} hidden tasks and the run asks for '
                             f'{result.hidden_tasks}')
     if result.uncertain_rows:
         raise _NotAvailable(f'{result.uncertain_rows} candidate dev rows are counted at full duration '
                             '(uncertain agent time)')
-    cand = _observations(result.agent_s, result.setup_s, result.task_ids)
+    cand = _observations(result.agent_s, result.setup_s, result.task_ids, result.resolved, 'candidate')
     try:
-        agents, setups, names, overshoot = _reference_rows(ref, result.runs[0].model)
-        theirs = _observations(agents, setups, names)
+        agents, setups, names, flags, overshoot = _reference_rows(ref, result.runs[0].model)
+        theirs = _observations(agents, setups, names, flags, 'reference')
         startup_ref, _ = _run_startup(ref.run)
     except TimingError as exc:
         raise _NotAvailable(f'the reference dev run cannot be read: {exc}')
@@ -404,20 +476,29 @@ def _paired_bound(result: Result, cap: float, ref: Reference) -> float:
                             f'{ref.startup_s:g} s, so the entry does not describe that file')
     if set(cand) != set(theirs):
         raise _NotAvailable('the candidate and reference dev runs do not cover the same task ids')
+    if _solved_ids(cand) == len(cand):
+        raise _NotAvailable('the candidate dev run has no unresolved task, so unsolved sessions cannot be estimated')
+    if _solved_ids(theirs) == len(theirs):
+        raise _NotAvailable('the reference dev run has no unresolved task, so unsolved sessions cannot be estimated')
     floor_h = _reference_dev_time_h(ref, agents, setups, overshoot)
     if ref.interval_h < floor_h:
         raise _NotAvailable(f'the interval of {ref.interval_h:.2f} h is under the reference\'s own dev time of '
                             f'{floor_h:.2f} h at k = 1, so the scored run would have beaten our kernel')
     ceiling_cand = 60 * cap + OVERRUN_S
     ceiling_ref = 60 * ref.cap_minutes
-    worst = max(_mean_over_tasks(cand, k, ceiling_cand) - _mean_over_tasks(theirs, k, ceiling_ref)
-                for k in _k_points((cand, ceiling_cand), (theirs, ceiling_ref)))
+    share_ref = ref.public_resolved / ref.public_tasks
+    share_cand = min(share_ref, _solved_ids(cand) / len(cand))
+    points = _k_points((cand, ceiling_cand), (theirs, ceiling_ref))
+    plain = max(_mean_over_tasks(cand, k, ceiling_cand) - _mean_over_tasks(theirs, k, ceiling_ref) for k in points)
+    reweighted = max(_weighted_mean(cand, k, ceiling_cand, share_cand) - _weighted_mean(theirs, k, ceiling_ref, share_ref)
+                     for k in points)
     extra = max(0.0, _mean_setup(cand) - _mean_setup(theirs))
     startup = max(0.0, result.startup_s - ref.startup_s)
-    value = ref.interval_h + (ref.hidden_tasks * (worst + extra) + startup) / 3600
-    if not math.isfinite(value):
+    plain_h, reweighted_h = (ref.interval_h + (ref.hidden_tasks * (worst + extra) + startup) / 3600
+                             for worst in (plain, reweighted))
+    if not math.isfinite(plain_h) or not math.isfinite(reweighted_h):
         raise _NotAvailable('the bound is not a finite number')
-    return value
+    return Paired(plain_h, reweighted_h, share_ref, share_cand)
 
 
 def _pair(row: Row, result: Result) -> None:
@@ -428,8 +509,8 @@ def _pair(row: Row, result: Result) -> None:
         except _NotAvailable as exc:
             row.paired_unavailable.append((ref.ref, str(exc)))
             continue
-        if row.paired_h is None or value < row.paired_h:
-            row.paired_h, row.paired_ref = value, ref.ref
+        if row.paired_h is None or value.value < row.paired_h:
+            row.paired_h, row.paired_ref, row.paired = value.value, ref.ref, value
 
 
 def _scored_time(entry: dict, key: str, name: str) -> datetime:
@@ -452,6 +533,24 @@ def _scored_number(entry: dict, key: str, name: str, positive: bool = True) -> f
     return float(value)
 
 
+def _public_counts(entry: dict, name: str) -> tuple[int | None, int | None]:
+    """The reference's public result; a key that is present must be sound, and the pair must agree."""
+    counts = []
+    for key in ('public_resolved', 'public_tasks'):
+        value = entry.get(key)
+        if key in entry and (isinstance(value, bool) or not isinstance(value, int)):
+            raise TimingError(f'{name}: {key} is not an integer: {value!r}')
+        counts.append(value)
+    resolved, tasks = counts
+    if tasks is not None and tasks <= 0:
+        raise TimingError(f'{name}: public_tasks must be positive: {tasks!r}')
+    if resolved is not None and resolved < 0:
+        raise TimingError(f'{name}: public_resolved must not be negative: {resolved!r}')
+    if resolved is not None and tasks is not None and resolved > tasks:
+        raise TimingError(f'{name}: public_resolved {resolved} is above public_tasks {tasks}')
+    return resolved, tasks
+
+
 def _implied_factor(entry: object, number: int) -> tuple[str, float]:
     if not isinstance(entry, dict):
         raise TimingError(f'scored run #{number} is not an object')
@@ -470,6 +569,7 @@ def _implied_factor(entry: object, number: int) -> tuple[str, float]:
     task_s = _scored_number(entry, 'dev_mean_task_s', name)
     startup = _scored_number(entry, 'startup_s', name, positive=False)
     hidden = _scored_number(entry, 'hidden_tasks', name)
+    _public_counts(entry, name)
     implied = (interval - startup) / (hidden * task_s)
     if implied < 1.0:
         raise TimingError(f'{name}: the interval of {interval / 3600:.2f} h is under the dev time it would have to '
@@ -511,7 +611,7 @@ def scored_reference(entry: dict, number: int, run: dict | None, unavailable: st
         unavailable = f'the interval of {interval_h:.2f} h is not above 0 h and at most {MAX_INTERVAL_H:g} h'
     cap = _scored_number(entry, 'cap_minutes', name) if 'cap_minutes' in entry else None
     return Reference(ref, cap, interval_h, hidden, startup, run, unavailable, entry.get('dev_timing_meta'), sha256,
-                     pinned)
+                     pinned, entry.get('public_resolved'), entry.get('public_tasks'))
 
 
 def reference_warnings(references: Sequence[Reference]) -> list[str]:
@@ -580,6 +680,7 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
         duration_s=[float(t['duration_s']) for t, _ in pairs],
         uncertain=uncertain,
         task_ids=[t.get('id') for t, _ in pairs],
+        resolved=[t.get('resolved') for t, _ in pairs],
         setup_sources=[s for s in SETUP_SOURCES if s in used],
         recorded_means={k: (statistics.fmean(v), len(v)) for k, v in recorded.items() if v},
         no_agent_ids=[str(t.get('id')) for (t, _), a in zip(pairs, agents) if a is None],
@@ -689,13 +790,19 @@ def judge_cap(result: Result, cap: float) -> list[str]:
 def _paired_failure(row: Row) -> str:
     if row.paired_h is None:
         return ''
-    return f'; paired bound {row.paired_h:.2f} h against {row.paired_ref} is over {PAIRED_LIMIT_H:g} h'
+    return (f'; paired bound {row.paired_h:.2f} h against {row.paired_ref} is over {PAIRED_LIMIT_H:g} h '
+            f'({_both(row)}; {row.paired_by} sets it)')
+
+
+def _both(row: Row) -> str:
+    return f'plain {row.paired_plain_h:.2f} h, reweighted {row.paired_reweighted_h:.2f} h'
 
 
 def _paired_text(row: Row) -> str:
     if row.paired_h is None:
         return 'paired bound not available'
-    return f'paired bound {row.paired_h:.2f} h against {row.paired_ref}'
+    return (f'paired bound {row.paired_h:.2f} h against {row.paired_ref} '
+            f'({_both(row)}; {row.paired_by} sets it)')
 
 
 def cap_warning(result: Result, cap: float) -> str | None:
@@ -722,7 +829,7 @@ def _verdict(row: Row) -> str:
     if row.eligible:
         rules = [] if row.failed else ['projection']
         if row.paired_ok:
-            rules.append(f'paired bound against {row.paired_ref}')
+            rules.append(f'paired bound against {row.paired_ref}, {row.paired_by} sets it: {_both(row)}')
         return f'eligible ({", ".join(rules)})'
     return 'failed: ' + ', '.join(row.failed) + _paired_failure(row)
 

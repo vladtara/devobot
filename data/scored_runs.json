@@ -11,6 +11,8 @@
     "cap_minutes": 4.5,
     "startup_s": 450.0,
     "hidden_tasks": 120,
+    "public_resolved": 7,
+    "public_tasks": 58,
     "note": "The interval is an upper bound on the run: it includes any wait in the queue, and scored_by_utc is the first time the score was seen."
   }
 ]

@@ -638,8 +638,9 @@ def test_worst_case_scales_the_time_outside_the_loop_by_the_hidden_factor():
     assert row_for(result, 7.0).worst_h == pytest.approx((600 + 120 * (420 + 1.5 * 20)) / 3600, abs=1e-9)
 
 
-def ids(tasks):
-    return [dict(t, id=name) for t, name in zip(tasks, 'abc')]
+def ids(tasks, solved=''):
+    """Names the tasks a, b, c, ...; those named in `solved` are resolved, the rest are not."""
+    return [dict(t, id=name, resolved=name in solved) for t, name in zip(tasks, 'abcdef')]
 
 
 def reference(tasks, cap=4.0, done='2026-11-11T06:00:00Z', measured=7.0, key='x.json', run_cap=None, label='x',
@@ -647,7 +648,9 @@ def reference(tasks, cap=4.0, done='2026-11-11T06:00:00Z', measured=7.0, key='x.
     """A scored run whose dev run is `tasks`: 00:00 to 06:00 is T_ref = 6 h with 120 hidden tasks, startup 600 s.
 
     label=None leaves the label out of the dev file; file_sha is the hash of that file as the loader computed it."""
-    row = dict(scored(done=done, hidden=hidden, task_s=1.0), cap_minutes=cap, dev_run=dev_run, **entry)
+    row = {**dict(scored(done=done, hidden=hidden, task_s=1.0), cap_minutes=cap, dev_run=dev_run,
+                  public_resolved=7, public_tasks=58), **entry}
+    row = {k: v for k, v in row.items() if v is not None or k not in ('public_resolved', 'public_tasks')}
     if key is not None:
         row['dev_timing_meta'] = key
     run = make_run(tasks, cap=measured if run_cap is None else run_cap, label=label, startup=ref_startup)
@@ -726,8 +729,9 @@ def test_duplicate_task_ids_in_a_run_are_averaged_per_id():
     # Candidate a: 60 and 100, b: 60 at cap 3 (ceiling 185), reference a: 60, b: 60 at cap 3 (ceiling 180).
     # Per id the candidate is a = (min(60k, 185) + min(100k, 185)) / 2 and b = min(60k, 185). D(k) = 10k up to
     # k = 1.85, where it is 18.5, and falls after. A plain mean of the three rows would give 24.67 there.
-    cand = [dict(task(60), id='a'), dict(task(100), id='a'), dict(task(60), id='b')]
-    ref = reference([dict(task(60), id='a'), dict(task(60), id='b')], cap=3.0)
+    cand = [dict(task(60), id='a', resolved=False), dict(task(100), id='a', resolved=False),
+            dict(task(60), id='b', resolved=False)]
+    ref = reference([dict(task(60), id='a', resolved=False), dict(task(60), id='b', resolved=False)], cap=3.0)
     assert bound(cand, 3.0, ref).paired_h == pytest.approx(6 + 120 * 18.5 / 3600, abs=1e-9)
 
 
@@ -848,8 +852,9 @@ def test_an_interval_equal_to_the_reference_own_dev_time_is_accepted():
 def test_the_reference_dev_time_counts_a_cut_session_at_the_cap_and_the_overshoot():
     # Reference [60, 300] with 10 s outside the loop, taken at cap 3 (180 s) with the 300 s task 5 s past it, so the
     # overshoot is 5 s: t = 70 and 10 + 180 + 5 = 195, mean 132.5, 600 + 120 * 132.5 = 16500 s = 4.58 h.
-    ref_tasks = [dict(task(60, setup_s=10), id='a'), dict(task(185, setup_s=10), id='b')]
-    row = bound([dict(task(60, setup_s=10), id='a'), dict(task(185, setup_s=10), id='b')], 3.0,
+    ref_tasks = [dict(task(60, setup_s=10), id='a', resolved=False), dict(task(185, setup_s=10), id='b', resolved=False)]
+    row = bound([dict(task(60, setup_s=10), id='a', resolved=False),
+                 dict(task(185, setup_s=10), id='b', resolved=False)], 3.0,
                 reference(ref_tasks, cap=3.0, measured=3.0, done='2026-11-11T04:30:00Z'))
     assert row.paired_h is None and '4.58 h' in row.paired_unavailable[0][1]
 
@@ -916,7 +921,9 @@ def test_a_cap_that_fails_the_projection_is_eligible_by_the_bound_and_chosen():
     assert result.chosen == 3.0
     assert timing.judge_cap(result, 3.0) == []
     table = timing.format_table(result)
-    assert 'eligible (paired bound against r1)' in table and 'eligible (projection, paired bound against r1)' in table
+    both = 'plain 6.17 h, reweighted 6.17 h'
+    assert f'eligible (paired bound against r1, plain sets it: {both})' in table
+    assert f'eligible (projection, paired bound against r1, plain sets it: plain 5.83 h, reweighted 5.83 h)' in table
     assert 'paired h' in table
 
 
@@ -1074,3 +1081,183 @@ def test_an_entry_that_is_not_available_does_not_hide_a_bound_from_the_next():
     row = result.row(2.0)
     assert row.paired_ref == 'r1' and row.paired_h is not None and row.paired_h < 11.0
     assert [r for r, _ in row.paired_unavailable] == ['broken']
+
+
+# The reweighted bound. Setup is 0 on both sides and the startups agree, so the bound is 6 h + 120 * max D_w / 3600.
+# Candidate cap 2 min (ceiling 125 s), reference cap 2 min (ceiling 120 s) unless a test says otherwise.
+
+def weighted(cand, ref, public=(1, 2), cap=2.0, ref_cap=2.0, **kwargs):
+    ref = reference(ref, cap=ref_cap, public_resolved=public[0], public_tasks=public[1])
+    return bound(cand, cap, ref, **kwargs)
+
+
+def test_a_candidate_that_solves_more_gets_a_larger_reweighted_bound_than_plain():
+    # Candidate a, b solved at 50 s and c unsolved at 150 s, cap 2 (ceiling 125); reference a solved at 50 s, b, c
+    # unsolved at 150 s, cap 4 (ceiling 240); public share 1/2, q_cand = 2/3 so both weigh solved at 1/2.
+    # Plain D(1) = (50 + 50 + 125) / 3 - 350 / 3 = -125 / 3 and falls from there: the bound is 6 - 120 * (125 / 3) / 3600.
+    # Weighted D_w(1) = (25 + 62.5) - (25 + 75) = -12.5, also its maximum: 6 - 120 * 12.5 / 3600.
+    cand = ids([task(50), task(50), task(150)], solved='ab')
+    ref = ids([task(50), task(150), task(150)], solved='a')
+    row = weighted(cand, ref, ref_cap=4.0)
+    assert row.paired_plain_h == pytest.approx(6 - 120 * (125 / 3) / 3600, abs=1e-9)
+    assert row.paired_reweighted_h == pytest.approx(6 - 120 * 12.5 / 3600, abs=1e-9)
+    assert row.paired_h == row.paired_reweighted_h and row.paired_by == 'reweighted'
+    assert (row.paired_share_ref, row.paired_share_cand) == (0.5, 0.5)
+
+
+def test_the_plain_bound_is_reported_when_it_is_the_larger():
+    # Candidate a solved at 100 s, b, c unsolved at 200 s (at the ceiling 125); reference a solved at 20 s, b, c at
+    # 200 s (ceiling 120). Public share 1/6, q_cand = 1/3, so p_cand = 1/6.
+    # Plain D(k) = (min(100k, 125) - min(20k, 120) + 10) / 3 peaks at k = 1.25 with 110 / 3.
+    # Weighted D_w(k) = (min(100k, 125) - min(20k, 120)) / 6 + 25 / 6 peaks there with 125 / 6.
+    cand = ids([task(100), task(200), task(200)], solved='a')
+    ref = ids([task(20), task(200), task(200)], solved='a')
+    row = weighted(cand, ref, public=(1, 6))
+    assert row.paired_plain_h == pytest.approx(6 + 120 * (110 / 3) / 3600, abs=1e-9)
+    assert row.paired_reweighted_h == pytest.approx(6 + 120 * (125 / 6) / 3600, abs=1e-9)
+    assert row.paired_h == row.paired_plain_h and row.paired_by == 'plain'
+
+
+def test_the_maximum_under_weights_is_at_the_kink_of_the_candidate():
+    # The case above with a public share of 1/2: p_cand = min(1/2, 1/3) = 1/3.
+    # D_w(k) = min(100k, 125) / 3 + 250 / 3 - min(20k, 120) / 2 - 60 is 23.33k + 23.33 up to k = 1.25, where it is
+    # 52.5, and falls after: 6 + 120 * 52.5 / 3600 = 7.75. The plain bound is 6 + 120 * (110 / 3) / 3600.
+    cand = ids([task(100), task(200), task(200)], solved='a')
+    ref = ids([task(20), task(200), task(200)], solved='a')
+    row = weighted(cand, ref)
+    assert row.paired_reweighted_h == pytest.approx(7.75, abs=1e-9)
+    assert row.paired_plain_h == pytest.approx(6 + 120 * (110 / 3) / 3600, abs=1e-9)
+    assert row.paired_h == row.paired_reweighted_h
+
+
+def test_the_candidate_share_is_the_smaller_of_the_public_share_and_its_dev_share():
+    # Candidate a solved at 10 s, b, c unsolved at 200 s; reference a solved at 20 s, b, c at 200 s; public share
+    # 1/2 and q_cand = 1/3, so p_cand = 1/3 (with 1/2 D_w(1) would be -2.5).
+    # D_w(k) = min(10k, 125) / 3 + 250 / 3 - min(20k, 120) / 2 - 60 is 16.67 at k = 1 and falls to -16.67 at k = 6,
+    # then rises to 5 in the limit. Plain D is 5 at most (the limit).
+    cand = ids([task(10), task(200), task(200)], solved='a')
+    ref = ids([task(20), task(200), task(200)], solved='a')
+    row = weighted(cand, ref)
+    assert (row.paired_share_ref, row.paired_share_cand) == (0.5, pytest.approx(1 / 3))
+    assert row.paired_reweighted_h == pytest.approx(6 + 120 * (50 / 3) / 3600, abs=1e-9)
+    assert row.paired_plain_h == pytest.approx(6 + 120 * 5 / 3600, abs=1e-9)
+
+
+def test_the_candidate_share_is_the_public_share_when_that_is_the_smaller():
+    cand = ids([task(10), task(10), task(200)], solved='ab')
+    ref = ids([task(20), task(200), task(200)], solved='a')
+    row = weighted(cand, ref, public=(1, 6))
+    assert (row.paired_share_ref, row.paired_share_cand) == (pytest.approx(1 / 6), pytest.approx(1 / 6))
+
+
+def test_a_run_with_no_solved_task_uses_the_mean_over_its_unsolved_ones():
+    # Reference with every task unsolved against a public share of 1/2: m_ref(k) = (min(20k, 120) + 240) / 3.
+    # Candidate a solved at 10 s, b, c unsolved at 200 s: m_cand(k) = min(10k, 125) / 3 + 250 / 3 (p_cand = 1/3).
+    # D_w(k) is 3.33 - 3.33k to k = 6, then rises to 5 at k = 12.5 and stays: 6 + 120 * 5 / 3600.
+    cand = ids([task(10), task(200), task(200)], solved='a')
+    ref = ids([task(20), task(200), task(200)])
+    row = weighted(cand, ref)
+    assert row.paired_reweighted_h == pytest.approx(6 + 120 * 5 / 3600, abs=1e-9)
+    assert row.paired_share_ref == 0.5
+
+
+def test_the_maximum_under_weights_is_in_the_limit():
+    # Both runs a solved at 40 s, b 100 s, c 400 s, unsolved b and c; candidate cap 3 (ceiling 185), reference cap 2
+    # (120); public share 1/2, p_cand = 1/3. D_w is 33.3 at k = 1, 51 at k = 1.85, 43.3 at k = 3, then rises to 65
+    # at k = 4.625 and stays there.
+    tasks = [task(40), task(100), task(400)]
+    row = weighted(ids(tasks, solved='a'), ids(tasks, solved='a'), cap=3.0)
+    assert row.paired_reweighted_h == pytest.approx(6 + 120 * 65 / 3600, abs=1e-9)
+    assert row.paired_plain_h == pytest.approx(6 + 120 * 65 / 3600, abs=1e-9)
+
+
+def test_an_id_with_one_unresolved_observation_counts_as_unsolved():
+    # Candidate a observed twice (solved, not solved), b solved at 10 s, c unsolved: R = {b}, q_cand = 1/3.
+    # Reference a, c unsolved, b solved at 20 s; public share 1/2. D_w(1) = (10 / 3 + 250 / 3) - (10 + 60) = 16.67.
+    # With a counted as solved q_cand would be 2/3, p_cand 1/2 and D_w(1) 26.25.
+    cand = [dict(task(200), id='a', resolved=True), dict(task(200), id='a', resolved=False),
+            dict(task(10), id='b', resolved=True), dict(task(200), id='c', resolved=False)]
+    ref = ids([task(200), task(20), task(200)], solved='b')
+    row = weighted(cand, ref)
+    assert row.paired_share_cand == pytest.approx(1 / 3)
+    assert row.paired_reweighted_h == pytest.approx(6 + 120 * (50 / 3) / 3600, abs=1e-9)
+
+
+def test_an_id_with_one_unresolved_observation_in_the_reference_counts_as_unsolved():
+    ref = [dict(task(20), id='a', resolved=True), dict(task(20), id='a', resolved=False),
+           dict(task(200), id='b', resolved=False), dict(task(200), id='c', resolved=True)]
+    cand = ids([task(20), task(200), task(200)], solved='ac')
+    row = weighted(cand, ref)
+    assert row.paired_share_cand == 0.5
+    assert row.paired_reweighted_h is not None
+
+
+@pytest.mark.parametrize('why, ref_kwargs, cand_solved, ref_solved, message', [
+    ('no public_resolved', {'public_resolved': None}, '', '', 'public_resolved and public_tasks'),
+    ('no public_tasks', {'public_tasks': None}, '', '', 'public_resolved and public_tasks'),
+    ('candidate has no unsolved task', {}, 'abc', '', 'the candidate dev run has no unresolved task'),
+    ('reference has no unsolved task', {}, '', 'abc', 'the reference dev run has no unresolved task'),
+])
+def test_a_reweighted_bound_that_cannot_be_formed_gives_no_bound(why, ref_kwargs, cand_solved, ref_solved, message):
+    tasks = [task(60, setup_s=10)] * 3
+    ref = reference(ids(tasks, solved=ref_solved), cap=2.0, **ref_kwargs)
+    row = bound(ids(tasks, solved=cand_solved), 2.0, ref)
+    assert row.paired_h is None and row.paired_plain_h is None and row.paired_reweighted_h is None
+    [(_, text)] = row.paired_unavailable
+    assert message in text
+
+
+@pytest.mark.parametrize('side', ['candidate', 'reference'])
+@pytest.mark.parametrize('value', ['missing', 1, 'yes', None])
+def test_a_row_without_a_boolean_resolved_gives_no_bound(side, value):
+    tasks = ids([task(60, setup_s=10)] * 3)
+    broken = [dict(t) for t in tasks]
+    if value == 'missing':
+        del broken[1]['resolved']
+    else:
+        broken[1]['resolved'] = value
+    cand, ref_tasks = (broken, tasks) if side == 'candidate' else (tasks, broken)
+    row = bound(cand, 2.0, reference(ref_tasks, cap=2.0))
+    assert row.paired_h is None
+    [(_, text)] = row.paired_unavailable
+    assert f'a {side} dev row' in text and 'boolean resolved' in text
+
+
+@pytest.mark.parametrize('change, message', [
+    ({'public_resolved': 7.0}, 'scored run r1: public_resolved is not an integer'),
+    ({'public_resolved': '7'}, 'scored run r1: public_resolved is not an integer'),
+    ({'public_tasks': True}, 'scored run r1: public_tasks is not an integer'),
+    ({'public_resolved': 59, 'public_tasks': 58}, 'scored run r1: public_resolved 59 is above public_tasks 58'),
+    ({'public_resolved': -1, 'public_tasks': 58}, 'scored run r1: public_resolved must not be negative'),
+    ({'public_resolved': 0, 'public_tasks': 0}, 'scored run r1: public_tasks must be positive'),
+])
+def test_malformed_public_counts_refuse_the_gate_and_name_the_entry(change, message):
+    with pytest.raises(timing.TimingError, match=message):
+        timing.hidden_factor_floor([{**scored(), 'public_resolved': 7, 'public_tasks': 58, **change}])
+
+
+def test_public_counts_at_the_edges_are_accepted():
+    for resolved, tasks in ((0, 1), (58, 58)):
+        timing.hidden_factor_floor([{**scored(), 'public_resolved': resolved, 'public_tasks': tasks}])
+
+
+def test_the_verdict_and_the_cap_line_say_which_bound_set_the_figure_and_give_both():
+    cand = ids([task(50), task(50), task(150)], solved='ab')
+    ref = reference(ids([task(50), task(150), task(150)], solved='a'), cap=4.0, public_resolved=1, public_tasks=2)
+    result = run_model([make_run(cand, cap=7.0)], caps=[2.0], hidden_factor=12.0, references=[ref],
+                       startup_minutes=10.0)
+    row = result.row(2.0)
+    both = f'plain {row.paired_plain_h:.2f} h, reweighted {row.paired_reweighted_h:.2f} h'
+    assert row.eligible_by == 'paired bound'
+    assert f'eligible (paired bound against r1, reweighted sets it: {both})' in timing.format_table(result)
+    assert f'{both}' in timing.format_cap(result, 2.0) and 'reweighted sets' in timing.format_cap(result, 2.0)
+
+
+def test_a_failing_paired_bound_names_the_larger_figure_and_both():
+    cand = ids([task(50), task(50), task(150)], solved='ab')
+    ref = reference(ids([task(50), task(150), task(150)], solved='a'), cap=4.0, done='2026-11-11T11:30:00Z',
+                    public_resolved=1, public_tasks=2)
+    result = run_model([make_run(cand, cap=7.0)], caps=[2.0], hidden_factor=12.0, references=[ref],
+                       startup_minutes=10.0)
+    [problem] = timing.judge_cap(result, 2.0)
+    assert 'paired bound 11.08 h against r1 is over 11 h (plain 10.11 h, reweighted 11.08 h; reweighted sets it)' in problem

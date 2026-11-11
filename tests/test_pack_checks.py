@@ -84,10 +84,10 @@ def write_timing_meta(path: Path, submission: Path, label='dev40-a', n=40, cap=4
     section = yaml.safe_load((submission / 'eval_config.yaml').read_text())['evaluation']
     budgets = {k: section[k] for k in ('timeout_seconds', 'max_tool_calls', 'max_turns')}
     budgets.update(limits or {}, max_time_minutes=cap)
-    tasks = [{'id': f't{k}', 'agent_s': 100.0 + 3 * k, 'duration_s': 110.0 + 3 * k, 'agent_s_source': source}
-             for k in range(n - cut)]
-    tasks += [{'id': f'c{k}', 'agent_s': cap * 60, 'duration_s': cap * 60 + 10, 'agent_s_source': 'harness'}
-              for k in range(cut)]
+    tasks = [{'id': f't{k}', 'agent_s': 100.0 + 3 * k, 'duration_s': 110.0 + 3 * k, 'agent_s_source': source,
+              'resolved': k % 2 == 0} for k in range(n - cut)]
+    tasks += [{'id': f'c{k}', 'agent_s': cap * 60, 'duration_s': cap * 60 + 10, 'agent_s_source': 'harness',
+               'resolved': False} for k in range(cut)]
     path.write_text(json.dumps({
         'label': label, 'model': model, 'vllm_startup_s': 400.0, 'pre_vllm_s': 100.0,
         'run_cfg': {'label': label, 'concurrency': 1}, 'budgets': budgets, 'health': {'verdict': 'healthy', 'reasons': [], 'checks': {}}, 'per_task': tasks,
@@ -293,7 +293,8 @@ GATE_KEYS = {'zip_sha256', 'submission', 'submission_sha256', 'config_sha256', '
              'worst_case_h', 'hidden_factor', 'hidden_tasks', 'measured_cap_minutes', 'uncertain_rows', 'runs',
              'hidden_factor_floor', 'hidden_factor_source', 'scored_runs_path', 'scored_runs_sha256',
              'scored_runs_default', 'warnings', 'created', 'verdict', 'paired_bound_h', 'paired_reference', 'eligible_by', 'paired_reference_dev_timing',
-             'paired_reference_dev_timing_sha256'}
+             'paired_reference_dev_timing_sha256', 'paired_bound_plain_h', 'paired_bound_reweighted_h',
+             'paired_resolved_share_ref', 'paired_resolved_share_cand'}
 
 
 def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
@@ -311,6 +312,8 @@ def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
     assert record['hidden_factor_floor'] == 1.1 and record['hidden_factor_source'] is None
     assert (record['paired_bound_h'], record['paired_reference'], record['eligible_by']) == (None, None, 'projection')
     assert record['paired_reference_dev_timing'] is None and record['paired_reference_dev_timing_sha256'] is None
+    assert [record[k] for k in ('paired_bound_plain_h', 'paired_bound_reweighted_h', 'paired_resolved_share_ref',
+                                'paired_resolved_share_cand')] == [None] * 4
     scored_path = tmp_path / 'scored.json'
     assert record['scored_runs_path'] == str(scored_path) and record['scored_runs_default'] is False
     assert record['scored_runs_sha256'] == hashlib.sha256(scored_path.read_bytes()).hexdigest()
@@ -411,7 +414,7 @@ def paired_scored(tmp_path: Path, sub: Path, done='2026-11-11T10:00:00Z', key=Tr
     """A scored run whose dev run has the candidate's own tasks, so D(k) is the 5 s overrun and bound = T_ref + 120 * 5 / 3600.
 
     pin is None for an entry that does not pin its file, True for the file's own hash, or a hash to pin."""
-    entry = dict(SCORED, scored_by_utc=done, dev_run='ref-dev', startup_s=500.0)
+    entry = dict(SCORED, scored_by_utc=done, dev_run='ref-dev', startup_s=500.0, public_resolved=1, public_tasks=2)
     if key:
         path = write_timing_meta(tmp_path / 'ref.json', sub, label='ref-dev')
         entry['dev_timing_meta'] = str(path)
@@ -428,10 +431,15 @@ def test_a_cap_that_fails_the_projection_packs_by_the_paired_bound(pack, sub, tm
     pack.main([str(sub), '--out', str(out), '--scored-runs', str(scored), '--timing', str(meta),
                '--hidden-factor', '2.5'])
     text = capsys.readouterr().out
-    assert 'eligible (paired bound against r1)' in text and 'PROBLEM' not in text
-    assert 'paired bound 10.17 h against r1, eligible by paired bound' in text
+    both = 'plain 10.17 h, reweighted 10.17 h'
+    assert f'eligible (paired bound against r1, plain sets it: {both})' in text and 'PROBLEM' not in text
+    assert f'paired bound 10.17 h against r1 ({both}; plain sets it), eligible by paired bound' in text
     record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
     assert record['paired_bound_h'] == pytest.approx(10 + 120 * 5 / 3600, abs=1e-9)
+    # The reference is the candidate's own tasks, so both bounds are the overrun, and half the tasks are solved.
+    assert record['paired_bound_plain_h'] == pytest.approx(10 + 120 * 5 / 3600, abs=1e-9)
+    assert record['paired_bound_reweighted_h'] == pytest.approx(10 + 120 * 5 / 3600, abs=1e-9)
+    assert (record['paired_resolved_share_ref'], record['paired_resolved_share_cand']) == (0.5, 0.5)
     assert (record['paired_reference'], record['eligible_by']) == ('r1', 'paired bound')
     ref_file = tmp_path / 'ref.json'
     assert record['paired_reference_dev_timing'] == str(ref_file)
@@ -500,7 +508,7 @@ def test_a_malformed_dev_timing_file_gives_no_bound_and_no_traceback(pack, sub, 
     ref = json.loads(ref_path.read_text())
     del ref['per_task'][3]['agent_s']
     ref_path.write_text(json.dumps(ref))
-    entry = dict(SCORED, dev_run='ref-dev', dev_timing_meta=str(ref_path))
+    entry = dict(SCORED, dev_run='ref-dev', dev_timing_meta=str(ref_path), public_resolved=1, public_tasks=2)
     pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
     assert 'not available at 4.5 min: the reference dev run is not well formed' in capsys.readouterr().out
 
@@ -551,3 +559,24 @@ def test_an_entry_whose_scorer_would_have_beaten_our_kernel_refuses_the_gate(pac
     assert message.startswith('timing: ') and 'scored run r1' in message and '1.00 h' in message
     assert '6.83 h' in message and 'sent_utc and scored_by_utc' in message
     assert captured.out == '' and 'Traceback' not in captured.err
+
+
+def test_the_real_scored_run_records_its_public_result(pack):
+    [entry] = pack.load_scored_runs(pack.SCORED_RUNS)
+    assert (entry['public_resolved'], entry['public_tasks']) == (7, 58)
+
+
+def test_an_entry_with_a_malformed_public_result_refuses_the_gate_and_names_the_entry(pack, sub, tmp_path):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    entry = dict(SCORED, public_resolved=59, public_tasks=58)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
+    assert 'scored run r1: public_resolved 59 is above public_tasks 58' in str(exc.value.code)
+
+
+def test_an_entry_without_a_public_result_gives_no_bound(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    entry = dict(json.loads(paired_scored(tmp_path, sub).read_text())[0])
+    del entry['public_tasks']
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
+    assert 'not available at 4.5 min: the scored run names no public_resolved and public_tasks' in capsys.readouterr().out
