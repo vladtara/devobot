@@ -67,6 +67,24 @@ The same replay with the call limit varied (`.docs/log/traces/2026-11-11-cap-and
 - This is the shape the public family uses. `candidates/v3-k28-cap7` is v3 with these limits; it is not run yet.
 - Kernel seconds do not show whether it fits in 12 hours: on the scorer a long cap lets sessions stretch by the unknown slowdown where a short cap cut them. The reference entry of 11-12 (`pub-bf-cap7`, same limits) is the scored run it will be bounded against.
 
+## Solved and unsolved sessions take different time
+
+Unsolved sessions run longer than solved ones, and the hidden set has far more of them (v0 solves 35 percent of dev40 and 12 percent of the public hidden tasks). A dev mean therefore understates the time per hidden task. Kernel seconds per task, time outside the agent loop included; the limits other than the real ones are replays of the two 40-task runs; the hours are startup plus 120 tasks at the weighted time, with no scorer slowdown and no extra overhead.
+
+| Config and limits | Solved | Unsolved | Dev mean | Weighted to 12 percent solved | Hours for 120 tasks |
+|---|---|---|---|---|---|
+| v0 at 4.5 min, 30 calls (as entered) | 163.8 s | 260.1 s | 226.4 s | 248.5 s | 8.41 |
+| v0 at 7 min, 28 calls | 163.8 s | 280.7 s | 239.8 s | 266.7 s | 9.02 |
+| v3 at 4.5 min, 40 calls | 179.6 s | 277.8 s | 233.6 s | 266.0 s | 9.00 |
+| v3 at 7 min, 24 calls | 185.6 s | 252.7 s | 219.2 s | 244.7 s | 8.29 |
+| v3 at 7 min, 28 calls | 201.4 s | 283.3 s | 240.3 s | 273.5 s | 9.25 |
+
+- v0's scored run took 10.29 to 10.95 hours from sending to score, 1.9 to 2.5 hours more than the 8.41 above. That remainder is the scorer's slowdown, its overhead per task, any wait in the queue and the scorer's own test runs, in shares we cannot separate from one run. Public reports say the wait and the test runs do not count against the 12 hours.
+- A public measurement of the Budget-Fit files on the same hardware (4x L4) gives 228 s solved and 319 s unsolved at an 8-minute cap, and its author gates on a time weighted to a solve rate of 0.15 (10.4 hours for 120 tasks by his formula).
+- For the time gate this means a candidate that solves more dev tasks than its reference looks faster on dev than it will be on the hidden set. With both configs weighted to the reference's public solve rate, v3 against v0's scored run is bounded at 10.88 h at 4.0 minutes and 11.17 h at 4.2 (plain means: 10.70 and 10.95).
+- At 28 calls a lower call limit buys time: v3 at 24 calls is 29 s per task cheaper than at 28 on the weighted figure, for one solved dev task fewer by replay.
+- E4B's run (4.25-minute cap) was scored 7.1 to 7.3 hours after sending. It has no dev timing run; one would give a second equation for the scorer's slowdown and overhead, because its sessions are much shorter than a 31B config's.
+
 ## Leaderboard runs
 
 Public scores, one row per scored run. One submission per day is allowed (`max_daily_submissions` 1). Repeats of one config are pooled by their mean (ADR-010).
