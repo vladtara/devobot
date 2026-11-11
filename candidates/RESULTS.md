@@ -53,6 +53,20 @@ A scorer cap of C minutes at a slowdown k leaves 60 C / k kernel seconds per ses
 - v0 solves what it solves fast: all 14 by 151 s. v3 is faster on the easiest tasks (11 against 7 by 100 s) and slower on the rest.
 - So the cap, and what ends a session before it, decide more than the prompt changes do. The public family runs an 8-minute cap with 28 calls and averages 10 of 58; its sessions end early often enough to fit 12 hours.
 
+The same replay with the call limit varied (`.docs/log/traces/2026-11-11-cap-and-call-frontier.md`; kernel seconds per task, time outside the agent loop included):
+
+| Limits | v0 resolved | v0 mean task time | v3 resolved | v3 mean task time |
+|---|---|---|---|---|
+| 4.5 min, 30 calls (v0 as entered) | 14 | 226.4 s | | |
+| 4.5 min, 28 calls | 14 | 211.6 s | 17 | 214.4 s |
+| 4.5 min, 40 calls | | | 18 | 233.6 s |
+| 7 min, 28 calls | 14 | 239.8 s | 21 | 240.3 s |
+| 7 min, 40 calls (v3's dev run) | | | 22 | 287.3 s |
+
+- With 28 calls a session usually ends at the call limit, not at the cap (v3 at 7 minutes: 40 percent of sessions at the call limit, 5 percent at the cap). Raising the cap from 4.5 to 7 minutes then adds 26 to 28 kernel seconds per task and v3 keeps 21 of its 22 resolved tasks.
+- This is the shape the public family uses. `candidates/v3-k28-cap7` is v3 with these limits; it is not run yet.
+- Kernel seconds do not show whether it fits in 12 hours: on the scorer a long cap lets sessions stretch by the unknown slowdown where a short cap cut them. The reference entry of 11-12 (`pub-bf-cap7`, same limits) is the scored run it will be bounded against.
+
 ## Leaderboard runs
 
 Public scores, one row per scored run. One submission per day is allowed (`max_daily_submissions` 1). Repeats of one config are pooled by their mean (ADR-010).
