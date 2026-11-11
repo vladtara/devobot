@@ -205,6 +205,9 @@ def check_gate(zip_path: str) -> str | None:
         return f'gate record verdict is {data.get("verdict")!r}, not \'pass\''
     if data.get('zip_sha256') != actual:
         return 'gate record zip_sha256 does not match the zip now; it was packed again or changed'
+    if data.get('scored_runs_default') is False:
+        return ('the zip was packed with a non-default scored-runs file, so its hidden-factor floor '
+                'is not the repository\'s')
     return None
 
 

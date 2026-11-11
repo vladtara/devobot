@@ -52,7 +52,7 @@ def test_projection_matches_hand_computation():
     assert row.sd_t == pytest.approx(math.sqrt(50000 / 3), abs=1e-9)
     assert row.projection_h == pytest.approx(expected, abs=1e-6)
     assert row.projection_h == pytest.approx(11.245177968644247, abs=1e-6)
-    assert row.worst_h == pytest.approx((600 + 120 * (420 + 20)) / 3600, abs=1e-9)
+    assert row.worst_h == pytest.approx((600 + 120 * (420 + 1.1 * 20)) / 3600, abs=1e-9)
     assert row.hit_share == 0.0
 
 
@@ -65,7 +65,7 @@ def test_truncation_and_overshoot():
     # a(C) = [100, 200, 248, 248], t = a(C) + 10
     assert row.mean_t == pytest.approx(209.0)
     assert row.hit_share == pytest.approx(0.5)
-    assert row.worst_h == pytest.approx((1200 + 120 * (240 + 8 + 10)) / 3600)
+    assert row.worst_h == pytest.approx((1200 + 120 * (240 + 8 + 1.1 * 10)) / 3600)
 
 
 def test_overshoot_is_zero_when_no_task_reaches_the_cap():
@@ -531,7 +531,7 @@ def test_worst_case_counts_the_whole_duration_of_uncertain_rows():
     uncertain = [dict(task(230), agent_s_source='trace_upper_bound') for _ in range(20)]
     result = run_model([make_run(exact + uncertain, cap=8)], startup_minutes=7.5, caps=[7.5])
     row = row_for(result, 7.5)
-    assert row.worst_h == pytest.approx((450 + 120 * (450 + (20 * 30 + 20 * 230) / 40)) / 3600, abs=1e-9)
+    assert row.worst_h == pytest.approx((450 + 120 * (450 + 1.1 * (20 * 30 + 20 * 230) / 40)) / 3600, abs=1e-9)
     assert row.failed == ['worst case']
 
 
@@ -556,3 +556,81 @@ def test_gate_refuses_a_non_numeric_limit_and_a_non_string_config():
         timing.gate([gate_run(max_tool_calls='30')], MODEL, 'c' * 64, limits=LIMITS)
     with pytest.raises(timing.TimingError, match='config_sha256'):
         timing.gate([gate_run(config=12345)], MODEL, 'c' * 64)
+
+
+def scored(ref='r1', sent='2026-11-11T00:00:00Z', done='2026-11-11T10:00:00Z', task_s=200.0, startup=600.0, hidden=120):
+    return {'ref': ref, 'config': 'c', 'sent_utc': sent, 'scored_by_utc': done, 'dev_mean_task_s': task_s,
+            'dev_run': 'x', 'cap_minutes': 4.5, 'startup_s': startup, 'hidden_tasks': hidden, 'note': ''}
+
+
+def test_implied_factor_of_the_first_scored_run():
+    # 00:04:12 to 11:01:21 is 39429 s; (39429 - 450) / (120 * 226.4) = 38979 / 27168.
+    entry = scored('58218140', '2026-11-11T00:04:12Z', '2026-11-11T11:01:21Z', 226.4, 450.0)
+    [(ref, factor)] = timing.implied_factors([entry])
+    assert ref == '58218140' and factor == pytest.approx(1.4347393992932862, abs=1e-12)
+    floor = timing.hidden_factor_floor([entry])
+    assert (floor.value, floor.ref) == (1.44, '58218140')
+    assert floor.implied == pytest.approx(1.4347393992932862, abs=1e-12)
+
+
+def test_the_largest_implied_factor_sets_the_floor():
+    # 36000 s with 600 s startup over 120 tasks of 200 s is 1.475; 08:30 is 30600 s and gives 1.25.
+    entries = [scored('big'), scored('small', done='2026-11-11T08:30:00Z')]
+    floor = timing.hidden_factor_floor(entries)
+    assert (floor.value, floor.ref) == (1.48, 'big')
+    assert floor.implied == pytest.approx(1.475)
+    assert timing.hidden_factor_floor(entries[::-1]).ref == 'big'
+
+
+def test_an_old_floor_holds_when_no_run_implies_more():
+    # 3 h with 600 s startup over 120 tasks of 200 s is 0.43, under the 1.10 guess.
+    floor = timing.hidden_factor_floor([scored(done='2026-11-11T03:00:00Z')])
+    assert (floor.value, floor.ref) == (1.10, None)
+
+
+def test_empty_list_gives_the_old_floor():
+    floor = timing.hidden_factor_floor([])
+    assert (floor.value, floor.ref, floor.implied) == (1.10, None, None)
+
+
+def test_a_factor_that_is_exact_to_two_decimals_is_not_rounded_up():
+    # 08:50 is 31800 s; (31800 - 600) / (120 * 200) = 1.3.
+    assert timing.hidden_factor_floor([scored(done='2026-11-11T08:50:00Z')]).value == 1.30
+
+
+@pytest.mark.parametrize('change, message', [
+    ({'ref': None}, 'scored run #1: ref'),
+    ({'sent_utc': 'yesterday'}, 'scored run r1: sent_utc'),
+    ({'scored_by_utc': '2026-11-11 10:00'}, 'scored run r1: scored_by_utc'),
+    ({'sent_utc': '2026-11-11T00:00:00'}, 'scored run r1: sent_utc'),
+    ({'scored_by_utc': '2026-11-11T00:00:00Z'}, 'scored run r1: the interval is not positive'),
+    ({'scored_by_utc': '2026-11-10T23:00:00Z'}, 'scored run r1: the interval is not positive'),
+    ({'dev_mean_task_s': 0}, 'scored run r1: dev_mean_task_s'),
+    ({'dev_mean_task_s': -5.0}, 'scored run r1: dev_mean_task_s'),
+    ({'dev_mean_task_s': '226'}, 'scored run r1: dev_mean_task_s'),
+    ({'startup_s': -1.0}, 'scored run r1: startup_s'),
+    ({'hidden_tasks': 0}, 'scored run r1: hidden_tasks'),
+])
+def test_malformed_scored_runs_are_refused_by_name(change, message):
+    entry = {**scored(), **change}
+    with pytest.raises(timing.TimingError, match=message):
+        timing.hidden_factor_floor([entry])
+
+
+@pytest.mark.parametrize('key', ['ref', 'sent_utc', 'scored_by_utc', 'dev_mean_task_s', 'startup_s', 'hidden_tasks'])
+def test_a_scored_run_missing_a_key_is_refused(key):
+    entry = {k: v for k, v in scored().items() if k != key}
+    with pytest.raises(timing.TimingError, match=f'scored run .*: {key} is missing'):
+        timing.hidden_factor_floor([entry])
+
+
+def test_a_scored_run_that_is_not_an_object_is_refused():
+    with pytest.raises(timing.TimingError, match='scored run #2 is not an object'):
+        timing.hidden_factor_floor([scored(), 'r2'])
+
+
+def test_worst_case_scales_the_time_outside_the_loop_by_the_hidden_factor():
+    # Outside the loop 20 s per task, factor 1.5: 30 s. Cap 7 min, overshoot 0, startup 600 s.
+    tasks = [task(a, setup_s=15, verify_s=5) for a in (100, 200, 300, 400)]
+    result = run_model([make_run(tasks, cap=7)], startup_minutes=10.0, caps=[7.0], hidden_factor=1.5)
+    assert row_for(result, 7.0).worst_h == pytest.approx((600 + 120 * (420 + 1.5 * 20)) / 3600, abs=1e-9)

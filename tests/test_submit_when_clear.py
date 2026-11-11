@@ -187,6 +187,21 @@ def test_gate_passes_with_matching_record(tmp_path):
     assert swc.check_gate(write_gate(tmp_path)) is None
 
 
+def test_gate_fails_when_packed_with_another_scored_runs_file(tmp_path):
+    reason = swc.check_gate(write_gate(tmp_path, {'scored_runs_default': False}))
+    assert 'non-default scored-runs file' in reason
+
+
+def test_gate_passes_when_packed_with_the_default_scored_runs_file(tmp_path):
+    assert swc.check_gate(write_gate(tmp_path, {'scored_runs_default': True})) is None
+
+
+def test_gate_passes_a_record_without_the_scored_runs_key(tmp_path):
+    zp = write_gate(tmp_path)
+    assert 'scored_runs_default' not in json.loads((tmp_path / 'submission.gate.json').read_text())
+    assert swc.check_gate(zp) is None
+
+
 def test_gate_fails_without_zip(tmp_path):
     assert 'zip' in swc.check_gate(str(tmp_path / 'submission.zip'))
 

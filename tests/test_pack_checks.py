@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 import report
+import timing
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = 'gemma-4-31b-it-qat-w4a16-ct'
@@ -94,10 +95,26 @@ def write_timing_meta(path: Path, submission: Path, label='dev40-a', n=40, cap=4
     return path
 
 
+SCORED = {'ref': 'r1', 'config': 'c', 'sent_utc': '2026-11-11T00:00:00Z', 'scored_by_utc': '2026-11-11T10:00:00Z',
+          'dev_mean_task_s': 200.0, 'dev_run': 'x', 'cap_minutes': 4.5, 'startup_s': 600.0, 'hidden_tasks': 120,
+          'note': ''}
+
+
+def scored_file(tmp_path: Path, entries: list | None = None) -> Path:
+    """Scored runs for a test; the default is none, which leaves the floor at the old 1.10."""
+    path = tmp_path / 'scored.json'
+    path.write_text(json.dumps([] if entries is None else entries))
+    return path
+
+
+def scored_args(tmp_path: Path) -> list[str]:
+    return ['--scored-runs', str(scored_file(tmp_path))]
+
+
 def test_timing_wiring(pack, sub, tmp_path, capsys):
     meta = write_timing_meta(tmp_path / 'a.json', sub)
     full, config = report.submission_hashes(sub)
-    pack.main([str(sub), '--no-zip', '--timing', str(meta)])
+    pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta)])
     out = capsys.readouterr().out
     assert (f'run dev40-a: 40 tasks, model {MODEL}, cap 4.5 min (budgets), startup 500.0 s '
             f'(vllm_startup_s + pre_vllm_s), agent_s harness 40, submission {full[:8]}') in out
@@ -109,7 +126,7 @@ def test_timing_wiring(pack, sub, tmp_path, capsys):
 
 def test_timing_prints_the_submission_cap_when_it_is_not_a_candidate(pack, sub, tmp_path, capsys):
     meta = write_timing_meta(tmp_path / 'a.json', sub)
-    pack.main([str(sub), '--no-zip', '--timing', str(meta), '--caps', '4'])
+    pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta), '--caps', '4'])
     out = capsys.readouterr().out
     assert '\n     4 ' in out and '\n   4.5 ' not in out
     assert 'submission cap 4.5 min: projection' in out
@@ -117,7 +134,7 @@ def test_timing_prints_the_submission_cap_when_it_is_not_a_candidate(pack, sub, 
 
 def test_timing_hit_share_is_a_warning(pack, sub, tmp_path, capsys):
     meta = write_timing_meta(tmp_path / 'a.json', sub, cut=8)
-    pack.main([str(sub), '--no-zip', '--timing', str(meta)])
+    pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta)])
     out = capsys.readouterr().out
     assert 'warning: max_time_minutes 4.5: hit share 0.20: the cap binds for 8 of 40 dev tasks' in out
     assert 'PROBLEM' not in out
@@ -126,7 +143,7 @@ def test_timing_hit_share_is_a_warning(pack, sub, tmp_path, capsys):
 def test_timing_problem_when_the_cap_is_not_measurable(pack, sub, tmp_path, capsys):
     meta = write_timing_meta(tmp_path / 'a.json', sub, cap=4.0)
     with pytest.raises(SystemExit) as exc:
-        pack.main([str(sub), '--no-zip', '--timing', str(meta), '--caps', '4'])
+        pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta), '--caps', '4'])
     assert exc.value.code == 1
     out = capsys.readouterr().out
     assert 'submission cap 4.5 min: not measurable' in out
@@ -170,14 +187,15 @@ def test_timing_refusals_exit_through_the_timing_message(pack, sub, tmp_path, ca
     del meta['per_task']
     (tmp_path / 'no-tasks.json').write_text(json.dumps(meta))
     with pytest.raises(SystemExit) as exc:
-        pack.main([str(sub), '--no-zip', '--timing', *setup(tmp_path, sub)])
+        pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', *setup(tmp_path, sub)])
     assert str(exc.value.code).startswith('timing: ') and message in str(exc.value.code)
     assert 'compiled root agent' not in capsys.readouterr().out
 
 
 def test_ignored_flags_are_noted(pack, sub, tmp_path, capsys):
     meta = write_timing_meta(tmp_path / 'a.json', sub)
-    pack.main([str(sub), '--no-zip', '--timing', str(meta), '--setup-seconds', '30', '--measured-cap-minutes', '4'])
+    pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta), '--setup-seconds', '30',
+               '--measured-cap-minutes', '4'])
     out = capsys.readouterr().out
     assert 'note: --setup-seconds is ignored with --timing' in out
     assert 'note: --measured-cap-minutes is ignored: every run records the cap it was taken at' in out
@@ -185,15 +203,102 @@ def test_ignored_flags_are_noted(pack, sub, tmp_path, capsys):
     assert 'note: --measured-cap-minutes is ignored without --timing' in capsys.readouterr().out
 
 
+def test_the_hidden_factor_defaults_to_the_floor_and_the_floor_run_is_printed(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    # (36000 - 600) / (120 * 200) = 1.475, so the floor is 1.48.
+    scored = scored_file(tmp_path, [SCORED])
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta)])
+    out = capsys.readouterr().out
+    assert 'hidden factor 1.48,' in out
+    assert 'hidden factor floor 1.48 is set by scored run r1 (implied 1.475, an upper bound)' in out
+
+
+def test_the_printed_floor_line_says_when_no_scored_run_sets_it(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta)])
+    out = capsys.readouterr().out
+    assert 'hidden factor 1.1,' in out
+    assert 'hidden factor floor 1.10: no scored run implies more' in out
+
+
+def test_a_hidden_factor_below_the_floor_names_the_scored_run(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = scored_file(tmp_path, [SCORED])
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta),
+                   '--hidden-factor', '1.4'])
+    message = str(exc.value.code)
+    assert message.startswith('timing: ') and 'hidden factor 1.4 is below the 1.48 floor' in message
+    assert 'scored run r1' in message
+    assert 'compiled root agent' not in capsys.readouterr().out
+    pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '1.48'])
+    assert 'hidden factor 1.48,' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('value', ['nan', 'inf'])
+def test_a_hidden_factor_that_is_not_finite_is_an_argument_error(pack, sub, tmp_path, capsys, value):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta),
+                   '--hidden-factor', value])
+    assert exc.value.code == 2 and 'finite' in capsys.readouterr().err
+
+
+def test_the_default_scored_runs_file_is_recorded_as_the_default(pack, sub, tmp_path, monkeypatch):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    default = scored_file(tmp_path)
+    monkeypatch.setattr(pack, 'SCORED_RUNS', default)
+    out = tmp_path / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    record = json.loads((tmp_path / 'submission.gate.json').read_text())
+    assert record['scored_runs_default'] is True and record['scored_runs_path'] == str(default)
+    assert not any('not the default' in w for w in record['warnings'])
+
+
+def test_a_non_default_scored_runs_file_is_warned_about_on_screen(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta)])
+    out = capsys.readouterr().out
+    assert f'warning: scored runs file {tmp_path / "scored.json"} is not the default data/scored_runs.json' in out
+
+
+def test_a_missing_default_scored_runs_file_is_refused(pack, sub, tmp_path, capsys, monkeypatch):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    monkeypatch.setattr(pack, 'SCORED_RUNS', tmp_path / 'absent.json')
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--timing', str(meta)])
+    assert str(exc.value.code).startswith('timing: ') and 'cannot read' in str(exc.value.code)
+    assert 'absent.json' in str(exc.value.code)
+
+
+def test_a_malformed_scored_runs_file_is_refused(pack, sub, tmp_path):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    bad = tmp_path / 'bad.json'
+    bad.write_text('{"ref": "r1"}')
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(bad), '--timing', str(meta)])
+    assert 'is not a list' in str(exc.value.code)
+    bad.write_text('[')
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(bad), '--timing', str(meta)])
+    assert 'not valid JSON' in str(exc.value.code)
+
+
+def test_the_real_scored_runs_file_parses_and_gives_a_floor_of_at_least_1_44(pack):
+    floor = timing.hidden_factor_floor(pack.load_scored_runs(pack.SCORED_RUNS))
+    assert floor.value >= 1.44 and floor.ref == '58218140'
+
+
 GATE_KEYS = {'zip_sha256', 'submission', 'submission_sha256', 'config_sha256', 'max_time_minutes', 'projection_h',
              'worst_case_h', 'hidden_factor', 'hidden_tasks', 'measured_cap_minutes', 'uncertain_rows', 'runs',
-             'warnings', 'created', 'verdict'}
+             'hidden_factor_floor', 'hidden_factor_source', 'scored_runs_path', 'scored_runs_sha256',
+             'scored_runs_default', 'warnings', 'created', 'verdict'}
 
 
 def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
     meta = write_timing_meta(tmp_path / 'a.json', sub, cut=8, source='trace_upper_bound')
     out = tmp_path / 'out' / 'submission.zip'
-    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    pack.main([str(sub), '--out', str(out), *scored_args(tmp_path), '--timing', str(meta)])
     record_path = out.parent / 'submission.gate.json'
     record = json.loads(record_path.read_text(encoding='utf-8'))
     full, config = report.submission_hashes(sub)
@@ -202,6 +307,11 @@ def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
     assert (record['submission'], record['submission_sha256'], record['config_sha256']) == ('submission', full, config)
     assert record['verdict'] == 'pass' and record['max_time_minutes'] == 4.5 and record['measured_cap_minutes'] == 4.5
     assert record['hidden_tasks'] == 120 and record['hidden_factor'] == 1.1 and record['uncertain_rows'] == 32
+    assert record['hidden_factor_floor'] == 1.1 and record['hidden_factor_source'] is None
+    scored_path = tmp_path / 'scored.json'
+    assert record['scored_runs_path'] == str(scored_path) and record['scored_runs_default'] is False
+    assert record['scored_runs_sha256'] == hashlib.sha256(scored_path.read_bytes()).hexdigest()
+    assert any('not the default' in w and str(scored_path) in w for w in record['warnings'])
     assert record['runs'] == [{'label': 'dev40-a', 'tasks': 40, 'submission_sha256': full}]
     assert any('hit share 1.00' in w for w in record['warnings'])
     assert any('only one run' in w for w in record['warnings'])
@@ -221,7 +331,8 @@ def test_zip_without_timing_gets_no_record_and_loses_a_stale_one(pack, sub, tmp_
 
 def test_no_record_with_no_zip(pack, sub, tmp_path):
     meta = write_timing_meta(tmp_path / 'a.json', sub)
-    pack.main([str(sub), '--no-zip', '--out', str(tmp_path / 'submission.zip'), '--timing', str(meta)])
+    pack.main([str(sub), '--no-zip', '--out', str(tmp_path / 'submission.zip'), *scored_args(tmp_path),
+               '--timing', str(meta)])
     assert not (tmp_path / 'submission.gate.json').exists()
 
 
@@ -229,13 +340,13 @@ def test_no_record_when_a_check_fails(pack, sub, tmp_path):
     meta = write_timing_meta(tmp_path / 'a.json', sub, cap=4.0)
     out = tmp_path / 'submission.zip'
     with pytest.raises(SystemExit) as exc:
-        pack.main([str(sub), '--out', str(out), '--timing', str(meta), '--caps', '4'])
+        pack.main([str(sub), '--out', str(out), *scored_args(tmp_path), '--timing', str(meta), '--caps', '4'])
     assert exc.value.code == 1
     assert not out.exists() and not (tmp_path / 'submission.gate.json').exists()
     append_prompt(sub, 'Use {foo} here.')
     meta = write_timing_meta(tmp_path / 'b.json', sub)
     with pytest.raises(SystemExit) as exc:
-        pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+        pack.main([str(sub), '--out', str(out), *scored_args(tmp_path), '--timing', str(meta)])
     assert exc.value.code == 1
     assert not out.exists() and not (tmp_path / 'submission.gate.json').exists()
 
@@ -244,7 +355,7 @@ def test_record_holds_the_warnings_that_check_prints(pack, sub, tmp_path, capsys
     append_prompt(sub, 'Hint: {foo?}')
     meta = write_timing_meta(tmp_path / 'a.json', sub)
     out = tmp_path / 'submission.zip'
-    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    pack.main([str(sub), '--out', str(out), *scored_args(tmp_path), '--timing', str(meta)])
     printed = [line.removeprefix('warning: ') for line in capsys.readouterr().out.splitlines()
                if line.startswith('warning: ')]
     record = json.loads((tmp_path / 'submission.gate.json').read_text())
@@ -263,7 +374,7 @@ def test_submission_changed_while_packing_is_refused(pack, sub, tmp_path, capsys
 
     monkeypatch.setattr(pack, 'zip_submission', edit_then_zip)
     with pytest.raises(SystemExit) as exc:
-        pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+        pack.main([str(sub), '--out', str(out), *scored_args(tmp_path), '--timing', str(meta)])
     assert exc.value.code == 1
     assert 'PROBLEM: the submission changed while packing' in capsys.readouterr().out
     assert not out.exists() and not (tmp_path / 'submission.gate.json').exists()
@@ -276,7 +387,17 @@ def test_gate_record_is_written_through_a_temporary_file(pack, sub, tmp_path, mo
     real_replace = pack.os.replace
     monkeypatch.setattr(pack.os, 'replace', lambda src, dst: (replaced.append((Path(src), Path(dst))),
                                                               real_replace(src, dst)))
-    pack.main([str(sub), '--out', str(out), '--timing', str(meta)])
+    pack.main([str(sub), '--out', str(out), *scored_args(tmp_path), '--timing', str(meta)])
     assert len(replaced) == 1 and replaced[0][1] == out.parent / 'submission.gate.json'
     assert replaced[0][0].parent == out.parent and not replaced[0][0].exists()
     assert sorted(p.name for p in out.parent.iterdir()) == ['submission.gate.json', 'submission.zip']
+
+
+def test_gate_record_names_the_scored_run_that_sets_the_floor(pack, sub, tmp_path):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(scored_file(tmp_path, [SCORED])),
+               '--timing', str(meta)])
+    record = json.loads((tmp_path / 'submission.gate.json').read_text())
+    assert record['hidden_factor'] == 1.48 and record['hidden_factor_floor'] == 1.48
+    assert record['hidden_factor_source'] == 'r1'

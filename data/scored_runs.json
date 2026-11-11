@@ -1,0 +1,14 @@
+[
+  {
+    "ref": "58218140",
+    "config": "31B v0 (submission/), 30 calls, 4.5 min cap",
+    "sent_utc": "2026-11-11T00:04:12Z",
+    "scored_by_utc": "2026-11-11T11:01:21Z",
+    "dev_mean_task_s": 226.4,
+    "dev_run": "31b-v0-base1",
+    "cap_minutes": 4.5,
+    "startup_s": 450.0,
+    "hidden_tasks": 120,
+    "note": "The interval is an upper bound on the run: it includes any wait in the queue, and scored_by_utc is the first time the score was seen."
+  }
+]

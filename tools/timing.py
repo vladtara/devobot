@@ -14,6 +14,10 @@ With s = D - a, its time at cap c is D when a <= c and D - a + c + o when a > c,
 whatever the true a is, and the mean and the worst case cannot be understated by an agent time that is too high.
 The sd and so the projection carry no such strict bound.
 
+The hidden factor, scorer to dev per-task time, has a floor from the scored runs in data/scored_runs.json: the larger of
+1.10 and the largest implied factor, each an upper bound (the interval includes any queue wait). The worst-case row
+scales the time outside the agent loop by it; the three-sigma term uses dev spread unscaled.
+
 A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, and the chosen cap is
 the largest eligible one the runs can measure. The share of dev tasks that hit C is printed for every candidate
 and warned about at 10% or more, but it does not block a cap. This departs from ADR-009 as written, which also
@@ -66,6 +70,7 @@ import statistics
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 
 HIDDEN_TASKS = 120
 CUT_TOLERANCE_S = 1.0
@@ -90,6 +95,13 @@ FLAG_CAP_SOURCE = '--measured-cap-minutes'
 
 class TimingError(ValueError):
     pass
+
+
+@dataclass
+class Floor:
+    value: float
+    ref: str | None
+    implied: float | None
 
 
 @dataclass
@@ -148,6 +160,7 @@ class Result:
     notes: list[str]
     rows: list[Row]
     chosen: float | None
+    floor: 'Floor | None' = None
 
     @property
     def uncertain_rows(self) -> int:
@@ -243,13 +256,74 @@ def _row(result: Result, cap: float) -> Row:
     hits = sum(1 for a, u in zip(result.agent_s, result.uncertain) if u or a >= cut_at)
     # An uncertain row's own setup is unknown, and its whole duration bounds it.
     outside = statistics.fmean(d if u else s for s, d, u in zip(result.setup_s, result.duration_s, result.uncertain))
-    worst = (result.startup_s + hidden * (c + result.overshoot_s + outside)) / 3600
+    worst = (result.startup_s + hidden * (c + result.overshoot_s + result.hidden_factor * outside)) / 3600
     failed = []
     if not projection < PROJECTION_LIMIT_H:
         failed.append('projection')
     if not worst < WORST_CASE_LIMIT_H:
         failed.append('worst case')
     return Row(cap, True, mean_t, sd_t, projection, hits / n, worst, failed, hits, n)
+
+
+def _scored_time(entry: dict, key: str, name: str) -> datetime:
+    value = entry[key]
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise TimingError(f'{name}: {key} is not an ISO 8601 time: {value!r}')
+    if moment.tzinfo is None:
+        raise TimingError(f'{name}: {key} has no UTC offset: {value!r}')
+    return moment
+
+
+def _scored_number(entry: dict, key: str, name: str, positive: bool = True) -> float:
+    value = entry[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise TimingError(f'{name}: {key} is not a number: {value!r}')
+    if value < 0 or (positive and value == 0):
+        raise TimingError(f'{name}: {key} must be {"positive" if positive else "not negative"}: {value!r}')
+    return float(value)
+
+
+def _implied_factor(entry: object, number: int) -> tuple[str, float]:
+    if not isinstance(entry, dict):
+        raise TimingError(f'scored run #{number} is not an object')
+    ref = entry.get('ref')
+    name = f'scored run {ref}' if isinstance(ref, str) and ref else f'scored run #{number}'
+    for key in ('ref', 'sent_utc', 'scored_by_utc', 'dev_mean_task_s', 'startup_s', 'hidden_tasks'):
+        if key not in entry:
+            raise TimingError(f'{name}: {key} is missing')
+    if not isinstance(ref, str) or not ref:
+        raise TimingError(f'{name}: ref is not a non-empty string: {ref!r}')
+    sent = _scored_time(entry, 'sent_utc', name)
+    done = _scored_time(entry, 'scored_by_utc', name)
+    interval = (done - sent).total_seconds()
+    if interval <= 0:
+        raise TimingError(f'{name}: the interval is not positive (scored_by_utc is not after sent_utc)')
+    task_s = _scored_number(entry, 'dev_mean_task_s', name)
+    startup = _scored_number(entry, 'startup_s', name, positive=False)
+    hidden = _scored_number(entry, 'hidden_tasks', name)
+    return ref, (interval - startup) / (hidden * task_s)
+
+
+def implied_factors(entries: list) -> list[tuple[str, float]]:
+    """Each scored run's (ref, implied hidden factor); an upper bound, since the interval includes any queue wait."""
+    if not isinstance(entries, list):
+        raise TimingError('the scored runs are not a list')
+    return [_implied_factor(entry, k) for k, entry in enumerate(entries, start=1)]
+
+
+def hidden_factor_floor(entries: list) -> Floor:
+    """The larger of the old guess and the largest implied factor, rounded up to two decimals."""
+    implied = implied_factors(entries)
+    if not implied:
+        return Floor(HIDDEN_FACTOR_FLOOR, None, None)
+    ref, largest = max(implied, key=lambda pair: pair[1])
+    # The rounding to 6 places keeps a factor that is exact to two decimals from being pushed up by float noise.
+    value = math.ceil(round(largest * 100, 6)) / 100
+    if value <= HIDDEN_FACTOR_FLOOR:
+        return Floor(HIDDEN_FACTOR_FLOOR, None, largest)
+    return Floor(value, ref, largest)
 
 
 def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks: int = HIDDEN_TASKS,

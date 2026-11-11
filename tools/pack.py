@@ -7,7 +7,8 @@ compilation into an ADK agent tree against the harness tool registry
 projection against the 12-hour global budget. With --timing it sizes the
 time cap instead from the timing_meta.json files that tools/report.py writes
 for measured dev runs (see timing.py, ADR-009 and ADR-011), after checking
-that the runs belong together and to this submission's model, config and call, turn and command limits. A zip
+that the runs belong together and to this submission's model, config and call, turn and command limits, and takes
+the hidden factor's floor from the scored runs in data/scored_runs.json. A zip
 written after a passing check with --timing gets a .gate.json record next to it.
 """
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -43,6 +45,7 @@ ALLOWED_MODELS = {
     'gemma-4-e2b-it-qat-w4a16-ct',
 }
 EVAL_KEYS = {'timeout_seconds', 'max_tool_calls', 'max_time_minutes', 'max_turns'}
+SCORED_RUNS = Path(__file__).resolve().parent.parent / 'data' / 'scored_runs.json'
 GLOBAL_BUDGET_HOURS = 12.0
 SAFE_BUDGET_HOURS = 10.5
 DEFAULT_SETUP_SECONDS = 45.0
@@ -236,6 +239,46 @@ def load_runs(paths: list[Path]) -> list[dict]:
     return runs
 
 
+def load_scored_runs(path: Path) -> list:
+    try:
+        entries = json.loads(path.read_text(encoding='utf-8'))
+    except OSError as exc:
+        raise timing.TimingError(f'cannot read the scored runs {path}: {exc.strerror}')
+    except ValueError as exc:
+        raise timing.TimingError(f'{path} is not valid JSON: {exc}')
+    if not isinstance(entries, list):
+        raise timing.TimingError(f'{path} is not a list of scored runs')
+    return entries
+
+
+def finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f'{text!r} is not a finite number')
+    return value
+
+
+def is_default_scored_runs(path: Path) -> bool:
+    return path.resolve() == SCORED_RUNS.resolve()
+
+
+def resolve_hidden_factor(requested: float | None, floor: timing.Floor) -> float:
+    if requested is None:
+        return floor.value
+    if requested < floor.value:
+        source = (f'set by scored run {floor.ref} (implied {floor.implied:.3f}, an upper bound)'
+                  if floor.ref else 'the guess of ADR-009, which no scored run exceeds')
+        raise timing.TimingError(f'hidden factor {requested:g} is below the {floor.value:.2f} floor, {source}')
+    return requested
+
+
+def floor_line(floor: timing.Floor) -> str:
+    if floor.ref is None:
+        return f'hidden factor floor {floor.value:.2f}: no scored run implies more'
+    return (f'hidden factor floor {floor.value:.2f} is set by scored run {floor.ref} '
+            f'(implied {floor.implied:.3f}, an upper bound)')
+
+
 def parse_caps(text: str) -> list[float]:
     try:
         caps = [float(c) for c in text.split(',') if c.strip()]
@@ -248,24 +291,31 @@ def parse_caps(text: str) -> list[float]:
 
 def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, list[str], tuple[str, str]]:
     """Project the candidate caps from the runs and print what they are; refusals raise TimingError."""
+    floor = timing.hidden_factor_floor(load_scored_runs(args.scored_runs))
+    factor = resolve_hidden_factor(args.hidden_factor, floor)
     runs = load_runs(args.timing)
     result = timing.project(runs, caps=parse_caps(args.caps), hidden_tasks=args.hidden_tasks,
-                            hidden_factor=args.hidden_factor, startup_minutes=args.startup_minutes,
+                            hidden_factor=factor, startup_minutes=args.startup_minutes,
                             measured_cap_minutes=args.measured_cap_minutes)
+    result.floor = floor
     models = discover_declared_models(submission)
     full, config = report.submission_hashes(submission)
     # A submission that does not declare exactly one model gets its PROBLEM line from check().
     warnings = timing.gate(runs, next(iter(models)) if len(models) == 1 else None, config, args.allow_small_run,
                            submission_limits(submission))
     print(timing.format_table(result))
+    print(floor_line(floor))
     print(f'packing {submission.name}: submission {full[:8]}, config {config[:8]}')
+    if not is_default_scored_runs(args.scored_runs):
+        warnings.append(f'scored runs file {args.scored_runs} is not the default data/scored_runs.json, so the '
+                        'hidden-factor floor may not be the repository\'s')
     for warning in warnings:
         print(f'warning: {warning}')
     return result, warnings, (full, config)
 
 
 def write_gate_record(submission: Path, out: Path, measured: timing.Result, warnings: list[str],
-                      hashes: tuple[str, str]) -> Path:
+                      hashes: tuple[str, str], scored_runs: Path) -> Path:
     """Vouch for the zip just written: the scorer's cap passed the timing gate against exactly these runs.
 
     hashes are the ones the gate compared to the runs; the caller has checked the submission still has them.
@@ -282,6 +332,11 @@ def write_gate_record(submission: Path, out: Path, measured: timing.Result, warn
         'projection_h': row.projection_h,
         'worst_case_h': row.worst_h,
         'hidden_factor': measured.hidden_factor,
+        'hidden_factor_floor': measured.floor.value,
+        'hidden_factor_source': measured.floor.ref,
+        'scored_runs_path': str(scored_runs),
+        'scored_runs_sha256': hashlib.sha256(scored_runs.read_bytes()).hexdigest(),
+        'scored_runs_default': is_default_scored_runs(scored_runs),
         'hidden_tasks': measured.hidden_tasks,
         'measured_cap_minutes': measured.measured_cap_minutes,
         'uncertain_rows': measured.uncertain_rows,
@@ -321,8 +376,12 @@ def main(argv: list[str] | None = None) -> None:
                          'sequential dev run (ADR-009, ADR-011)')
     ap.add_argument('--caps', default=','.join(f'{c:g}' for c in timing.DEFAULT_CAPS),
                     help='candidate caps in minutes for --timing')
-    ap.add_argument('--hidden-factor', type=float, default=timing.HIDDEN_FACTOR_FLOOR,
-                    help='hidden-set to dev per-task time ratio for --timing, never below 1.10')
+    ap.add_argument('--hidden-factor', type=finite_float, default=None,
+                    help='hidden-set to dev per-task time ratio for --timing (default and minimum: the floor '
+                         'from the scored runs, at least 1.10)')
+    ap.add_argument('--scored-runs', type=Path, default=SCORED_RUNS,
+                    help='scored leaderboard runs that set the hidden-factor floor for --timing '
+                         '(default data/scored_runs.json)')
     ap.add_argument('--measured-cap-minutes', type=float, default=None,
                     help='cap the runs were taken at, when timing_meta.json does not record it')
     ap.add_argument('--allow-small-run', action='store_true',
@@ -358,7 +417,7 @@ def main(argv: list[str] | None = None) -> None:
                 out.unlink()
                 print('PROBLEM: the submission changed while packing, so the zip is not what the timing gate passed')
                 sys.exit(1)
-            print(f'gate record written to {write_gate_record(submission, out, measured, warnings, gated)}')
+            print(f'gate record written to {write_gate_record(submission, out, measured, warnings, gated, args.scored_runs)}')
 
 
 if __name__ == '__main__':
