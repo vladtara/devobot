@@ -244,6 +244,18 @@ def test_a_hidden_factor_that_is_not_finite_is_an_argument_error(pack, sub, tmp_
     assert exc.value.code == 2 and 'finite' in capsys.readouterr().err
 
 
+def test_a_dev_row_with_a_nan_duration_refuses_the_gate(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    run = json.loads(meta.read_text())
+    run['per_task'][3]['duration_s'] = float('nan')
+    meta.write_text(json.dumps(run))
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', *scored_args(tmp_path), '--timing', str(meta)])
+    message = str(exc.value.code)
+    assert message.startswith('timing: ') and 'task t3' in message and 'duration_s' in message
+    assert 'chosen cap' not in capsys.readouterr().out
+
+
 def test_the_default_scored_runs_file_is_recorded_as_the_default(pack, sub, tmp_path, monkeypatch):
     meta = write_timing_meta(tmp_path / 'a.json', sub)
     default = scored_file(tmp_path)
@@ -488,9 +500,12 @@ def test_a_relative_dev_timing_path_is_read_from_the_repository_root(pack):
     assert refs[0].unavailable.startswith('cannot read ' + str(ROOT / 'no/such/dir/timing_meta.json'))
 
 
+def real_scored_run(pack, ref='58218140'):
+    return next(e for e in pack.load_scored_runs(pack.SCORED_RUNS) if e['ref'] == ref)
+
+
 def test_the_real_scored_run_names_a_dev_timing_file(pack):
-    [entry] = pack.load_scored_runs(pack.SCORED_RUNS)
-    assert entry['dev_timing_meta'] == 'results/kaggle/31b-v0-base1/output/timing_meta.json'
+    assert real_scored_run(pack)['dev_timing_meta'] == 'results/kaggle/31b-v0-base1/output/timing_meta.json'
 
 
 def test_a_dev_timing_file_of_another_run_gives_no_bound(pack, sub, tmp_path, capsys):
@@ -542,7 +557,10 @@ def test_a_dev_timing_file_that_differs_from_its_pin_gives_no_bound(pack, sub, t
 
 
 def test_the_real_scored_run_pins_its_dev_timing_file(pack):
-    [entry] = pack.load_scored_runs(pack.SCORED_RUNS)
+    entry = real_scored_run(pack)
+    # results/ is not in git, so a fresh checkout has the entry but not the file it pins.
+    if not (ROOT / entry['dev_timing_meta']).exists():
+        pytest.skip('the dev timing file is not in this checkout')
     [ref] = pack.load_references([entry])
     assert ref.pinned_sha256 == ref.dev_timing_sha256 and ref.unavailable is None
 
@@ -562,7 +580,7 @@ def test_an_entry_whose_scorer_would_have_beaten_our_kernel_refuses_the_gate(pac
 
 
 def test_the_real_scored_run_records_its_public_result(pack):
-    [entry] = pack.load_scored_runs(pack.SCORED_RUNS)
+    entry = real_scored_run(pack)
     assert (entry['public_resolved'], entry['public_tasks']) == (7, 58)
 
 

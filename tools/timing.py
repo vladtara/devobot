@@ -267,6 +267,15 @@ class Result:
         return _row(self, cap)
 
 
+def _seconds(task: dict, key: str) -> float:
+    # max(0.0, nan - agent) is 0.0 and a negative duration clamps to no setup time, so either would pass as a
+    # shorter run than was measured.
+    value = float(task[key])
+    if not math.isfinite(value) or value < 0:
+        raise TimingError(f'task {task.get("id")}: {key} {task[key]!r} is not a finite number of seconds, zero or more')
+    return value
+
+
 def _agent_s(task: dict, run: dict) -> float | None:
     """The task's agent seconds, None when the loop never started; agent time that is not known is refused."""
     source = task.get('agent_s_source')
@@ -280,7 +289,7 @@ def _agent_s(task: dict, run: dict) -> float | None:
     if task['agent_s'] is not None:
         if source not in KNOWN_SOURCES:
             raise TimingError(f'{name}: agent_s_source {source} is not one the timing tool knows')
-        return float(task['agent_s'])
+        return _seconds(task, 'agent_s')
     if source not in (None, 'harness'):
         raise TimingError(f'{name}: agent time is unknown (agent_s null, source {source})')
     if source is None and (run.get('recording') or {}).get('agent_hook') is False:
@@ -293,9 +302,10 @@ def _agent_s(task: dict, run: dict) -> float | None:
 def _task_setup(task: dict, agent: float | None) -> tuple[float, str]:
     if task.get('duration_s') is None:
         raise TimingError(f'task {task.get("id")} has no duration_s')
+    duration = _seconds(task, 'duration_s')
     if agent is None:
-        return float(task['duration_s']), SETUP_SOURCES[1]
-    return max(0.0, float(task['duration_s']) - agent), SETUP_SOURCES[0]
+        return duration, SETUP_SOURCES[1]
+    return max(0.0, duration - agent), SETUP_SOURCES[0]
 
 
 def _run_cap(run: dict, flag: float | None) -> tuple[float, str]:
@@ -399,10 +409,6 @@ def _reference_rows(ref: Reference, model: str | None) -> tuple[list[float], lis
         raise _NotAvailable('the reference dev run has a row counted at full duration (uncertain agent time)')
     agents = [_agent_s(t, run) for t in tasks]
     setups = [_task_setup(t, a)[0] for t, a in zip(tasks, agents)]
-    # float('nan') passes max(0.0, ...) as 0.0, so the raw seconds are checked, not the clamped setup.
-    if not all(a is None or math.isfinite(a) for a in agents) or not all(math.isfinite(float(t['duration_s']))
-                                                                         for t in tasks):
-        raise _NotAvailable('a reference dev row has an agent time or duration that is not a finite number')
     over = [a - 60 * cap for a in agents if a is not None and a >= 60 * cap]
     overshoot = statistics.fmean(over) if over else 0.0
     return ([0.0 if a is None else a for a in agents], setups, [t.get('id') for t in tasks],

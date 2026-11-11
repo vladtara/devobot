@@ -1061,6 +1061,34 @@ def test_a_non_finite_reference_time_gives_no_bound(field, value):
     assert row.paired_h is None and 'not a finite number' in row.paired_unavailable[0][1]
 
 
+@pytest.mark.parametrize('field', ['agent_s', 'duration_s'])
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), -5.0])
+def test_a_candidate_time_that_is_not_a_finite_number_of_seconds_is_refused(field, value):
+    # max(0.0, nan - agent) is 0.0, so a NaN duration used to count as no time outside the loop and a cap was chosen.
+    tasks = ids([task(60, setup_s=10)] * 6)
+    tasks[1] = dict(tasks[1], **{field: value})
+    with pytest.raises(timing.TimingError) as exc:
+        run_model([make_run(tasks)], caps=[2.0, 3.0])
+    assert 'task b' in str(exc.value) and field in str(exc.value) and 'not a finite number' in str(exc.value)
+
+
+@pytest.mark.parametrize('value', [float('nan'), -5.0])
+def test_a_bad_duration_is_refused_when_the_agent_loop_never_started(value):
+    tasks = ids([task(60, setup_s=10)] * 6)
+    tasks[1] = dict(tasks[1], agent_s=None, duration_s=value)
+    with pytest.raises(timing.TimingError) as exc:
+        run_model([make_run(tasks)], caps=[2.0, 3.0])
+    assert 'task b' in str(exc.value) and 'duration_s' in str(exc.value)
+
+
+@pytest.mark.parametrize('field', ['agent_s', 'duration_s'])
+def test_a_negative_reference_time_gives_no_bound(field):
+    ref_tasks = ids([task(60, setup_s=10)] * 3)
+    ref_tasks[1] = dict(ref_tasks[1], **{field: -5.0})
+    row = bound(ids([task(60, setup_s=10)] * 3), 2.0, reference(ref_tasks, cap=2.0))
+    assert row.paired_h is None and 'not a finite number' in row.paired_unavailable[0][1]
+
+
 def test_a_bound_that_is_not_finite_is_not_reported(monkeypatch):
     # No dev input reaches an infinite bound (the rows themselves would fail first), so the guard is driven directly.
     values = itertools.cycle([float('inf'), 0.0])
