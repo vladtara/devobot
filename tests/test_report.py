@@ -14,6 +14,8 @@ RUN = FIXTURES / 'fx-run'
 TASKS = FIXTURES / 'tasks.jsonl'
 REPORT_PY = Path(report.__file__)
 CAPS = [4.5, 5.0, 5.5, 6.0, 6.5, 7.0]
+# report.json of the fixture run as it was before scripted edits were counted, without the paths in run.
+BASELINE = FIXTURES / 'fx-run-report.base.json'
 
 # One row per fixture task: the class the report must assign.
 EXPECTED = {
@@ -521,7 +523,8 @@ def test_fixture_matches_harness_writers(builder, tmp_path):
     written = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob('*') if p.is_file())
     committed = sorted(p.relative_to(FIXTURES) for p in FIXTURES.rglob('*')
                        if p.is_file() and p.name not in ('build_fixture.py', 'report.json', 'report.md',
-                                                         'timing_meta.json') and '__pycache__' not in p.parts)
+                                                         'timing_meta.json', BASELINE.name)
+                       and '__pycache__' not in p.parts)
     assert written == committed
     for rel in written:
         assert (tmp_path / rel).read_bytes() == (FIXTURES / rel).read_bytes(), rel
@@ -1394,3 +1397,297 @@ def test_compare_warns_only_when_concurrency_differs(speed_pair):
     speed, text = speed_compare(ref, this)
     assert speed['concurrency_differs'] is True and speed['this_concurrency'] == 3
     assert 'not comparable until the time cap is scaled by the slowdown' in text
+
+
+V4_SCRIPT = """python3 - <<'EOF'
+p = 'pkg/core.py'
+t = open(p, newline='').read()
+old = r'''
+x = 1
+'''.strip('\\n')
+n = t.count(old)
+if n == 1: open(p, 'w').write(t.replace(old, 'x = 2'))
+print(n, 'found,', 'written' if n == 1 else 'unchanged, reread')
+EOF"""
+V3_SCRIPT = """python3 - <<'EOF'
+file_path = 'pkg/core.py'
+with open(file_path, 'r') as f:
+    content = f.read()
+with open(file_path, 'w') as f:
+    f.write(content.replace('a', 'b'))
+print('Successfully replaced')
+EOF"""
+
+
+def ok_run(stdout='', stderr='', code=0):
+    return {'status': 'ok', 'stdout': stdout, 'stderr': stderr, 'exit_code': code}
+
+
+@pytest.mark.parametrize('result, state', [
+    (ok_run('1 found, written\n'), 'written'),
+    (ok_run('1 matches, written\n'), 'written'),
+    (ok_run('0 found, unchanged, reread\n'), 'failed'),
+    (ok_run('3 found, unchanged\n'), 'failed'),
+    (ok_run('2 matches, unchanged\n'), 'failed'),
+    (command_error(stderr='SyntaxError: bad', code=1), 'failed'),
+    (ok_run('Traceback (most recent call last):\n  File "<stdin>", line 3\nKeyError: 1\n'), 'failed'),
+    (ok_run('ok\n', code=2), 'failed'),
+    (ok_run('Successfully replaced\n'), 'written'),
+    (ok_run(''), 'written'),
+    (ok_run('2\n'), 'written'),
+    (ok_run('0 replacements\n'), 'failed'),
+    (ok_run('0\n'), 'failed'),
+])
+def test_scripted_edit_outcome_forms(result, state):
+    assert report.script_state(result) == state
+
+
+@pytest.mark.parametrize('command, paths', [
+    (V4_SCRIPT, ['pkg/core.py']),
+    (V3_SCRIPT, ['pkg/core.py']),
+    ("PYTHONPATH=. python3 - <<'EOF'\nfrom pathlib import Path\nPath('a/b.py').write_text('x')\nEOF", ['a/b.py']),
+    ("python - <<EOF\nopen(\"m.py\", \"a\").write('x')\nEOF", ['m.py']),
+    ("python3 - <<'EOF'\nlines = []\nwith open('pkg/a.py', 'w') as f:\n    f.writelines(lines)\nEOF", ['pkg/a.py']),
+    ("python3 - <<'EOF'\nprint(1)\nEOF", None),
+    ("python3 - <<'EOF'\nprint(open('a.py').read())\nEOF", None),
+    ("python3 - <<'EOF'\nimport sys\nsys.stdout.write('x')\nEOF", None),
+    ("cat <<'EOF' > f.py\nopen('a', 'w').write('x')\nEOF", None),
+    ("python3 -c \"open('a.py', 'w').write('x')\"", None),
+])
+def test_script_write_paths(command, paths):
+    assert report.script_write_paths(command) == paths
+
+
+def scripted(at, command, result, ts=None):
+    return outcome_at(at, 'run_command', {'command': command}, ok=result.get('status') == 'ok', result=result)
+
+
+def source_events(command, result, edit_ts=110.0):
+    return [{'type': 'task_prompt', 'ts': 100.0, 'elapsed': 5.0, 'content': ''},
+            {'type': 'tool_call', 'name': 'run_command', 'args': {'command': command}, 'ts': edit_ts - 2,
+             'usage': {'prompt_tokens': 10, 'completion_tokens': 5}},
+            {'type': 'tool_response', 'name': 'run_command', 'result': json.dumps(result), 'ts': edit_ts},
+            {'type': 'tool_call', 'name': 'run_command', 'args': {'command': 'timeout 30 pytest -q tests/test_a.py'},
+             'ts': edit_ts + 3, 'usage': {'prompt_tokens': 20, 'completion_tokens': 5}},
+            {'type': 'tool_response', 'name': 'run_command', 'result': json.dumps(ok_run('1 passed in 0.1s\n')),
+             'ts': edit_ts + 5}]
+
+
+def analyse_events(events, patch='', patch_chars=0):
+    row = {'id': 't', 'resolved': False, 'error': None, 'tool_calls': 2, 'model_calls': 2, 'patch_chars': patch_chars,
+           'duration_s': 50.0, 'recorded': {}}
+    calls = {'tap': None, 'old': None, 'tap_reason': 'no calls', 'max_output': None}
+    return report.analyse_task(row, events, patch, None, calls, False, None)
+
+
+SOURCE_PATCH = '--- a/pkg/core.py\n+++ b/pkg/core.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n'
+
+
+def test_scripted_edit_of_a_source_file_is_the_first_edit():
+    task = analyse_events(source_events(V4_SCRIPT, ok_run('1 found, written\n')), SOURCE_PATCH, 40)
+    assert task['first_edit_call'] == 1 and task['first_edit_s'] == 10.0
+    assert 'first_edit_call' not in task['null_reasons'] and 'first_edit_s' not in task['null_reasons']
+    assert task['test_runs'] == 1 and task['test_runs_after_last_edit'] == 1
+    assert (task['scripted_edits'], task['failed_scripted_edits'], task['failed_scripted_edit_repeats']) == (1, 0, 0)
+    assert task['script_writes'] == 1
+
+
+def test_failed_scripted_edit_is_not_an_edit():
+    task = analyse_events(source_events(V4_SCRIPT, ok_run('0 found, unchanged, reread\n')))
+    assert task['first_edit_call'] is None and 'no successful' in task['null_reasons']['first_edit_call']
+    assert task['test_runs_after_last_edit'] is None
+    assert (task['scripted_edits'], task['failed_scripted_edits']) == (0, 1)
+    assert task['failed_edit_attempts'] == 1
+
+
+@pytest.mark.parametrize('command, stdout', [
+    (V4_SCRIPT.replace('pkg/core.py', 'tests/test_core.py'), '1 found, written\n'),
+    (V3_SCRIPT.replace('pkg/core.py', 'tests/test_core.py'), 'Successfully replaced\n'),
+    (V3_SCRIPT.replace('pkg/core.py', 'scratch.py'), 'Successfully replaced\n')])
+def test_scripted_write_of_a_test_or_scratch_file_is_not_a_source_edit(command, stdout):
+    task = analyse_events(source_events(command, ok_run(stdout)), SOURCE_PATCH, 40)
+    assert task['first_edit_call'] is None and task['first_edit_s'] is None
+    assert task['test_runs_after_last_edit'] is None
+    assert (task['scripted_edits'], task['script_writes']) == (0, 1)
+
+
+def test_template_script_is_judged_like_edit_file_on_an_empty_patch():
+    scripted_task = analyse_events(source_events(V4_SCRIPT, ok_run('1 found, written\n')))
+    edit_events = [{'type': 'task_prompt', 'ts': 100.0, 'elapsed': 5.0, 'content': ''},
+                   {'type': 'tool_call', 'name': 'edit_file', 'args': {'filepath': 'pkg/core.py'}, 'ts': 108.0,
+                    'usage': {'prompt_tokens': 10, 'completion_tokens': 5}},
+                   {'type': 'tool_response', 'name': 'edit_file', 'result': json.dumps({'status': 'ok'}), 'ts': 110.0}]
+    assert analyse_events(edit_events)['first_edit_call'] == scripted_task['first_edit_call'] == 1
+    assert scripted_task['scripted_edits'] == 1
+    free = analyse_events(source_events(V3_SCRIPT, ok_run('Successfully replaced\n')))
+    assert free['first_edit_call'] is None and free['scripted_edits'] == 0
+
+
+def test_template_form_of_the_output_alone_selects_the_edit_file_rule():
+    script = V3_SCRIPT.replace('pkg/core.py', 'pkg/lib.py')
+    task = analyse_events(source_events(script, ok_run('1 found, written\n')))
+    assert task['first_edit_call'] == 1
+
+
+@pytest.mark.parametrize('stdout', ['Old string not found\n', 'Old block not found\n', 'Old string not found in f\n',
+                                    'Could not find x in rich/ansi.py\nprint of the file\n', "Couldn't find it\n",
+                                    'No matches\n', 'Nothing to replace\n'])
+def test_free_form_script_that_announces_a_miss_is_failed(stdout):
+    assert report.script_state(ok_run(stdout)) == 'failed'
+    task = analyse_events(source_events(V3_SCRIPT, ok_run(stdout)), SOURCE_PATCH, 40)
+    assert (task['scripted_edits'], task['failed_scripted_edits'], task['first_edit_call']) == (0, 1, None)
+
+
+@pytest.mark.parametrize('stdout', ['Successfully replaced\n', 'Successfully replaced X with Y\n',
+                                    'Processed 1 occurrences\n', 'found it, replaced\n'])
+def test_free_form_script_without_a_miss_line_is_written(stdout):
+    assert report.script_state(ok_run(stdout)) == 'written'
+
+
+def test_scratch_script_is_not_a_failed_edit_attempt():
+    scratch = V3_SCRIPT.replace('pkg/core.py', '/tmp/x.txt')
+    task = analyse_events(source_events(scratch, ok_run('Traceback (most recent call last):\nKeyError\n')))
+    assert (task['script_writes'], task['scripted_edits'], task['failed_scripted_edits']) == (1, 0, 0)
+    assert task['failed_edit_attempts'] == 0
+    task = analyse_events(source_events(V4_SCRIPT.replace('pkg/core.py', '/tmp/x.txt'),
+                                        ok_run('0 found, unchanged, reread\n')))
+    assert task['failed_scripted_edits'] == 1
+
+
+def test_script_then_identical_command_is_a_recheck():
+    probe = {'command': 'python3 -c "import pkg"'}
+    outcomes = [outcome_at(0, 'run_command', probe), scripted(1, V4_SCRIPT, ok_run('1 found, written\n')),
+                outcome_at(2, 'run_command', probe)]
+    assert report.trace_behaviour(outcomes, [outcomes[1]], True)[0]['repeated_calls'] == 0
+    assert report.trace_behaviour([outcomes[0], outcome_at(1, 'run_command', {'command': 'ls'}), outcomes[2]], [],
+                                  True)[0]['repeated_calls'] == 1
+
+
+def test_script_refused_by_the_budget_gate_is_not_an_attempt():
+    refused = {'status': 'error', 'error_type': 'BudgetExceeded', 'error_message': 'tool call budget spent'}
+    got, _ = report.trace_behaviour([scripted(0, V4_SCRIPT, refused)], [], True)
+    assert (got['failed_scripted_edits'], got['failed_edit_attempts'], got['script_writes']) == (0, 0, 1)
+
+
+def test_script_output_is_read_from_stderr_and_from_details():
+    miss = '0 found, unchanged, reread\n'
+    assert report.script_state(ok_run('', miss)) == 'failed'
+    assert report.script_state({'status': 'ok', 'details': {'stdout': miss}, 'exit_code': 0}) == 'failed'
+    assert report.script_state({'status': 'ok', 'details': {'stderr': 'Traceback (most recent call last):'}}) == 'failed'
+
+
+def test_identical_failed_scripts_are_repeats():
+    failed = ok_run('0 found, unchanged, reread\n')
+    other = V4_SCRIPT.replace("'x = 2'", "'x = 3'")
+    outcomes = [scripted(0, V4_SCRIPT, failed), scripted(1, V4_SCRIPT, failed), scripted(2, other, failed),
+                scripted(3, V4_SCRIPT, failed)]
+    got, _ = report.trace_behaviour(outcomes, [], True)
+    assert (got['scripted_edits'], got['failed_scripted_edits'], got['failed_scripted_edit_repeats']) == (0, 4, 2)
+
+
+def test_failed_edit_attempts_cover_every_way_to_edit():
+    refusal = {'status': 'error', 'error_message': 'mandatory input parameters are not present: old_string'}
+    budget = {'status': 'error', 'error_type': 'BudgetExceeded'}
+    outcomes = [outcome_at(0, 'edit_file', {'filepath': 'a.py'}, ok=False, result=refusal),
+                outcome_at(1, 'write_file', {'filepath': 'a.py'}, ok=False, result=refusal),
+                outcome_at(2, 'edit_file', {'filepath': 'b.py'}, ok=False, result=budget),
+                scripted(3, V4_SCRIPT, ok_run('0 found, unchanged\n')),
+                scripted(4, V4_SCRIPT, ok_run('1 found, written\n'))]
+    got, _ = report.trace_behaviour(outcomes, [outcomes[4]], True)
+    assert got['failed_edit_attempts'] == 3 and got['failed_edit_repeats'] == 0
+    assert got['failed_edit_attempts_s'] == pytest.approx(2.5)
+
+
+def test_scripted_edit_after_a_submit_makes_the_patch_differ():
+    events = source_events(V4_SCRIPT, ok_run('1 found, written\n'))
+    submit = [{'type': 'tool_call', 'name': 'submit_patch', 'args': {}, 'ts': 104.0,
+               'usage': {'prompt_tokens': 9, 'completion_tokens': 5}},
+              {'type': 'tool_response', 'name': 'submit_patch', 'result': json.dumps({'status': 'ok'}), 'ts': 105.0}]
+    task = analyse_events(events[:1] + submit + events[1:], SOURCE_PATCH, 40)
+    assert task['patch_differs'] is True
+
+
+def test_scripted_edit_attempt_after_a_long_step_must_target_source():
+    def step(prompt, path):
+        return {'prompt': prompt, 'completion': 1100,
+                'calls': [{'name': 'run_command', 'args': {'command': V3_SCRIPT.replace('pkg/core.py', path)}}]}
+    out, _ = report.step_behaviour([step(1, 'pkg/core.py'), step(2, 'scratch.py')], (1024, None), None, 'x',
+                                   {'pkg/core.py'})
+    assert out['long_steps_then_edit'] == 1
+
+
+def test_compare_table_has_the_scripted_edit_rows(pair):
+    ref_dir, this_dir = pair
+    cmp = report.compare_reports(report.build_report(this_dir, TASKS, CAPS), report.build_report(ref_dir, TASKS, CAPS))
+    rows = compare_rows(cmp)
+    for label in ('scripted edits', 'failed scripted edits', 'failed scripted edit repeats',
+                  'failed edit attempts (all kinds)', 'failed edit attempts (all kinds), step seconds, mean'):
+        assert label in rows, label
+        assert 'diff' in rows[label]
+    assert rows['failed edit attempts (all kinds)']['this'] == rows['malformed edit_file calls']['this'] + \
+        rows['scratch write failures']['this']
+    assert '| scripted edits |' in report.render_compare(cmp)
+
+
+NEW_TASK_FIELDS = ('script_writes', 'scripted_edits', 'failed_scripted_edits', 'failed_scripted_edit_repeats', 'failed_edit_attempts',
+                   'failed_edit_attempts_s')
+
+
+def test_run_without_scripted_edits_reports_what_it_did_before():
+    rep = report.build_report(RUN, TASKS, CAPS)
+    want = json.loads(BASELINE.read_text())
+    for key in ('results_dir', 'run_dir', 'tasks_file'):
+        rep['run'].pop(key)
+    for task in rep['tasks']:
+        assert task['scripted_edits'] == task['failed_scripted_edits'] == task['failed_scripted_edit_repeats'] == 0
+        # The combined count adds the refused write_file calls that the old fields keep apart.
+        assert task['failed_edit_attempts'] == task['malformed_edit_calls'] + task['scratch_write_failures']
+        for key in NEW_TASK_FIELDS:
+            task.pop(key)
+    for key in NEW_TASK_FIELDS:
+        rep['behaviour'].pop(key)
+    # first_edit_call now names scripted edits; every other source text is as before.
+    assert set(rep['sources']) - set(want['sources']) == {
+        'scripted_edits, failed_scripted_edits, failed_scripted_edit_repeats, script_writes',
+        'failed_edit_attempts, failed_edit_attempts_s'}
+    assert 'scripted edit' in rep['sources'].pop('first_edit_call')
+    want['sources'].pop('first_edit_call')
+    rep['sources'] = {k: v for k, v in rep['sources'].items() if k in want['sources']}
+    assert json.loads(json.dumps(rep, sort_keys=True)) == want
+
+
+def test_failed_free_form_script_on_a_repro_file_is_not_a_failed_attempt():
+    repro = V3_SCRIPT.replace('pkg/core.py', 'repro.py')
+    task = analyse_events(source_events(repro, ok_run('Traceback (most recent call last):\nKeyError\n')),
+                          SOURCE_PATCH, 40)
+    assert (task['script_writes'], task['failed_scripted_edits'], task['failed_edit_attempts']) == (1, 0, 0)
+
+
+def test_failed_free_form_script_on_a_file_the_task_edits_elsewhere_counts():
+    traceback = ok_run('Traceback (most recent call last):\nKeyError\n')
+    events = source_events(V3_SCRIPT, traceback)
+    edit = [{'type': 'tool_call', 'name': 'edit_file', 'args': {'filepath': '/workspace/pkg/core.py'}, 'ts': 120.0,
+             'usage': {'prompt_tokens': 30, 'completion_tokens': 5}},
+            {'type': 'tool_response', 'name': 'edit_file', 'result': json.dumps({'status': 'ok'}), 'ts': 122.0}]
+    task = analyse_events(events + edit)
+    assert (task['failed_scripted_edits'], task['failed_edit_attempts']) == (1, 1)
+    assert analyse_events(events)['failed_edit_attempts'] == 0
+
+
+def test_miss_phrase_in_the_middle_of_a_line_is_not_an_announced_miss():
+    assert report.script_state(ok_run('replaced 1 place, old text not found again\n')) == 'written'
+    assert report.script_state(ok_run('replaced 1 place\nold text not found\n')) == 'failed'
+
+
+def test_template_is_recognized_by_its_count_print_when_there_is_no_output():
+    template = V4_SCRIPT.replace('pkg/core.py', 'pkg/lib.py')
+    assert report.source_edit_call('run_command', {'command': template}, set()) is True
+    free = V3_SCRIPT.replace('pkg/core.py', 'pkg/lib.py')
+    assert report.source_edit_call('run_command', {'command': free}, set()) is False
+
+
+def test_failed_free_form_script_counts_when_a_later_script_writes_the_same_file():
+    failed = scripted(0, V3_SCRIPT, ok_run('Traceback (most recent call last):\nKeyError\n'))
+    written = scripted(1, V3_SCRIPT.replace("'a'", "'c'"), ok_run('Successfully replaced\n'))
+    assert report.trace_behaviour([failed, written], [written], True, None, set())[0]['failed_scripted_edits'] == 1
+    assert report.trace_behaviour([failed], [], True, None, set())[0]['failed_scripted_edits'] == 0

@@ -7,7 +7,10 @@ edits fared; for the run, the count and share of each class, agent-loop seconds 
 a cap curve. Also writes RUN_DIR/timing_meta.json, the run's run_meta.json with
 agent_s, budgets and pre_vllm_s filled in and the hashes of the submission that ran, for tools/pack.py --timing.
 Also reports how the agent spent its time (first edit, thoughts at the thinking cap, model and tool seconds, test
-runs, repeated calls).
+runs, repeated calls). A python heredoc run through run_command that writes a file is a scripted edit and counts as an
+edit wherever edit_file does; one that did not write counts as a failed edit attempt. Known gaps: edits by sed -i or
+python3 -c are not seen, a script that timed out counts as failed even if it wrote, and a failed free-form script
+whose path cannot be resolved is not counted.
 Prints one row for .docs/log/experiments.md.
 
 With --compare OTHER_RUN_DIR it also prints and writes RUN_DIR/compare.md and compare.json: the tasks both runs
@@ -84,9 +87,11 @@ RECORDED_KEYS = ('agent_s', 'setup_s', 'verify_s', 'agent_error', 'raised', 'pat
                  'window_ts')
 # Calls the budget gate does not count: submit_patch and get_status (swegemma/tools/execution.py:76, 119).
 UNCOUNTED_TOOLS = {'submit_patch', 'get_status'}
-NO_EDIT = 'no successful edit_file or write_file on a source path'
+NO_EDIT = 'no successful edit_file, write_file or scripted edit on a source path'
 NEVER_STARTED = 'agent loop never started'
 LONG_STEP_TOLERANCE = 0.02
+EDIT_ATTEMPT_FIELDS = ('script_writes', 'scripted_edits', 'failed_scripted_edits', 'failed_scripted_edit_repeats',
+                       'failed_edit_attempts', 'failed_edit_attempts_s')
 # Where a command starts a new simple command, and what may stand before pytest in one.
 COMMAND_SEPARATORS = '|&;()\n'
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?^[ \t]*\2[ \t]*$", re.S | re.M)
@@ -105,6 +110,23 @@ SESSION_SPENT = 'Session time budget exhausted'
 # The last line pytest prints, with its counts and duration ("1 failed, 2 passed in 0.12s").
 SUMMARY_LINE = re.compile(r'(?:\d+ (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)\b'
                           r'|no tests ran).* in \d+(?:\.\d+)?s')
+# A python script fed to the interpreter on stdin by a heredoc. run_command hands the whole string to the shell
+# (swegemma/tools/execution.py:25-52), so the script text is in the call's command argument.
+SCRIPT_HEREDOC = re.compile(r"(?:^|[\s;&|(/])python[\d.]*(?:[ \t]+-)?[ \t]*<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n"
+                            r"(.*?)^[ \t]*\2[ \t]*$", re.S | re.M)
+SCRIPT_PATH = r"""('[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*)"""
+SCRIPT_OPEN_WRITE = re.compile(rf"""\bopen\(\s*{SCRIPT_PATH}\s*,\s*(?:mode\s*=\s*)?['"][wax][bt+]*['"]""")
+SCRIPT_WRITE_TEXT = re.compile(rf"""(?:\bPath\(\s*{SCRIPT_PATH}\s*\)|\b([A-Za-z_]\w*))\.write_text\(""")
+# The line the v4 template prints, "1 found, written" or "0 found, unchanged, reread"; an older template said "matches".
+SCRIPT_COUNT_LINE = re.compile(r'^[ \t]*\d+ (?:found|matches), (written|unchanged)', re.M)
+# The count line as a print statement in the template, for a script whose output is not known yet.
+SCRIPT_COUNT_PRINT = re.compile(r"""print\([^\n]*['"](?:found|matches),""")
+# Lines where a free-form script announces that it replaced nothing; the first four are the miss branches of the v3
+# dev run scripts (traces fastapi_14479, fastapi_14616, fastapi_5077 twice, rich_3278, rich_3934).
+SCRIPT_MISS_LINE = re.compile(r"^\s*(?:could(?: not|n't) (?:find|locate)|cannot find|can't find"
+                              r"|(?:(?:old|target|original) )?(?:string|block|text|pattern|content|code) not found"
+                              r"|no match(?:es)?\b|nothing to replace)", re.I | re.M)
+LEADING_COUNT = re.compile(r'\s*(\d+)\b')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 GIT_HEADER = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$')
 VLLM_UP = re.compile(r'^\[\s*(\d+)s\] vLLM up at .* after (\d+)s')
@@ -164,7 +186,8 @@ SOURCES = {
     'stripped_test_edits': 'eval.py run_meta per_task.stripped_paths',
     'first_edit_call': 'harness: the trace, the 1-based index among counted tool calls (all but submit_patch and '
                        'get_status, and those the harness refuses before the budget gate: unknown tools, missing '
-                       'arguments, budget errors) of the first successful edit_file or write_file on a source path',
+                       'arguments, budget errors) of the first successful edit_file or write_file, or scripted '
+                       'edit, on a source path',
     'long_steps, long_steps_then_edit': 'harness: the trace, model steps whose completion tokens reach the '
                                         'submission configs/sampling.yaml thinking_budget minus 2%',
     'long_step_s, model_s, compaction_s': 'eval.py llm_calls.json latency_s, per task by the tap or, for older runs, '
@@ -175,6 +198,13 @@ SOURCES = {
     'test_runs, test_runs_after_last_edit, test_runs_whole_file, test_runs_cut': 'harness: the trace, run_command '
                                                                               'calls whose command runs pytest',
     'repeated_calls, failed_edit_repeats, scratch_write_failures, submit_calls': 'harness: the trace',
+    'scripted_edits, failed_scripted_edits, failed_scripted_edit_repeats, script_writes':
+        'harness: the trace, run_command calls whose command feeds a python heredoc that writes a file (script_writes '
+        'counts all of them); written or failed by the response (see script_state); scripted_edits are the written '
+        'ones on a source path, failed_scripted_edits the failed ones that are not repro scripts',
+    'failed_edit_attempts, failed_edit_attempts_s': 'harness: the trace, edit_file and write_file calls the tool '
+                                                    'refused (not budget refusals) plus failed scripted edits, and the '
+                                                    'seconds from the previous response to each one\'s response',
     'failed_commands and its kinds': 'harness: the trace, run_command calls answered with an error, by the response '
                                      'text; python_syntax is a syntax error in a python -c or heredoc snippet',
 }
@@ -761,7 +791,156 @@ def has_summary_line(text: str) -> bool:
     return SUMMARY_LINE.search(text) is not None
 
 
-def trace_behaviour(outcomes: list[dict], edits: list[dict], started: bool | None) -> tuple[dict, dict]:
+def script_target(token: str, script: str) -> str:
+    """The path a script writes to: a string literal, or the string the name was first assigned ('' when unknown)."""
+    if token[:1] in '\'"':
+        return token[1:-1]
+    assigned = re.search(rf"\b{token}\s*=\s*(?:Path\(\s*)?(['\"])(.*?)\1", script)
+    return assigned.group(2) if assigned else ''
+
+
+def script_write_paths(command: str) -> list[str] | None:
+    """The files a python heredoc script in a shell command writes, or None when the command is no such script.
+
+    A script writes when it opens a path for writing and calls write(), or calls write_text() on a path.
+    """
+    match = SCRIPT_HEREDOC.search(command or '')
+    if match is None:
+        return None
+    script = match.group(3)
+    paths = [script_target(m.group(1), script) for m in SCRIPT_OPEN_WRITE.finditer(script)] \
+        if re.search(r'\.write(?:lines)?\(', script) else []
+    paths += [script_target(m.group(1) or m.group(2), script) for m in SCRIPT_WRITE_TEXT.finditer(script)]
+    return paths or None
+
+
+def command_output(result: dict) -> str:
+    """Stdout and stderr of a run_command response: top level when it succeeded, under details when it failed."""
+    details = result.get('details') or {}
+    streams = [result.get(k) or details.get(k) for k in ('stdout', 'stderr')]
+    return '\n'.join(str(text) for text in streams if text)
+
+
+def script_state(result: dict) -> str:
+    """'written' or 'failed' for the response to a script that writes a file.
+
+    The v4 template prints the match count and the word written or unchanged, which decides. Other scripts (the
+    v3 fallback prints "Successfully replaced") count as written unless the command failed, a traceback is in the
+    output, a line announces a miss, or the output starts with a count of zero.
+    """
+    text = command_output(result)
+    if result.get('status') != 'ok' or result.get('exit_code') not in (None, 0) or \
+            'Traceback (most recent call last)' in text:
+        return 'failed'
+    line = SCRIPT_COUNT_LINE.search(text)
+    if line:
+        return 'written' if line.group(1) == 'written' else 'failed'
+    lead = LEADING_COUNT.match(text)
+    return 'failed' if SCRIPT_MISS_LINE.search(text) or (lead and int(lead.group(1)) == 0) else 'written'
+
+
+def template_form(command: str, result: dict | None) -> bool:
+    """Whether a script is the v4 template: its output has the count line, or (no output yet) it prints one."""
+    if result is not None and SCRIPT_COUNT_LINE.search(command_output(result)):
+        return True
+    return SCRIPT_COUNT_PRINT.search(command or '') is not None
+
+
+def script_source(paths: list[str], template: bool, patch_paths: set[str] | None) -> bool:
+    """Whether a script's paths include a source file.
+
+    The template reports its own match, so like edit_file any path that is not protected counts. Another script may
+    write scratch files, so like write_file its path must be in the graded patch (any when there is no patch).
+    """
+    return any(p and not is_protected(p) and (template or patch_paths is None or p in patch_paths)
+               for p in map(workspace_path, paths))
+
+
+def scripted_edit(call: dict) -> dict | None:
+    """A run_command call that is a scripted file edit: its paths, outcome and whether it is the template.
+
+    The state is None when the call is unanswered or the budget gate refused it, which is not an attempt.
+    """
+    if call['name'] != 'run_command':
+        return None
+    command = str(call['args'].get('command') or '')
+    paths = script_write_paths(command)
+    if paths is None:
+        return None
+    result = call['result']
+    state = None if result is None or is_refused(result) else script_state(result)
+    return {'paths': paths, 'state': state, 'template': template_form(command, result)}
+
+
+def edit_written(call: dict) -> bool:
+    """A successful edit_file or write_file, or a scripted edit whose output says it wrote."""
+    if call['name'] in EDIT_TOOLS:
+        return call['ok']
+    info = scripted_edit(call)
+    return info is not None and info['state'] == 'written'
+
+
+def script_failed(info: dict | None, targets: set[str]) -> bool:
+    """A scripted edit that did not write, unless it is a repro script: the template, or a script naming a path that
+    the task edits (the graded patch, or an edit_file, write_file or written script). A failed edit never reaches the
+    patch, so the other edits of the task are what tell a source file from a scratch file."""
+    return info is not None and info['state'] == 'failed' and (info['template'] or any(
+        p and not is_protected(p) and p in targets for p in map(workspace_path, info['paths'])))
+
+
+def edit_targets(outcomes: list[dict], patch_paths: set[str] | None) -> set[str]:
+    """Paths the task changes or tries to change by edit_file, write_file or a script that wrote, and the patch's."""
+    paths = set(patch_paths or ())
+    for c in outcomes:
+        info = scripted_edit(c)
+        if c['name'] in EDIT_TOOLS:
+            paths.add(workspace_path(c['args'].get('filepath')))
+        elif info is not None and info['state'] == 'written':
+            paths.update(map(workspace_path, info['paths']))
+    return paths
+
+
+def failed_edit_attempt(call: dict, targets: set[str]) -> bool:
+    """An edit_file or write_file the tool refused (not the budget gate), or a scripted edit that did not write."""
+    if call['name'] in EDIT_TOOLS:
+        return call['result'] is not None and is_error(call['result']) and \
+            call['result'].get('error_type') not in BUDGET_ERRORS
+    return script_failed(scripted_edit(call), targets)
+
+
+def step_seconds(outcomes: list[dict], call: dict, start: float | None) -> float:
+    """Seconds from the previous response (or the task prompt) to this call's response: the model step that made
+    the call and the call itself. Without either start the model's own seconds are missing, a lower bound."""
+    before = [c['ts'] for c in outcomes if c['at'] < call['at'] and c['ts'] is not None]
+    origin = max(before) if before else start if start is not None else call['call_ts']
+    return call['ts'] - origin
+
+
+def edit_attempts(outcomes: list[dict], start: float | None, patch_paths: set[str] | None) -> dict:
+    """Scripted edits (source files only), their failures and repeats, every file-writing script, and every failed
+    edit attempt with its step seconds."""
+    scripts = [(c, scripted_edit(c)) for c in outcomes]
+    scripts = [(c, info) for c, info in scripts if info is not None]
+    targets = edit_targets(outcomes, patch_paths)
+    failed: set[str] = set()
+    repeats = failed_scripts = 0
+    for c, info in scripts:
+        if script_failed(info, targets):
+            command = str(c['args'].get('command'))
+            failed_scripts += 1
+            repeats += command in failed
+            failed.add(command)
+    attempts = [c for c in outcomes if failed_edit_attempt(c, targets) and c['ts'] is not None]
+    return {'script_writes': len(scripts),
+            'scripted_edits': sum(1 for _, info in scripts if info['state'] == 'written'
+                                  and script_source(info['paths'], info['template'], patch_paths)),
+            'failed_scripted_edits': failed_scripts, 'failed_scripted_edit_repeats': repeats,
+            'failed_edit_attempts': len(attempts),
+            'failed_edit_attempts_s': round(sum(step_seconds(outcomes, c, start) for c in attempts), 1)}
+
+
+def trace_behaviour(outcomes: list[dict], edits: list[dict], started: bool | None, start: float | None = None,
+                    patch_paths: set[str] | None = None) -> tuple[dict, dict]:
     """first_edit_call, test runs, repeats and submits of one session, with the reason where a value is null."""
     reasons: dict[str, str] = {}
     counted = [c for c in outcomes if is_counted(c)]
@@ -778,7 +957,7 @@ def trace_behaviour(outcomes: list[dict], edits: list[dict], started: bool | Non
     out['test_runs_cut'] = sum(1 for c, _ in runs if c['result'] is not None
                                and not has_summary_line(output_text(c['result'])))
     # An identical call after a successful edit or write is a re-check of changed files, not a repeat.
-    writes = [c['at'] for c in outcomes if c['name'] in EDIT_TOOLS and c['ok']]
+    writes = [c['at'] for c in outcomes if edit_written(c)]
     last_seen: dict[str, int] = {}
     repeated = 0
     for c in counted:
@@ -801,18 +980,23 @@ def trace_behaviour(outcomes: list[dict], edits: list[dict], started: bool | Non
         if c['result'] is not None and is_error(c['result']) and c['result'].get('error_type') not in BUDGET_ERRORS:
             failed.add(key)
     out['failed_edit_repeats'] = repeats
+    out.update(edit_attempts(outcomes, start, patch_paths))
     out['scratch_write_failures'] = sum(1 for c in outcomes if c['name'] == 'write_file' and c['result'] is not None
                                         and is_error(c['result']) and 'Path traversal detected' in error_text(c['result']))
     out['submit_calls'] = sum(1 for c in outcomes if c['name'] == 'submit_patch')
     return out, reasons
 
 
-def source_edit_call(name: str, args: dict, patch_paths: set[str] | None) -> bool:
-    """An edit_file on a non-protected path, or a write_file whose path is in the graded patch.
+def source_edit_call(name: str, args: dict, patch_paths: set[str] | None, result: dict | None = None) -> bool:
+    """An edit_file on a non-protected path, or a write_file or script whose path is in the graded patch.
 
     A write_file of a scratch script inside the workspace is not a source edit; it stays out of the patch when the
-    agent deletes it. With no patch to look at (None) every write_file on a non-protected path counts.
+    agent deletes it. A script that writes a file is judged by script_source. With no patch to look at (None) every
+    such path that is not protected counts.
     """
+    if name == 'run_command':
+        command = str(args.get('command') or '')
+        return script_source(script_write_paths(command) or [], template_form(command, result), patch_paths)
     if name not in EDIT_TOOLS:
         return False
     path = workspace_path(args.get('filepath'))
@@ -1038,7 +1222,8 @@ def analyse_task(row: dict, events: list[dict] | None, patch: str | None, gold: 
     behaviour_fields = ('first_edit_call', 'long_steps', 'long_step_s', 'long_steps_then_edit', 'tool_s',
                         'completion_tokens_by_third', 'test_runs', 'test_runs_after_last_edit', 'test_runs_whole_file',
                         'test_runs_cut', 'repeated_calls', 'failed_edit_repeats', 'scratch_write_failures',
-                        'submit_calls', 'failed_commands', *(f'failed_commands_{k}' for k in FAILED_KINDS))
+                        'submit_calls', 'failed_commands', *(f'failed_commands_{k}' for k in FAILED_KINDS),
+                        *EDIT_ATTEMPT_FIELDS)
     task_calls = calls['tap'] if calls['tap'] is not None else calls['old']
     calls_why = calls['tap_reason'] or 'model calls cannot be matched to tasks'
     if events is None:
@@ -1048,7 +1233,8 @@ def analyse_task(row: dict, events: list[dict] | None, patch: str | None, gold: 
         outcomes = tool_outcomes(events)
         start = prompt_ts(events)
         patch_paths = None if patch is None and row.get('patch_chars') else set(patch_spans(patch or ''))
-        edits = [c for c in outcomes if c['ok'] and source_edit_call(c['name'], c['args'], patch_paths)]
+        edits = [c for c in outcomes
+                 if edit_written(c) and source_edit_call(c['name'], c['args'], patch_paths, c['result'])]
         submits = [c for c in outcomes if c['ok'] and c['name'] == 'submit_patch']
         out['first_edit_s'] = round(edits[0]['ts'] - start, 1) if edits and start is not None else None
         if out['first_edit_s'] is None:
@@ -1058,7 +1244,7 @@ def analyse_task(row: dict, events: list[dict] | None, patch: str | None, gold: 
         if out['patch_final_s'] is None:
             reasons['patch_final_s'] = ('no graded patch' if not row.get('patch_chars') else
                                         'the graded patch came from run_command edits, which the trace does not mark')
-        out['patch_differs'] = bool(submits) and any(c['name'] in EDIT_TOOLS and c['ok'] and c['done'] > submits[-1]['done']
+        out['patch_differs'] = bool(submits) and any(edit_written(c) and c['done'] > submits[-1]['done']
                                                      for c in outcomes)
         answered = [c for c in outcomes if c['result'] is not None]
         edit_calls = [c for c in answered if c['name'] == 'edit_file']
@@ -1080,7 +1266,7 @@ def analyse_task(row: dict, events: list[dict] | None, patch: str | None, gold: 
         out['undeclared_arg_calls'] = sum(1 for c in declared if set(c['args']) - DECLARED_ARGS[c['name']])
         out['undeclared_args'] = dict(Counter(f'{c["name"]}: {key}' for c in declared for key in c['args']
                                               if key not in DECLARED_ARGS[c['name']]))
-        fields, why = trace_behaviour(outcomes, edits, started)
+        fields, why = trace_behaviour(outcomes, edits, started, start, patch_paths)
         out.update(fields)
         reasons.update(why)
         out['tool_s'] = tool_seconds(outcomes)
@@ -1183,7 +1369,8 @@ def percentile(values: list[float], q: float) -> float:
 
 
 MEAN_ONLY = ('first_edit_call',)
-BEHAVIOUR_TOTALS = ('failed_commands', *(f'failed_commands_{k}' for k in FAILED_KINDS), 'long_steps', 'long_step_s',
+BEHAVIOUR_TOTALS = (*EDIT_ATTEMPT_FIELDS, 'failed_commands', *(f'failed_commands_{k}' for k in FAILED_KINDS),
+                    'long_steps', 'long_step_s',
                     'long_steps_then_edit', 'model_s', 'tool_s', 'compaction_s', 'test_runs',
                     'test_runs_after_last_edit', 'test_runs_whole_file', 'test_runs_cut', 'repeated_calls',
                     'failed_edit_repeats', 'scratch_write_failures', 'submit_calls')
@@ -1530,7 +1717,9 @@ def render_md(rep: dict) -> str:
     lines += ['', '## Behaviour', '',
               '| id | first edit call | long steps (then edit) | long step s | model s | compaction s | tool s '
               '| tokens by third | test runs (after last edit, whole file, cut) | repeated calls '
-              '| failed edit repeats | scratch write failures | submits |', '|' + '---|' * 13]
+              '| failed edit repeats | scratch write failures '
+              '| scripted edits (failed, failed repeats; all file-writing scripts) | submits |',
+              '|' + '---|' * 14]
     for t in rep['tasks']:
         thirds = 'null' if t['completion_tokens_by_third'] is None else \
             ' / '.join(f'{v:.0f}' for v in t['completion_tokens_by_third'])
@@ -1538,10 +1727,13 @@ def render_md(rep: dict) -> str:
         tests = 'null' if t['test_runs'] is None else (
             f'{t["test_runs"]} ({fmt(t["test_runs_after_last_edit"])}, {fmt(t["test_runs_whole_file"])}, '
             f'{fmt(t["test_runs_cut"])})')
+        scripts = 'null' if t['scripted_edits'] is None else (
+            f'{t["scripted_edits"]} ({t["failed_scripted_edits"]}, {t["failed_scripted_edit_repeats"]}; '
+            f'{t["script_writes"]})')
         lines.append(f'| {t["id"]} | {fmt(t["first_edit_call"])} | {long_steps} | {fmt(t["long_step_s"])} '
                      f'| {fmt(t["model_s"])} | {fmt(t["compaction_s"])} | {fmt(t["tool_s"])} | {thirds} | {tests} '
                      f'| {fmt(t["repeated_calls"])} | {fmt(t["failed_edit_repeats"])} '
-                     f'| {fmt(t["scratch_write_failures"])} | {fmt(t["submit_calls"])} |')
+                     f'| {fmt(t["scratch_write_failures"])} | {scripts} | {fmt(t["submit_calls"])} |')
     lines += ['', f'Thinking budget {fmt(run["thinking_budget"])}. Over the tasks that know each value:']
     for name, entry in rep['behaviour'].items():
         mean = entry['mean']
@@ -1613,6 +1805,12 @@ COMPARE_METRICS = (
        ('compactions', value_of('compactions'), 'sum'),
        ('malformed edit_file calls', value_of('malformed_edit_calls'), 'sum'),
        ('failed edit repeats', value_of('failed_edit_repeats'), 'sum'),
+       ('script writes (any file)', value_of('script_writes'), 'sum'),
+       ('scripted edits', value_of('scripted_edits'), 'sum'),
+       ('failed scripted edits', value_of('failed_scripted_edits'), 'sum'),
+       ('failed scripted edit repeats', value_of('failed_scripted_edit_repeats'), 'sum'),
+       ('failed edit attempts (all kinds)', value_of('failed_edit_attempts'), 'sum'),
+       ('failed edit attempts (all kinds), step seconds, mean', value_of('failed_edit_attempts_s'), 'mean'),
        ('scratch write failures', value_of('scratch_write_failures'), 'sum'),
        ('undeclared-argument calls', value_of('undeclared_arg_calls'), 'sum'),
        ('test runs', value_of('test_runs'), 'sum'),

@@ -1,0 +1,1208 @@
+{
+ "agent_seconds": {
+  "known": 8,
+  "mean": 198.2625,
+  "median": 175.0,
+  "not_started": 1,
+  "p90": 378.88,
+  "sources": {
+   "harness": 8
+  },
+  "unknown": 0
+ },
+ "behaviour": {
+  "compaction_s": {
+   "known": 9,
+   "mean": 1.6666666666666667,
+   "reasons": {},
+   "total": 15.0,
+   "unknown": 0
+  },
+  "completion_tokens_by_third": {
+   "known": 7,
+   "mean": [
+    320.0,
+    309.3333333333333,
+    120.0
+   ],
+   "reasons": {
+    "fewer than three model steps": 2
+   },
+   "unknown": 2
+  },
+  "failed_commands": {
+   "known": 9,
+   "mean": 0.1111111111111111,
+   "reasons": {},
+   "total": 1,
+   "unknown": 0
+  },
+  "failed_commands_no_output": {
+   "known": 9,
+   "mean": 0.0,
+   "reasons": {},
+   "total": 0,
+   "unknown": 0
+  },
+  "failed_commands_other": {
+   "known": 9,
+   "mean": 0.1111111111111111,
+   "reasons": {},
+   "total": 1,
+   "unknown": 0
+  },
+  "failed_commands_python_error": {
+   "known": 9,
+   "mean": 0.0,
+   "reasons": {},
+   "total": 0,
+   "unknown": 0
+  },
+  "failed_commands_python_syntax": {
+   "known": 9,
+   "mean": 0.0,
+   "reasons": {},
+   "total": 0,
+   "unknown": 0
+  },
+  "failed_commands_refused": {
+   "known": 9,
+   "mean": 0.0,
+   "reasons": {},
+   "total": 0,
+   "unknown": 0
+  },
+  "failed_commands_shell_error": {
+   "known": 9,
+   "mean": 0.0,
+   "reasons": {},
+   "total": 0,
+   "unknown": 0
+  },
+  "failed_commands_timeout": {
+   "known": 9,
+   "mean": 0.0,
+   "reasons": {},
+   "total": 0,
+   "unknown": 0
+  },
+  "failed_edit_repeats": {
+   "known": 9,
+   "mean": 0.1111111111111111,
+   "reasons": {},
+   "total": 1,
+   "unknown": 0
+  },
+  "first_edit_call": {
+   "known": 6,
+   "mean": 2.1666666666666665,
+   "reasons": {
+    "agent loop never started": 1,
+    "no successful edit_file, write_file or scripted edit on a source path": 2
+   },
+   "unknown": 3
+  },
+  "long_step_s": {
+   "known": 0,
+   "mean": null,
+   "reasons": {
+    "thinking_budget unknown: no submission directory in the run output": 9
+   },
+   "total": null,
+   "unknown": 9
+  },
+  "long_steps": {
+   "known": 0,
+   "mean": null,
+   "reasons": {
+    "thinking_budget unknown: no submission directory in the run output": 9
+   },
+   "total": null,
+   "unknown": 9
+  },
+  "long_steps_then_edit": {
+   "known": 0,
+   "mean": null,
+   "reasons": {
+    "thinking_budget unknown: no submission directory in the run output": 9
+   },
+   "total": null,
+   "unknown": 9
+  },
+  "model_s": {
+   "known": 9,
+   "mean": 31.21111111111111,
+   "reasons": {},
+   "total": 280.9,
+   "unknown": 0
+  },
+  "repeated_calls": {
+   "known": 9,
+   "mean": 0.1111111111111111,
+   "reasons": {},
+   "total": 1,
+   "unknown": 0
+  },
+  "scratch_write_failures": {
+   "known": 9,
+   "mean": 0.1111111111111111,
+   "reasons": {},
+   "total": 1,
+   "unknown": 0
+  },
+  "submit_calls": {
+   "known": 9,
+   "mean": 0.3333333333333333,
+   "reasons": {},
+   "total": 3,
+   "unknown": 0
+  },
+  "test_runs": {
+   "known": 9,
+   "mean": 0.6666666666666666,
+   "reasons": {},
+   "total": 6,
+   "unknown": 0
+  },
+  "test_runs_after_last_edit": {
+   "known": 6,
+   "mean": 0.8333333333333334,
+   "reasons": {
+    "agent loop never started": 1,
+    "no successful edit_file, write_file or scripted edit on a source path": 2
+   },
+   "total": 5,
+   "unknown": 3
+  },
+  "test_runs_cut": {
+   "known": 9,
+   "mean": 0.2222222222222222,
+   "reasons": {},
+   "total": 2,
+   "unknown": 0
+  },
+  "test_runs_whole_file": {
+   "known": 9,
+   "mean": 0.4444444444444444,
+   "reasons": {},
+   "total": 4,
+   "unknown": 0
+  },
+  "tool_s": {
+   "known": 9,
+   "mean": 22.855555555555554,
+   "reasons": {},
+   "total": 205.7,
+   "unknown": 0
+  }
+ },
+ "cap_curve": [
+  {
+   "cap_min": 4.5,
+   "resolved_final_before": 1,
+   "resolved_final_unknown": 0,
+   "running_share": 0.3333333333333333
+  },
+  {
+   "cap_min": 5.0,
+   "resolved_final_before": 2,
+   "resolved_final_unknown": 0,
+   "running_share": 0.2222222222222222
+  },
+  {
+   "cap_min": 5.5,
+   "resolved_final_before": 2,
+   "resolved_final_unknown": 0,
+   "running_share": 0.2222222222222222
+  },
+  {
+   "cap_min": 6.0,
+   "resolved_final_before": 3,
+   "resolved_final_unknown": 0,
+   "running_share": 0.2222222222222222
+  },
+  {
+   "cap_min": 6.5,
+   "resolved_final_before": 3,
+   "resolved_final_unknown": 0,
+   "running_share": 0.1111111111111111
+  },
+  {
+   "cap_min": 7.0,
+   "resolved_final_before": 3,
+   "resolved_final_unknown": 0,
+   "running_share": 0.1111111111111111
+  }
+ ],
+ "classes": {
+  "compaction": {
+   "count": 2,
+   "known": 9,
+   "reasons": {},
+   "share": 0.2222222222222222,
+   "unknown": 0
+  },
+  "context_overflow": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "end_error": {
+   "by_class": {
+    "APIConnectionError": 1,
+    "before_agent_loop": 1,
+    "context_overflow": 1
+   },
+   "count": 3,
+   "known": 9,
+   "reasons": {},
+   "share": 0.3333333333333333,
+   "unknown": 0
+  },
+  "end_nudge_exit": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "end_submit": {
+   "count": 2,
+   "known": 9,
+   "reasons": {},
+   "share": 0.2222222222222222,
+   "unknown": 0
+  },
+  "end_time_cap": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "end_tool_cap": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "end_turn_cap": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "malformed_calls": {
+   "count": 2,
+   "known": 9,
+   "reasons": {},
+   "share": 0.2222222222222222,
+   "unknown": 0
+  },
+  "near_miss": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "no_edit": {
+   "count": 3,
+   "known": 9,
+   "reasons": {},
+   "share": 0.3333333333333333,
+   "unknown": 0
+  },
+  "patch_differs": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "resolved": {
+   "count": 3,
+   "known": 9,
+   "reasons": {},
+   "share": 0.3333333333333333,
+   "unknown": 0
+  },
+  "stripped_test_edits": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "truncated_calls": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "wrong_file": {
+   "count": 1,
+   "known": 9,
+   "reasons": {},
+   "share": 0.1111111111111111,
+   "unknown": 0
+  },
+  "zero_model_calls": {
+   "count": 2,
+   "known": 9,
+   "reasons": {},
+   "share": 0.2222222222222222,
+   "unknown": 0
+  }
+ },
+ "health": {
+  "checks": {
+   "harness_error": {
+    "count": 2,
+    "note": "the session ended in an error that the request did not cause (request-side errors are listed in the note and do not fail the check); request-side: fx_overflow (context_overflow)",
+    "status": "failed",
+    "tasks": [
+     "fx_zero",
+     "fx_setup"
+    ]
+   },
+   "llm_error": {
+    "count": 1,
+    "note": "the session ended on a model call that failed at the server or transport level; the eval.py tap logs successful calls only (eval.py:307-312) and the harness retries up to 5 times (retry_plugin.py:35), so a failure that a retry recovered leaves no trace; request-side: fx_overflow (context_overflow)",
+    "status": "failed",
+    "tasks": [
+     "fx_zero"
+    ]
+   },
+   "missing_tasks": {
+    "count": 0,
+    "note": "a task id in run_cfg.task_ids has no result row",
+    "status": "ok",
+    "tasks": []
+   },
+   "no_model_call": {
+    "count": 2,
+    "note": "the task made no model call or its agent loop never started",
+    "status": "failed",
+    "tasks": [
+     "fx_zero",
+     "fx_setup"
+    ]
+   },
+   "record_error": {
+    "count": 0,
+    "note": "eval.py failed to record the task (run_meta.json record_error)",
+    "status": "ok",
+    "tasks": []
+   },
+   "run_complete": {
+    "count": 0,
+    "note": "run_meta.json exists; eval.py writes it only when the run ends (eval.py:588)",
+    "status": "ok",
+    "tasks": []
+   },
+   "server_start": {
+    "count": 0,
+    "note": "run_meta.json records vllm_startup_s (eval.py:517)",
+    "status": "ok",
+    "tasks": []
+   },
+   "verification_error": {
+    "count": 0,
+    "note": "verification could not run: the result error is one of the harness setup errors; a test_patch that failed to apply counts only when the task has no agent patch",
+    "status": "ok",
+    "tasks": []
+   }
+  },
+  "reasons": [
+   "harness_error: fx_zero, fx_setup",
+   "no_model_call: fx_zero, fx_setup",
+   "llm_error: fx_zero"
+  ],
+  "verdict": "unhealthy"
+ },
+ "run": {
+  "budgets": {
+   "max_time_minutes": 7.0,
+   "max_tool_calls": 30,
+   "max_turns": 60,
+   "timeout_seconds": 120
+  },
+  "budgets_source": "run_meta.json",
+  "call_attribution": "window",
+  "context_agrees": 129,
+  "context_checked": 129,
+  "label": "fx-run",
+  "max_output_tokens": null,
+  "model": "gemma-4-31b-it-qat-w4a16-ct",
+  "pre_vllm_s": 95.0,
+  "pre_vllm_source": "run_meta.json",
+  "recording": {
+   "agent_hook": true,
+   "llm_tap": true,
+   "strip_hook": true
+  },
+  "resolved": 3,
+  "run_meta": true,
+  "tasks": 9,
+  "thinking_budget": null,
+  "traces": 8
+ },
+ "sources": {
+  "agent_s": "eval.py run_meta per_task.agent_s (the harness agent timer); for older runs derived from the trace: max(time cap, last event) when the result says the session timed out, else task prompt to last event, a lower bound when the session end is unknown or an error; agent_s_max is duration_s minus the setup before the task prompt, an upper bound that also holds verification",
+  "compaction": "eval.py llm_calls.json kind (tap); for older runs the one-message calls of llm_calls.json matched to tasks by prompt size (concurrency 1), else prompt drops in the trace (a lower bound)",
+  "completion_tokens_by_third": "harness: the trace, mean completion tokens per model step in each third of the steps",
+  "context_overflow": "the session-end error, so as complete as end",
+  "end": "eval.py run_meta per_task.agent_error and patch_submitted; for older runs the result error and the trace, unknown when the harness dropped the agent error",
+  "failed_commands and its kinds": "harness: the trace, run_command calls answered with an error, by the response text; python_syntax is a syntax error in a python -c or heredoc snippet",
+  "first_edit_call": "harness: the trace, the 1-based index among counted tool calls (all but submit_patch and get_status, and those the harness refuses before the budget gate: unknown tools, missing arguments, budget errors) of the first successful edit_file or write_file on a source path",
+  "first_edit_s, patch_final_s, patch_differs, malformed_calls": "harness: the trace",
+  "long_step_s, model_s, compaction_s": "eval.py llm_calls.json latency_s, per task by the tap or, for older runs, by prompt-size matching; model_s holds the summarizer calls, long_step_s matches each step to its call by prompt size",
+  "long_steps, long_steps_then_edit": "harness: the trace, model steps whose completion tokens reach the submission configs/sampling.yaml thinking_budget minus 2%",
+  "no_edit, zero_model_calls": "harness: task_results.jsonl",
+  "repeated_calls, failed_edit_repeats, scratch_write_failures, submit_calls": "harness: the trace",
+  "resolved": "harness: task_results.jsonl",
+  "stripped_test_edits": "eval.py run_meta per_task.stripped_paths",
+  "test_runs, test_runs_after_last_edit, test_runs_whole_file, test_runs_cut": "harness: the trace, run_command calls whose command runs pytest",
+  "tool_calls, model_calls": "harness: task_results.jsonl tool_calls and total_llm_calls",
+  "tool_errors, undeclared_args": "harness: the trace",
+  "tool_s": "harness: the trace, call to response timestamps with overlapping calls merged",
+  "truncated_calls": "eval.py llm_calls.json finish_reason (tap); for older runs the trace: responses whose completion_tokens reach the submission max_output_tokens, plus the harness length nudges (trace_nudges, a lower bound, when the limit is unknown)",
+  "wrong_file, near_miss": "harness: patches/<id>.patch against the gold patch in --tasks"
+ },
+ "speed": {
+  "calls": 126,
+  "compaction_calls": 3,
+  "concurrency": 1,
+  "latency_s_median": 1.8,
+  "note": null,
+  "output_tokens_per_s_mean": 68.31,
+  "output_tokens_per_s_median": 66.67,
+  "output_tokens_per_s_total": 78.92,
+  "prompt_tokens_median": 9024.5,
+  "skipped": 0
+ },
+ "tasks": [
+  {
+   "agent_s": 66.0,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 5.0,
+   "compactions": 1,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    610.0,
+    120.0,
+    120.0
+   ],
+   "context_overflow": false,
+   "duration_s": 106.0,
+   "edit_file_calls": 1,
+   "end": "submit",
+   "error_class": null,
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": 3,
+   "first_edit_s": 21.0,
+   "id": "fx_submit",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 7,
+   "model_s": 24.1,
+   "near_miss": false,
+   "no_edit": false,
+   "null_reasons": {
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output"
+   },
+   "patch_differs": false,
+   "patch_final_s": 60.0,
+   "repeated_calls": 0,
+   "resolved": true,
+   "scratch_write_failures": 1,
+   "stripped_paths": [],
+   "submit_calls": 1,
+   "test_runs": 1,
+   "test_runs_after_last_edit": 1,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 1,
+   "tool_calls": 5,
+   "tool_errors": {
+    "write_file": {
+     "FileWriteError: Path traversal detected": 1
+    }
+   },
+   "tool_s": 10.5,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 1,
+   "undeclared_args": {
+    "read_file: start_line\"": 1
+   },
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": 420.6,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 10.0,
+   "compactions": 2,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    120.0,
+    1445.3333333333333,
+    120.0
+   ],
+   "context_overflow": false,
+   "duration_s": 455.6,
+   "edit_file_calls": 5,
+   "end": "time_cap",
+   "error_class": null,
+   "failed_commands": 1,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 1,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 1,
+   "first_edit_call": 4,
+   "first_edit_s": 51.0,
+   "id": "fx_timecap",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 2,
+    "no_match": 1,
+    "other": 0
+   },
+   "malformed_edit_calls": 3,
+   "model_calls": 10,
+   "model_s": 54.5,
+   "near_miss": true,
+   "no_edit": false,
+   "null_reasons": {
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output"
+   },
+   "patch_differs": true,
+   "patch_final_s": 201.0,
+   "repeated_calls": 1,
+   "resolved": false,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 1,
+   "test_runs": 3,
+   "test_runs_after_last_edit": 2,
+   "test_runs_cut": 1,
+   "test_runs_whole_file": 3,
+   "tool_calls": 8,
+   "tool_errors": {
+    "edit_file": {
+     "FileEditError: Failed to replace": 1,
+     "FileEditError: Target string occurs N times in pkg/core.py": 2
+    },
+    "run_command": {
+     "CommandError": 1
+    }
+   },
+   "tool_s": 66.0,
+   "truncated_calls": 1,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": 150.0,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    120.0,
+    120.0,
+    120.0
+   ],
+   "context_overflow": false,
+   "duration_s": 188.0,
+   "edit_file_calls": 3,
+   "end": "tool_cap",
+   "error_class": null,
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": 2,
+   "first_edit_s": 41.0,
+   "id": "fx_toolcap",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 1,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 1,
+   "model_calls": 34,
+   "model_s": 61.2,
+   "near_miss": false,
+   "no_edit": false,
+   "null_reasons": {
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output"
+   },
+   "patch_differs": false,
+   "patch_final_s": 41.0,
+   "repeated_calls": 0,
+   "resolved": false,
+   "scratch_write_failures": 0,
+   "stripped_paths": [
+    "tests/test_util.py"
+   ],
+   "submit_calls": 0,
+   "test_runs": 0,
+   "test_runs_after_last_edit": 0,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 0,
+   "tool_calls": 30,
+   "tool_errors": {
+    "edit_file": {
+     "BudgetExceeded": 1,
+     "missing argument": 1
+    },
+    "search_code": {
+     "ValueError: Tool 'search_code' not found": 1
+    }
+   },
+   "tool_s": 32.2,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 1,
+   "wrong_file": true,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": 200.0,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    120.0,
+    120.0,
+    120.0
+   ],
+   "context_overflow": false,
+   "duration_s": 210.0,
+   "edit_file_calls": 0,
+   "end": "turn_cap",
+   "error_class": null,
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": null,
+   "first_edit_s": null,
+   "id": "fx_turncap",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 60,
+   "model_s": 108.0,
+   "near_miss": false,
+   "no_edit": true,
+   "null_reasons": {
+    "first_edit_call": "no successful edit_file, write_file or scripted edit on a source path",
+    "first_edit_s": "no successful edit_file, write_file or scripted edit on a source path",
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output",
+    "patch_final_s": "no graded patch",
+    "test_runs_after_last_edit": "no successful edit_file, write_file or scripted edit on a source path"
+   },
+   "patch_differs": false,
+   "patch_final_s": null,
+   "repeated_calls": 0,
+   "resolved": false,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 0,
+   "test_runs": 0,
+   "test_runs_after_last_edit": null,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 0,
+   "tool_calls": 20,
+   "tool_errors": {},
+   "tool_s": 30.0,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": 298.0,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    120.0,
+    120.0,
+    120.0
+   ],
+   "context_overflow": false,
+   "duration_s": 335.0,
+   "edit_file_calls": 2,
+   "end": "nudge_exit",
+   "error_class": null,
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": 2,
+   "first_edit_s": 31.0,
+   "id": "fx_nudge",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 8,
+   "model_s": 14.4,
+   "near_miss": false,
+   "no_edit": false,
+   "null_reasons": {
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output"
+   },
+   "patch_differs": false,
+   "patch_final_s": 290.0,
+   "repeated_calls": 0,
+   "resolved": true,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 0,
+   "test_runs": 0,
+   "test_runs_after_last_edit": 0,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 0,
+   "tool_calls": 3,
+   "tool_errors": {},
+   "tool_s": 3.0,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": 90.0,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    120.0,
+    120.0,
+    120.0
+   ],
+   "context_overflow": true,
+   "duration_s": 126.0,
+   "edit_file_calls": 1,
+   "end": "error",
+   "error_class": "context_overflow",
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": 1,
+   "first_edit_s": 6.0,
+   "id": "fx_overflow",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 3,
+   "model_s": 5.4,
+   "near_miss": false,
+   "no_edit": false,
+   "null_reasons": {
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output"
+   },
+   "patch_differs": false,
+   "patch_final_s": 6.0,
+   "repeated_calls": 0,
+   "resolved": false,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 0,
+   "test_runs": 1,
+   "test_runs_after_last_edit": 1,
+   "test_runs_cut": 1,
+   "test_runs_whole_file": 0,
+   "tool_calls": 3,
+   "tool_errors": {},
+   "tool_s": 22.0,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": 0.5,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": null,
+   "context_overflow": false,
+   "duration_s": 10.5,
+   "edit_file_calls": 0,
+   "end": "error",
+   "error_class": "APIConnectionError",
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": null,
+   "first_edit_s": null,
+   "id": "fx_zero",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 0,
+   "model_s": 0,
+   "near_miss": false,
+   "no_edit": true,
+   "null_reasons": {
+    "completion_tokens_by_third": "fewer than three model steps",
+    "first_edit_call": "no successful edit_file, write_file or scripted edit on a source path",
+    "first_edit_s": "no successful edit_file, write_file or scripted edit on a source path",
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output",
+    "patch_final_s": "no graded patch",
+    "test_runs_after_last_edit": "no successful edit_file, write_file or scripted edit on a source path"
+   },
+   "patch_differs": false,
+   "patch_final_s": null,
+   "repeated_calls": 0,
+   "resolved": false,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 0,
+   "test_runs": 0,
+   "test_runs_after_last_edit": null,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 0,
+   "tool_calls": 0,
+   "tool_errors": {},
+   "tool_s": 0.0,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": true
+  },
+  {
+   "agent_s": 361.0,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": true,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": [
+    1030.0,
+    120.0,
+    120.0
+   ],
+   "context_overflow": false,
+   "duration_s": 402.0,
+   "edit_file_calls": 1,
+   "end": "submit",
+   "error_class": null,
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": 1,
+   "first_edit_s": 101.0,
+   "id": "fx_late",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 4,
+   "model_s": 13.3,
+   "near_miss": false,
+   "no_edit": false,
+   "null_reasons": {
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output"
+   },
+   "patch_differs": false,
+   "patch_final_s": 350.0,
+   "repeated_calls": 0,
+   "resolved": true,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 1,
+   "test_runs": 1,
+   "test_runs_after_last_edit": 1,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 0,
+   "tool_calls": 2,
+   "tool_errors": {},
+   "tool_s": 42.0,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": false
+  },
+  {
+   "agent_s": null,
+   "agent_s_lower_bound": false,
+   "agent_s_max": null,
+   "agent_s_source": "harness",
+   "agent_started": false,
+   "compaction_s": 0,
+   "compactions": 0,
+   "compactions_source": "tap",
+   "completion_tokens_by_third": null,
+   "context_overflow": false,
+   "duration_s": 12.0,
+   "edit_file_calls": 0,
+   "end": "error",
+   "error_class": "before_agent_loop",
+   "failed_commands": 0,
+   "failed_commands_no_output": 0,
+   "failed_commands_other": 0,
+   "failed_commands_python_error": 0,
+   "failed_commands_python_syntax": 0,
+   "failed_commands_refused": 0,
+   "failed_commands_shell_error": 0,
+   "failed_commands_timeout": 0,
+   "failed_edit_repeats": 0,
+   "first_edit_call": null,
+   "first_edit_s": null,
+   "id": "fx_setup",
+   "long_step_s": null,
+   "long_steps": null,
+   "long_steps_then_edit": null,
+   "malformed_by_kind": {
+    "missing_argument": 0,
+    "multiple_matches": 0,
+    "no_match": 0,
+    "other": 0
+   },
+   "malformed_edit_calls": 0,
+   "model_calls": 0,
+   "model_s": 0,
+   "near_miss": false,
+   "no_edit": true,
+   "null_reasons": {
+    "agent_s": "agent loop never started",
+    "completion_tokens_by_third": "fewer than three model steps",
+    "first_edit_call": "agent loop never started",
+    "first_edit_s": "agent loop never started",
+    "long_step_s": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps": "thinking_budget unknown: no submission directory in the run output",
+    "long_steps_then_edit": "thinking_budget unknown: no submission directory in the run output",
+    "patch_final_s": "no graded patch",
+    "test_runs_after_last_edit": "agent loop never started"
+   },
+   "patch_differs": false,
+   "patch_final_s": null,
+   "repeated_calls": 0,
+   "resolved": false,
+   "scratch_write_failures": 0,
+   "stripped_paths": [],
+   "submit_calls": 0,
+   "test_runs": 0,
+   "test_runs_after_last_edit": null,
+   "test_runs_cut": 0,
+   "test_runs_whole_file": 0,
+   "tool_calls": 0,
+   "tool_errors": {},
+   "tool_s": 0.0,
+   "truncated_calls": 0,
+   "truncated_source": "tap",
+   "undeclared_arg_calls": 0,
+   "undeclared_args": {},
+   "unknown_tool_calls": 0,
+   "wrong_file": false,
+   "zero_model_calls": true
+  }
+ ],
+ "totals": {
+  "compaction_events": 3,
+  "compaction_sources": {
+   "tap": 9
+  },
+  "edit_file_calls": 13,
+  "malformed_by_kind": {
+   "missing_argument": 1,
+   "multiple_matches": 2,
+   "no_match": 1,
+   "other": 0
+  },
+  "malformed_edit_calls": 4,
+  "tool_errors": {
+   "edit_file": {
+    "BudgetExceeded": 1,
+    "FileEditError: Failed to replace": 1,
+    "FileEditError: Target string occurs N times in pkg/core.py": 2,
+    "missing argument": 1
+   },
+   "run_command": {
+    "CommandError": 1
+   },
+   "search_code": {
+    "ValueError: Tool 'search_code' not found": 1
+   },
+   "write_file": {
+    "FileWriteError: Path traversal detected": 1
+   }
+  },
+  "truncated_calls": 1,
+  "truncated_sources": {
+   "tap": 9
+  },
+  "undeclared_arg_calls": 1,
+  "unknown_tool_calls": 1
+ }
+}
