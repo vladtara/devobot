@@ -36,3 +36,4 @@ Public scores, one row per scored run. One submission per day is allowed (`max_d
 | Sent (UTC) | Ref | Config | Public score | Note |
 |---|---|---|---|---|
 | 2026-11-10 13:47 | 58203007 | E4B v0 (`submission-e4b/`): single agent, six tools, 30 calls, 4.25 min cap | 0.03 | Finished before 21:03 UTC, at most 7.3 hours after it was sent. |
+| 2026-11-11 00:04 | 58218140 | 31B v0 (`submission/`): single agent, six tools, 30 calls, 4.5 min cap | pending | Dev: 14 of 40 on dev40, 5 of 16 on holdout16a. Time gate: 9.19 h projected. |
