@@ -1329,6 +1329,37 @@ def health_line(health: dict) -> str:
     return 'Health: healthy' + (f' ({unknown} check{"" if unknown == 1 else "s"} unknown)' if unknown else '')
 
 
+def run_speed(calls, concurrency: int) -> dict:
+    """Generation speed over the agent calls of llm_calls.json: completion_tokens (eval.py:282) over latency_s.
+
+    A call with no latency or token count, or with zero of either, has no rate and is counted in skipped.
+    Whether completion_tokens includes thinking tokens is not verified from the installed source (the serving
+    stack's usage is passed through unchanged); the largest call in a run with a 2,048 thinking budget has 2,262
+    completion tokens, which suggests it does.
+    """
+    out = dict.fromkeys(('output_tokens_per_s_median', 'output_tokens_per_s_mean', 'output_tokens_per_s_total',
+                         'latency_s_median', 'prompt_tokens_median'))
+    agent = [c for c in calls if isinstance(c, dict) and c.get('kind') != 'compaction'] if isinstance(calls, list) else []
+    used = [c for c in agent if c.get('latency_s') and c.get('completion_tokens')]
+    # Older runs have no kind field, so compaction calls cannot be told apart there.
+    no_kind = bool(agent) and not any('kind' in c for c in agent)
+    compaction = None if no_kind else len(calls) - len(agent) if isinstance(calls, list) else 0
+    out.update(concurrency=concurrency, calls=len(used), skipped=len(agent) - len(used),
+               compaction_calls=compaction, note='kind missing, compaction calls not excluded' if no_kind else None)
+    if not used:
+        out['note'] = 'llm_calls.json missing' if not isinstance(calls, list) else 'no call with a latency and tokens'
+        return out
+    rates = [c['completion_tokens'] / c['latency_s'] for c in used]
+    prompts = [c['prompt_tokens'] for c in used if c.get('prompt_tokens') is not None]
+    out.update(output_tokens_per_s_median=round(statistics.median(rates), 2),
+               output_tokens_per_s_mean=round(statistics.fmean(rates), 2),
+               output_tokens_per_s_total=round(sum(c['completion_tokens'] for c in used)
+                                               / sum(c['latency_s'] for c in used), 2),
+               latency_s_median=round(statistics.median(c['latency_s'] for c in used), 2),
+               prompt_tokens_median=statistics.median(prompts) if prompts else None)
+    return out
+
+
 def build_report(run_dir: Path, tasks_path: Path | None, caps: list[float]) -> dict:
     results = locate(run_dir)
     if results is None:
@@ -1386,6 +1417,7 @@ def build_report(run_dir: Path, tasks_path: Path | None, caps: list[float]) -> d
                 'call_attribution': method, **attribution,
                 'tasks_file': str(tasks_path) if gold is not None else None},
         'health': run_health(meta, rows, tasks, recording),
+        'speed': run_speed(calls, concurrency),
         'tasks': tasks,
         'classes': classes(tasks),
         'totals': totals(tasks),
@@ -1464,10 +1496,18 @@ def fmt(value, digits: int = 1) -> str:
     return str(value)
 
 
+def speed_line(speed: dict) -> str:
+    where = f'concurrency {speed["concurrency"]}'
+    if speed['output_tokens_per_s_median'] is None:
+        return f'Speed: not available ({speed["note"]}), {where}'
+    return (f'Speed: {fmt(speed["output_tokens_per_s_median"])} output tokens per second '
+            f'(median over {speed["calls"]} calls; {fmt(speed["output_tokens_per_s_total"])} by totals), {where}')
+
+
 def render_md(rep: dict) -> str:
     run, cls = rep['run'], rep['classes']
     lines = [f'# Run report: {run["label"]}', '',
-             health_line(rep['health']), '',
+             health_line(rep['health']), speed_line(rep['speed']), '',
              f'Model {run["model"] or "unknown"}; {run["tasks"]} tasks, {run["resolved"]} resolved. '
              f'Results: `{run["results_dir"]}`.',
              f'Budgets: {run["budgets"]} ({run["budgets_source"] or "not found"}). '
@@ -1619,7 +1659,14 @@ def compare_reports(rep: dict, ref: dict) -> dict:
         warnings.append(f'the runs were taken at different time caps ({taken}), so time-cap ends and agent seconds '
                         'are not comparable')
     healths = {'reference': ref['health'], 'this': rep['health']}
-    return {'this': rep['run']['label'], 'reference': ref['run']['label'], 'shared': len(shared),
+    medians = {'reference': ref['speed']['output_tokens_per_s_median'], 'this': rep['speed']['output_tokens_per_s_median']}
+    totals = {'reference': ref['speed']['output_tokens_per_s_total'], 'this': rep['speed']['output_tokens_per_s_total']}
+    speed = {**medians, 'reference_total': totals['reference'], 'this_total': totals['this'],
+             'reference_concurrency': ref['speed']['concurrency'],
+             'this_concurrency': rep['speed']['concurrency'],
+             'concurrency_differs': ref['speed']['concurrency'] != rep['speed']['concurrency'],
+             'slowdown': None if None in totals.values() else round(totals['reference'] / totals['this'], 2)}
+    return {'speed': speed, 'this': rep['run']['label'], 'reference': ref['run']['label'], 'shared': len(shared),
             'shared_tasks': len(shared),
             'valid': bool(shared) and all(h['verdict'] == 'healthy' for h in healths.values()), 'health': healths,
             'only_this': [i for i in mine if i not in theirs], 'only_reference': [i for i in theirs if i not in mine],
@@ -1632,6 +1679,17 @@ def compare_reports(rep: dict, ref: dict) -> dict:
 
 def names(ids: list[str]) -> str:
     return ', '.join(ids) if ids else 'none'
+
+
+def compare_speed_lines(speed: dict) -> list[str]:
+    lines = [f'Speed: reference {fmt(speed["reference_total"])} output tokens per second, this run '
+             f'{fmt(speed["this_total"])}, '
+             f'slowdown {fmt(speed["slowdown"], 2)}.']
+    if speed['concurrency_differs']:
+        lines.append(f'The runs differ in concurrency (reference {speed["reference_concurrency"]}, this run '
+                     f'{speed["this_concurrency"]}), so resolved counts at the same time cap are not comparable '
+                     'until the time cap is scaled by the slowdown.')
+    return lines
 
 
 def render_compare(cmp: dict) -> str:
@@ -1648,6 +1706,7 @@ def render_compare(cmp: dict) -> str:
              f'this run {budgets["this"]["budgets"]} ({budgets["this"]["source"] or "not found"}).',
              f'Model-call attribution: reference {calls["reference"] or "none"}; this run {calls["this"] or "none"}.',
              *(f'warning: {w}' for w in cmp['warnings']),
+             *compare_speed_lines(cmp['speed']),
              'A metric uses the shared tasks that both runs know, shown as n. Counts are summed and seconds are '
              'averaged per task. This comparison makes no claim about significance.', '',
              '| metric | n | reference | this run | difference |', '|---|---|---|---|---|']

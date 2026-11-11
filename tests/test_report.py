@@ -1287,3 +1287,110 @@ def test_compare_without_shared_tasks_is_not_valid(tmp_path):
 def test_partial_overlap_stays_valid(tmp_path):
     cmp, text = compare_pair(tmp_path, sick=False)
     assert cmp['shared_tasks'] == 7 and cmp['valid'] is True and text.startswith('# Comparison')
+
+
+def call(latency, completion, prompt=1000, kind='agent') -> dict:
+    return {'latency_s': latency, 'completion_tokens': completion, 'prompt_tokens': prompt, 'kind': kind}
+
+
+def write_calls(run: Path, calls: list | None) -> None:
+    path = run / 'output' / 'results' / 'llm_calls.json'
+    if calls is None:
+        path.unlink()
+    else:
+        path.write_text(json.dumps(calls))
+
+
+SPEED_CALLS = [call(2.0, 100, 1000), call(4.0, 100, 2000), call(5.0, 100, 3000), call(0.0, 50), call(3.0, 0),
+               call(2.0, 400, 9000, kind='compaction')]
+
+
+def test_speed_over_literal_calls(tmp_path):
+    run = copy_run(tmp_path)
+    write_calls(run, SPEED_CALLS)
+    speed = report.build_report(run, TASKS, CAPS)['speed']
+    # rates are 50, 25 and 20 tokens per second; the zero-latency and zero-token calls and the compaction call are out
+    assert speed['concurrency'] == 1 and speed['calls'] == 3 and speed['skipped'] == 2
+    assert speed['compaction_calls'] == 1 and speed['note'] is None
+    assert speed['output_tokens_per_s_median'] == 25.0 and speed['output_tokens_per_s_mean'] == pytest.approx(31.67)
+    # 300 tokens over 2 + 4 + 5 seconds
+    assert speed['output_tokens_per_s_total'] == 27.27
+    assert speed['latency_s_median'] == 4.0 and speed['prompt_tokens_median'] == 2000
+
+
+@pytest.mark.parametrize('calls', [None, []])
+def test_speed_without_usable_calls_is_null_with_a_note(tmp_path, calls):
+    run = copy_run(tmp_path)
+    write_calls(run, calls)
+    speed = report.build_report(run, TASKS, CAPS)['speed']
+    numbers = ('output_tokens_per_s_median', 'output_tokens_per_s_mean', 'output_tokens_per_s_total',
+               'latency_s_median', 'prompt_tokens_median')
+    assert all(speed[k] is None for k in numbers) and speed['calls'] == 0 and speed['note']
+    assert 'Speed: not available' in report.render_md(report.build_report(run, TASKS, CAPS))
+
+
+def test_speed_line_in_report_md(tmp_path):
+    run = copy_run(tmp_path)
+    write_calls(run, SPEED_CALLS)
+    text = report.render_md(report.build_report(run, TASKS, CAPS))
+    lines = text.splitlines()
+    health = next(i for i, line in enumerate(lines) if line.startswith('Health:'))
+    assert lines[health + 1] == ('Speed: 25.0 output tokens per second (median over 3 calls; 27.3 by totals), '
+                                 'concurrency 1')
+
+
+def test_speed_line_carries_the_real_concurrency(tmp_path):
+    run = copy_run(tmp_path)
+    write_calls(run, SPEED_CALLS)
+    meta = json.loads((run / 'output' / 'results' / 'run_meta.json').read_text())
+    edit_meta(run, run_cfg={**meta['run_cfg'], 'concurrency': 3})
+    text = report.render_md(report.build_report(run, TASKS, CAPS))
+    assert 'calls; 27.3 by totals), concurrency 3' in text
+
+
+def test_speed_without_kind_field_cannot_exclude_compaction(tmp_path):
+    run = copy_run(tmp_path)
+    write_calls(run, [{k: v for k, v in c.items() if k != 'kind'} for c in SPEED_CALLS])
+    speed = report.build_report(run, TASKS, CAPS)['speed']
+    assert speed['compaction_calls'] is None and 'kind' in speed['note']
+    assert speed['calls'] == 4 and speed['output_tokens_per_s_median'] == 37.5
+
+
+@pytest.fixture
+def speed_pair(tmp_path):
+    ref, this = copy_run(tmp_path / 'ref'), copy_run(tmp_path / 'this')
+    write_calls(ref, [call(2.0, 100), call(4.0, 100), call(5.0, 100)])
+    write_calls(this, [call(10.0, 100), call(20.0, 100), call(40.0, 100)])
+    return ref, this
+
+
+def speed_compare(ref: Path, this: Path) -> tuple[dict, str]:
+    cmp = report.compare_reports(report.build_report(this, TASKS, CAPS), report.build_report(ref, TASKS, CAPS))
+    return cmp['speed'], report.render_compare(cmp)
+
+
+def test_compare_slowdown(speed_pair):
+    speed, text = speed_compare(*speed_pair)
+    # medians are 25 and 5 tokens per second; totals are 300 over 11 seconds and 300 over 70 seconds
+    assert speed['reference'] == 25.0 and speed['this'] == 5.0
+    assert speed['reference_total'] == 27.27 and speed['this_total'] == 4.29
+    assert speed['slowdown'] == 6.36
+    assert 'Speed: reference 27.3 output tokens per second, this run 4.3, slowdown 6.36' in text
+    assert 'not comparable' not in text
+
+
+def test_compare_slowdown_is_null_when_a_run_has_no_calls(speed_pair):
+    ref, this = speed_pair
+    write_calls(this, None)
+    speed, text = speed_compare(ref, this)
+    assert speed['this'] is None and speed['slowdown'] is None and 'slowdown null' in text
+
+
+def test_compare_warns_only_when_concurrency_differs(speed_pair):
+    ref, this = speed_pair
+    assert speed_compare(ref, this)[0]['concurrency_differs'] is False
+    meta = json.loads((this / 'output' / 'results' / 'run_meta.json').read_text())
+    edit_meta(this, run_cfg={**meta['run_cfg'], 'concurrency': 3})
+    speed, text = speed_compare(ref, this)
+    assert speed['concurrency_differs'] is True and speed['this_concurrency'] == 3
+    assert 'not comparable until the time cap is scaled by the slowdown' in text
