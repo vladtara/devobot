@@ -38,6 +38,21 @@ Task sets: `smoke6` is `data/dev_smoke6.txt` (six rich tasks). `dev40` is `data/
 - Time. v0's run took at most 10.95 hours, against 7.7 expected from dev timing: per task about 325 s on the scorer against 226 s on our kernel, a factor of 1.43 if the entry did not wait in a queue. The time gate's hidden factor of 1.10 was too low; from here it is 1.43 until a run shows otherwise. With that factor the gate allows v3 at most 3.75 minutes (projection 10.63 h); v0 itself would have been refused at 4.5.
 - So on the scorer the 12-hour budget leaves roughly 260 s of agent time per task on average. Time spent on rejected calls, repeats and thoughts cut at the budget is paid for in solved tasks.
 
+## What the dev runs say once time is counted the scorer's way
+
+Replay of the two 40-task runs: a resolved task counts within a budget if its last source edit was done by then (kernel seconds; optimistic for a session cut right after its edit).
+
+| Kernel budget, s | 100 | 120 | 140 | 160 | 180 | 200 | 225 | 255 | 270 | 300 | 330 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| v3 (22 resolved at 7 min) | 11 | 13 | 13 | 13 | 14 | 14 | 16 | 17 | 18 | 20 | 22 |
+| v0 (14 resolved at 8 min) | 7 | 9 | 12 | 14 | 14 | 14 | 14 | 14 | 14 | 14 | 14 |
+
+A scorer cap of C minutes at a slowdown k leaves 60 C / k kernel seconds per session. At k = 1.6 a 4.5-minute cap is 169 s: v3 14, v0 14. At k = 2.0 it is 135 s: v3 13, v0 11. At k = 1.3 it is 208 s: v3 15, v0 14.
+
+- v3's lead on dev40 (22 against 14) sits in tasks whose last edit comes after 200 kernel seconds. Inside the scorer's budget at caps up to 4.5 minutes it is worth 0 to 3 of 40 tasks.
+- v0 solves what it solves fast: all 14 by 151 s. v3 is faster on the easiest tasks (11 against 7 by 100 s) and slower on the rest.
+- So the cap, and what ends a session before it, decide more than the prompt changes do. The public family runs an 8-minute cap with 28 calls and averages 10 of 58; its sessions end early often enough to fit 12 hours.
+
 ## Leaderboard runs
 
 Public scores, one row per scored run. One submission per day is allowed (`max_daily_submissions` 1). Repeats of one config are pooled by their mean (ADR-010).
