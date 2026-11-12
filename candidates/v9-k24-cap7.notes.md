@@ -26,3 +26,13 @@ One session on `data/dev_mech12.txt` (12 dev tasks, one sample each) with `v3-k2
 If 1 fails the model ignores the sentence and the candidate is dropped.
 
 If the counters hold and the last rule does not apply, the change goes into the next 40-task run. dev_mech12 is a dev set; no held-out task is read for this. The wording is checked against dev traces and repository snapshots before the run (`.docs/log/traces/2026-11-12-candidate-wording-review.md`).
+
+## Amended 2026-11-12, before any run: read on the tasks v3 fails
+
+The reading above (12 easy tasks, compliance only) cannot show whether the sentence helps: the base resolves 11 of those 12. The candidate is the only one in the queue aimed at solving more tasks and not at time, so it is run where a gain can show.
+
+- Tasks: `data/dev_fail18.txt`, the 18 tasks the 40-call v3 run did not resolve (11 of them with an issue that gives only a title, a link or a template).
+- Base: the same 18 tasks inside run 1 of 11-14 (the base config on dev40). A task that failed once passes in another run now and then, so the base count on these 18 is not zero; run 1 measures it. The v9 arm runs as the second entry of run 1's kernel session, so both arms have the same machine.
+- Rules as the tool applies them: `candidates/v9-k24-cap7.rules.json`. In: at least 4 more of the 18 sessions than in the base arm look at a test file before the first source edit (a search of the tests directory or a read of a test file; running a file or listing names does not count; the 40-call base run has a few such sessions, so the rule is a difference), calls before the first source edit at most 2 higher, sessions without a source edit at most 1 more, and at least 2 more of the 18 resolved than in the base arm.
+- A difference of two on 18 tasks is weak evidence. It decides only whether the sentence goes into run 3 (state page), where it is read again on 40 tasks; it does not decide an entry.
+- The frame is the turn cap fixed on 11-13 (state page), like every other arm; the prompt is unchanged.
