@@ -195,8 +195,88 @@ def test_end_and_stale_counters_count_sessions():
     out = counters.run_counters(rows, None)
     assert out['turn_cap_sessions'] == 2 and out['time_cap_sessions'] == 1 and out['stale_submits'] == 2
     names = list(counters.COUNTERS)
-    assert names[names.index('no_submit') + 1:names.index('no_submit') + 4] == [
-        'turn_cap_sessions', 'time_cap_sessions', 'stale_submits']
+    assert names[names.index('no_submit') + 1:names.index('no_submit') + 5] == [
+        'turn_cap_sessions', 'time_cap_sessions', 'stale_submits', 'test_look_sessions']
+    assert out['test_look_sessions'] == 0
+    assert counters.run_counters(sessions_of({'test_look': True}, {}, {'test_look': True}), None)[
+        'test_look_sessions'] == 2
+
+
+def read_test(issue, ret, path='tests/test_x.py'):
+    return call('read_file', {'filepath': path}, issue, ret)
+
+
+def test_test_look_for_a_test_file_read_before_the_first_source_edit():
+    assert values([read_test(1, 2), edit(5, 6)])['test_look'] is True
+    assert values([read(1, 2), edit(5, 6), read_test(10, 11)])['test_look'] is False
+    assert values([read_test(1, 2), read(3, 4)])['test_look'] is True
+    assert values([read(1, 2), edit(5, 6)])['test_look'] is False
+    assert values([read_test(1, 2, './tests/test_x.py'), edit(5, 6)])['test_look'] is True
+    assert values([read_test(1, 2, '/workspace/pkg/util_test.py'), edit(5, 6)])['test_look'] is True
+    assert values([read_test(1, 2, 'pkg/latest.py'), edit(5, 6)])['test_look'] is False
+
+
+@pytest.mark.parametrize('command, expected', [
+    ("sed -n '1,40p' tests/test_x.py", True),
+    ("git grep -n 'name' tests/", True),
+    ('grep -rn name tests', True),
+    ('cat pkg/test_util.py', True),
+    ('cat src/pkg/tests/helpers.py', True),
+    ('cat ./tests/test_x.py | head', True),
+    ('FOO=1 timeout 30 cat tests/test_x.py', True),
+    ('timeout 30 pytest -q tests/test_x.py | tail -n 30', False),
+    ('ls tests', False),
+    ("find tests -name '*x*'", False),
+    ('cat pkg/latest.py', False),
+    ("git grep -n 'test' pkg/", False),
+    ('grep -n --include=tests x pkg/', False),
+    ('python3 test_scratch.py', False),
+    ('cd pkg && python3.12 tests/test_x.py', False),
+    ('grep -v "tests" out.txt', False),
+    ("git grep -nF 'append_tokens' tests", True),
+    ('grep -r "3104" tests/', True),
+    ('grep -rn tests pkg/', False),
+    ('rg -e tests src/', False),
+    ('rg -e name tests/', True),
+    ("cat > test_repro.py <<'EOF'\nprint(1)\nEOF", False),
+    ('echo x > tests/test_scratch.py', False),
+    ('touch tests/test_x.py', False),
+    ('mkdir -p tests', False),
+    ('rm tests/test_x.py', False),
+    ('cd tests && ls', False),
+    ('echo tests', False),
+    ('wc -l tests/test_a.py', False),
+    ("sed -i 's/a/b/' tests/test_x.py", False),
+    ('sed -n -i 1p tests/test_x.py', False),
+    ('grep -m 5 tests pkg/', False),
+    ('grep -A 3 tests pkg/x.py', False),
+    ("grep -rn --include '*.py' tests pkg", False),
+    ('grep -rn name . --exclude-dir tests', False),
+    ('git -C /workspace grep -n tests pkg/', False),
+    ('grep --regexp=name tests/', True),
+    ('git --no-pager grep -n name tests/', True),
+    ('git -C /workspace grep -n name tests/', True),
+    ("git grep -n -e 'name' -- tests", True),
+    ('grep -rn "name" --include=\'*.py\' tests', True),
+    ("cd /workspace && sed -n '1,60p' tests/test_a.py", True),
+    ('cat tests/test_a.py | head -n 40', True),
+    ('head -n 30 ./tests/test_a.py', True),
+    ('pytest -q tests/test_x.py; cat tests/test_y.py', True),
+    ('python3 tests/test_a.py', False),
+    ('python3 -m pytest tests/test_a.py', False),
+    ('ls tests; cat tests/test_a.py', True),
+    ("find tests -name 'test_a*' | xargs cat", False),
+    ('egrep -n name tests/test_x.py', True),
+])
+def test_test_look_for_a_command_that_names_a_test_path(command, expected):
+    assert values([run(command, 1, 2), edit(5, 6)])['test_look'] is expected
+
+
+def test_test_look_ignores_refused_calls():
+    refused = call('read_file', {'filepath': 'tests/test_x.py'}, 1, 2, BUDGET_REFUSAL)
+    assert values([refused, edit(5, 6)])['test_look'] is False
+    refused_command = call('run_command', {'command': 'cat tests/test_x.py'}, 1, 2, BUDGET_REFUSAL)
+    assert values([refused_command, edit(5, 6)])['test_look'] is False
 
 
 def test_report_values_pass_through_and_none_stays_none():
@@ -216,7 +296,8 @@ def sessions_of(*rows):
     base = {'resolved': False, 'agent_s': None, 'no_edit': False, 'compactions': None, 'failed_edit_attempts': None,
             'failed_edit_attempts_s': None, 'output_tokens': 0, 'thoughts': 0, 'thought_chars': 0, 'counted_calls': 0,
             'edit_call': None, 'edit_s': None, 'submits': 0, 'after_edit_calls': None, 'after_edit_s': None,
-            'verify': None, 'over_limit_s': None, 'end': 'submit', 'stale_submit': False}
+            'verify': None, 'over_limit_s': None, 'end': 'submit', 'stale_submit': False,
+            'test_look': False}
     return [{**base, 'id': f's{i}', **row} for i, row in enumerate(rows)]
 
 
@@ -608,3 +689,26 @@ def test_real_run_end_classes_and_stale_submits_over_all_tasks():
     assert out['stale_submits'] == 0 and out['turn_cap_sessions'] == 0
     # the report's own end classes for this run: 33 submit and 7 time_cap
     assert out['time_cap_sessions'] == 7
+
+
+def test_rule_on_test_look_sessions_with_a_minimum(tmp_path, capsys):
+    rule = write_rules(tmp_path / 'r.json', [{'name': 'looks', 'counter': 'test_look_sessions', 'on': 'value',
+                                              'min': 1}])
+    looking = [{'id': 'a', 'resolved': True, 'agent_s': 50.0, 'calls': [read_test(1, 2), edit(5, 6), submit(7, 8)]}]
+    assert counters.main([str(write_run(tmp_path, 'looks', looking)), '--rules', str(rule)]) == 0
+    assert 'PASS 1, FAIL 0, UNKNOWN 0' in capsys.readouterr().out
+    assert counters.main([str(write_run(tmp_path, 'blind', three_tasks())), '--rules', str(rule)]) == 0
+    assert 'PASS 0, FAIL 1, UNKNOWN 0' in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not (REAL_RUN / 'output').is_dir(), reason='results/ is not in git')
+def test_real_run_test_look_sessions_on_the_two_dev_lists():
+    def looking(name):
+        ids = (REPO / 'data' / name).read_text().split()
+        return {s['id'] for s in counters.load_run(REAL_RUN, ids).sessions if s['test_look']}
+
+    assert looking('dev_mech12.txt') == set()
+    # rich_3471 greps tests/ at its 4th call, 12 calls before its first source edit; rich_3894 opens nothing under a
+    # test path before its first edit (its find tests and pytest calls come after it)
+    fail = looking('dev_fail18.txt')
+    assert fail == {'rich_3471', 'rich_3105'}

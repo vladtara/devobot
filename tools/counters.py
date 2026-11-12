@@ -32,6 +32,11 @@ PAIRED = ('edit_call', 'edit_s', 'after_edit_calls', 'after_edit_s', 'over_limit
 REPORT_FIELDS = ('end', 'resolved', 'agent_s', 'no_edit', 'compactions', 'failed_edit_attempts', 'failed_edit_attempts_s')
 RULE_ON = ('value', 'diff', 'ratio')
 PYTHON = re.compile(r'python[\d.]*')
+GREPS = ('grep', 'egrep', 'fgrep', 'rg')
+GREP_VALUES = ('-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--include', '--exclude',
+               '--exclude-dir')
+READS = ('cat', 'head', 'tail', 'nl', 'less', 'more')
+TEST_FILE = re.compile(r'test_.*\.py|.*_test\.py')
 
 
 class CountersError(ValueError):
@@ -82,6 +87,68 @@ def _runs_check(command: str) -> bool:
     return False
 
 
+def _is_test_path(word: str) -> bool:
+    word = word.removeprefix('./').removeprefix('/workspace/')
+    if word.startswith('-'):
+        return False
+    *folders, name = word.rstrip('/').split('/') if word.rstrip('/') else ['']
+    # A bare tests or tests/ is a directory given to grep, a bare test is more likely a search word.
+    return (any(f in ('tests', 'test') for f in folders) or name == 'tests'
+            or TEST_FILE.fullmatch(name) is not None)
+
+
+def _grep_args(words: list[str]) -> list[str] | None:
+    """The words after the grep of a search command, or None when the segment is not one."""
+    if words[0] in GREPS:
+        return words[1:]
+    if words[0] != 'git':
+        return None
+    i = 1
+    while i < len(words) and (words[i].startswith('-') or words[i] == 'grep'):
+        if words[i] == 'grep':
+            return words[i + 1:]
+        i += 2 if words[i] in ('-C', '-c') else 1
+    return None
+
+
+def _candidates(words: list[str], search: bool) -> list[str]:
+    out, skip = [], False
+    for prev, word in zip([''] + words, words):
+        if skip or prev.endswith('>'):
+            skip = False
+        elif word.startswith('-'):
+            skip = search and word in GREP_VALUES
+        else:
+            out.append(word)
+    if search and not any(w in ('-e', '--regexp', '-f', '--file') or w.startswith(('--regexp=', '--file='))
+                          for w in words):
+        # With no -e or -f option the first word is the pattern, which is text and not a file.
+        out = out[1:]
+    return out
+
+
+def _looks_at_tests(call: dict) -> bool:
+    if call['name'] == 'read_file':
+        return _is_test_path(str(call['args'].get('filepath') or ''))
+    if call['name'] != 'run_command':
+        return False
+    for words in report.shell_segments(str(call['args'].get('command') or '')):
+        words = _words_after_wrappers(words)
+        if not words:
+            continue
+        name = words[0].rsplit('/', 1)[-1]
+        search = _grep_args([name, *words[1:]])
+        if search is not None:
+            candidates = _candidates(search, True)
+        elif name in READS or (name == 'sed' and not any(w.startswith(('-i', '--in-place')) for w in words)):
+            candidates = _candidates(words[1:], False)
+        else:
+            continue
+        if any(map(_is_test_path, candidates)):
+            return True
+    return False
+
+
 def _verify(after: list[dict], source: set[str]) -> str:
     pytest_seen = check_seen = False
     for c in after:
@@ -117,7 +184,8 @@ def session_values(row: dict, events: list[dict], patch_paths: set[str], max_cal
            'counted_calls': len(counted), 'edit_call': None, 'edit_s': None,
            'submits': sum(1 for c in outcomes if c['name'] == 'submit_patch'),
            'after_edit_calls': None, 'after_edit_s': None, 'verify': None, 'over_limit_s': None,
-           'stale_submit': False}
+           'stale_submit': False, 'test_look': False}
+    out['test_look'] = any(_looks_at_tests(c) for c in (counted[:edits[0]] if edits else counted))
     if edits:
         first, last = counted[edits[0]], counted[edits[-1]]
         out['edit_call'] = edits[0]
@@ -164,6 +232,7 @@ def run_counters(sessions: list[dict], tokens_per_s: float | None) -> dict:
         'turn_cap_sessions': sum(s['end'] == 'turn_cap' for s in sessions),
         'time_cap_sessions': sum(s['end'] == 'time_cap' for s in sessions),
         'stale_submits': sum(s['stale_submit'] for s in sessions),
+        'test_look_sessions': sum(s['test_look'] for s in sessions),
         'agent_s': _mean(known('agent_s')), 'output_tokens': _mean([s['output_tokens'] for s in sessions]),
         'thought_chars': sum(s['thought_chars'] for s in sessions) / thoughts if thoughts else None,
         'edit_call': _mean(known('edit_call')), 'edit_s': _mean(known('edit_s')),
