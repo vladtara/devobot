@@ -1,0 +1,44 @@
+{
+  "written": "2026-11-12, before any run of this candidate",
+  "source": "candidates/v11-k24-cap7.notes.md, \"How it is read\"",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v11k24-mech12 --base results/kaggle/31b-v5k24-mech12 --rules candidates/v11-k24-cap7.rules.json",
+  "reading": "The base arm is v5-k24-cap7 in the same kernel session, so seconds are not scaled. The change is in when rules 1 and 2 pass and rules 3a, 3b, 4 and 5 pass. If 3a fails, 768 tokens is the next level.",
+  "rules": [
+    {
+      "name": "1 output tokens per session are at least 12% lower",
+      "counter": "output_tokens",
+      "on": "ratio",
+      "max": 0.88
+    },
+    {
+      "name": "2 session seconds are at least 8% lower",
+      "counter": "agent_s",
+      "on": "ratio",
+      "max": 0.92
+    },
+    {
+      "name": "3a failed edit attempts are at most 5 more",
+      "counter": "failed_edit_attempts",
+      "on": "diff",
+      "max": 5
+    },
+    {
+      "name": "3b sessions without a source edit are at most 1 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 1
+    },
+    {
+      "name": "4 calls before the first source edit are at most 2 higher",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": 2
+    },
+    {
+      "name": "5 resolves at most 1 task fewer",
+      "counter": "resolved",
+      "on": "diff",
+      "min": -1
+    }
+  ]
+}

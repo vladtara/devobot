@@ -34,3 +34,5 @@ Replay of the v3 dev run (`tools/frontier.py results/kaggle/31b-v3-dev40/output`
 5. Then the exact zip on `data/holdout16a.txt` (healthy; the held-out rule on the state page).
 
 Zip for the dev run: `results/candidates/31b-v3-k24-cap7/submission.zip`, sha256 `55973494bd0626df55d3db44cc30e9f7a6bef29654dba42ddeb9bede1464ec51`, built with `pack.zip_submission` because the pack check without timing refuses a 7-minute cap (worst case 15.8 h). It is for measuring, not for entering.
+
+The rules of points 2 and 3 as the tool applies them, with the command, are in `candidates/v3-k24-cap7.rules.json` (written 2026-11-12, before any run). Calls to the first source edit are compared on the tasks where both runs have a source edit.

@@ -30,3 +30,7 @@ One session on `data/dev_mech12.txt` (12 dev tasks, one sample each) with `v3-k2
 If 1 and 2 both fail, the candidate is dropped.
 
 If the counters hold and the last rule does not apply, the change goes into the next 40-task run. dev_mech12 is a dev set; no held-out task is read for this. The wording is checked against dev traces and repository snapshots before the run (`.docs/log/traces/2026-11-12-candidate-wording-review.md`).
+
+## Amended 2026-11-12, before any run
+
+The base arm is the same 12 tasks in the 40-task run of `v3-k24-cap7` (run 1 of 11-14), which is another kernel session; the trimmed budget on the state page took the base arm out of this session. Counts are compared as they are. Seconds are scaled by the ratio of the two sessions' output-token rates (`tools/counters.py --scale-seconds`), because one machine can be faster. The rules as the tool applies them, with the command, are in `candidates/v8-k24-cap7.rules.json`. The change is in when rule 1 or rule 2 passes and rules 4 and 5 pass; rule 3 alone failing means the model ignored the second half of the change.

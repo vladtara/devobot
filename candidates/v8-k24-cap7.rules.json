@@ -1,0 +1,44 @@
+{
+  "written": "2026-11-12, before any run of this candidate",
+  "source": "candidates/v8-k24-cap7.notes.md, \"How it is read\"",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v8k24-mech12 --base results/kaggle/31b-v3k24-dev40 --tasks data/dev_mech12.txt --scale-seconds --rules candidates/v8-k24-cap7.rules.json",
+  "reading": "The base arm is the same 12 tasks in the 40-task run of v3-k24-cap7, which is another kernel session, so seconds are scaled by the ratio of the two sessions' output-token rates. The change is in when rule 1 or rule 2 passes and rules 4a, 4b and 5 pass. It is dropped when 1 and 2 both fail.",
+  "rules": [
+    {
+      "name": "1 calls before the first source edit are at least 2 lower",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": -2
+    },
+    {
+      "name": "2 seconds to the first source edit are at least 15 lower",
+      "counter": "edit_s",
+      "on": "diff",
+      "max": -15
+    },
+    {
+      "name": "3 at least half of the verifying sessions check and test in one call",
+      "counter": "verify_joint_share",
+      "on": "value",
+      "min": 0.5
+    },
+    {
+      "name": "4a compactions per session are at most 0.3 higher",
+      "counter": "compactions",
+      "on": "diff",
+      "max": 0.3
+    },
+    {
+      "name": "4b sessions without a source edit are at most 1 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 1
+    },
+    {
+      "name": "5 resolves at most 1 task fewer",
+      "counter": "resolved",
+      "on": "diff",
+      "min": -1
+    }
+  ]
+}
