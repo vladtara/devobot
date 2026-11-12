@@ -1,0 +1,8 @@
+# Per-task budgets read by the scorer. The global limit is 12 hours for about
+# 120 hidden tasks including container setup. With 24 calls most sessions end
+# at the call limit, so the time cap only has to bound the slow ones.
+evaluation:
+  timeout_seconds: 120
+  max_tool_calls: 24
+  max_time_minutes: 7
+  max_turns: 60
