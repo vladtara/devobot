@@ -4,7 +4,7 @@
 
 ## The change, complete
 
-"Keep each thought under ten lines: never copy code into it and never trace code by hand; run the code instead." became "Keep each thought under four lines: say what the last result showed and what the next call is for. Never copy code into it and never trace code by hand; run the code instead."
+"Keep each thought under ten lines: never copy code into it and never trace code by hand; run the code instead." became "After the first message, keep each thought under 40 words: what the last result showed and what the next call is for. Never copy code into it and never trace code by hand; run the code instead." Words can be counted where lines cannot, and the first message is left out because step 1 asks for two or three lines of specification there.
 
 ## Why
 
@@ -19,7 +19,7 @@ In our v2 runs a lower hard thinking budget went with more malformed `edit_file`
 
 One session on `data/dev_mech12.txt` (12 dev tasks, one sample each) with `v3-k24-cap7` as the base arm in the same session. Twelve tasks cannot show a difference in resolved tasks, so the change is read on counters from `tools/report.py` and the traces, against the base arm:
 
-1. Mean thinking characters per agent call are at least 20% lower.
+1. Mean thinking characters per thought are at least 20% lower (base on these 12 tasks in the 40-call v3 run: 430.6 over 341 thoughts), and thoughts of more than 2,000 characters are fewer.
 2. Mean session seconds are at least 10% lower.
 3. Malformed edit calls are at most 5 more in total, and sessions without a source edit at most 1 more.
 4. Against the change: it resolves two or more tasks fewer. A difference of one is noise.

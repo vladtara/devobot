@@ -4,7 +4,7 @@
 
 ## The change, complete
 
-Added after the sentence on reading code: "If the issue does not state the expected output, exception type or message, read how the same file already handles the nearest similar case and the existing test of that function, and make your change follow that pattern."
+Added after the sentence on reading code: "If the issue does not state the expected output, exception type or message, before editing read the nearest similar case in the same file and the existing test of that function, in at most two calls, and follow that pattern." The two-call limit keeps it from fighting "Edit early".
 
 ## Why
 
@@ -19,7 +19,7 @@ It is one more rule, and a rule that fires on a condition is the kind a model of
 
 One session on `data/dev_mech12.txt` (12 dev tasks, one sample each) with `v3-k24-cap7` as the base arm in the same session. Twelve tasks cannot show a difference in resolved tasks, so the change is read on counters from `tools/report.py` and the traces, against the base arm:
 
-1. Sessions that read an existing test file or a second function of the edited file before the first source edit are at least 4 more of the 12.
+1. Sessions that open a file under `tests/` before the first source edit are at least 4 of the 12 (base in the 40-call v3 run: 0 of 12; about 6 of 12 already read a second function of the edited file, so that part cannot serve as the counter).
 2. Mean counted calls to the first source edit are at most 2 higher, and sessions without a source edit at most 1 more.
 3. Against the change: it resolves two or more tasks fewer. A difference of one is noise.
 
