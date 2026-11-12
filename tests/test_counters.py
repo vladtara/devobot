@@ -51,7 +51,7 @@ def events(calls, extra=()):
     return sorted(out, key=lambda e: e.get('ts') or 0.0)
 
 
-ROW = {'id': 't', 'resolved': True, 'agent_s': 100.0, 'no_edit': False, 'compactions': 1,
+ROW = {'id': 't', 'end': 'submit', 'resolved': True, 'agent_s': 100.0, 'no_edit': False, 'compactions': 1,
        'failed_edit_attempts': 2, 'failed_edit_attempts_s': 7.5}
 
 
@@ -174,6 +174,31 @@ def test_output_tokens_and_thoughts_against_a_hand_count():
     assert out['thoughts'] == 2 and out['thought_chars'] == 7
 
 
+def test_stale_submit_needs_a_submit_that_no_later_submit_follows_the_last_edit():
+    assert values([submit(1, 2), edit(10, 11)])['stale_submit'] is True
+    assert values([edit(10, 11), submit(20, 21)])['stale_submit'] is False
+    assert values([edit(5, 6), submit(10, 11), edit(20, 21), submit(30, 31)])['stale_submit'] is False
+    assert values([submit(1, 2), edit(5, 6), submit(10, 11)])['stale_submit'] is False
+    assert values([edit(10, 11), read(20, 21)])['stale_submit'] is False
+    assert values([read(10, 11), submit(20, 21)])['stale_submit'] is False
+    assert values([submit(1, 2), edit(10, 11), edit(20, 21)])['stale_submit'] is True
+
+
+def test_end_comes_from_the_report_row():
+    assert values([read(1, 2)], row={'end': 'turn_cap'})['end'] == 'turn_cap'
+    assert values([read(1, 2)], row={'end': None})['end'] is None
+
+
+def test_end_and_stale_counters_count_sessions():
+    rows = sessions_of({'end': 'turn_cap', 'stale_submit': True}, {'end': 'time_cap'}, {'end': 'turn_cap'},
+                       {'end': None, 'stale_submit': True}, {})
+    out = counters.run_counters(rows, None)
+    assert out['turn_cap_sessions'] == 2 and out['time_cap_sessions'] == 1 and out['stale_submits'] == 2
+    names = list(counters.COUNTERS)
+    assert names[names.index('no_submit') + 1:names.index('no_submit') + 4] == [
+        'turn_cap_sessions', 'time_cap_sessions', 'stale_submits']
+
+
 def test_report_values_pass_through_and_none_stays_none():
     out = values([read(1, 2)], row={'compactions': None, 'failed_edit_attempts': None, 'no_edit': None})
     assert out['resolved'] is True and out['agent_s'] == 100.0 and out['failed_edit_attempts_s'] == 7.5
@@ -191,7 +216,7 @@ def sessions_of(*rows):
     base = {'resolved': False, 'agent_s': None, 'no_edit': False, 'compactions': None, 'failed_edit_attempts': None,
             'failed_edit_attempts_s': None, 'output_tokens': 0, 'thoughts': 0, 'thought_chars': 0, 'counted_calls': 0,
             'edit_call': None, 'edit_s': None, 'submits': 0, 'after_edit_calls': None, 'after_edit_s': None,
-            'verify': None, 'over_limit_s': None}
+            'verify': None, 'over_limit_s': None, 'end': 'submit', 'stale_submit': False}
     return [{**base, 'id': f's{i}', **row} for i, row in enumerate(rows)]
 
 
@@ -340,7 +365,8 @@ def write_run(root, name, tasks, label=None, calls=10, speed=(100, 2.0), complet
         lines.append(json.dumps({'instance_id': t['id'], 'resolved': t['resolved'], 'task_index': k,
                                  'agent_patch_size': 10 if t.get('patch', True) else 0, 'duration_seconds': 200.0,
                                  'total_llm_calls': 3, 'tool_calls': len(t['calls'])}))
-        per_task.append({'id': t['id'], 'agent_s': t['agent_s'], 'agent_error': None, 'patch_submitted': True})
+        per_task.append({'id': t['id'], 'agent_s': t['agent_s'], 'agent_error': t.get('agent_error'),
+                         'patch_submitted': True})
         steps = [{'step_id': 1, 'source': 'user', 'message': 'task',
                   'extra': {'event_type': 'task_prompt', 'timestamp': 1000.0}}]
         for i, c in enumerate(t['calls'], start=2):
@@ -544,3 +570,41 @@ def test_cli_pairs_by_task_id_when_the_task_order_differs(tmp_path, capsys):
     row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith('edit_call')).split()
     # a has no source edit in this run, so only b is paired: 3 against 3
     assert row[1:] == ['1', '3.00', '3.00', '0.00', '1.000']
+
+
+def capped_tasks():
+    stale = [submit(1, 2), edit(10, 11), read(20, 21)]
+    return [
+        {'id': 'a', 'resolved': False, 'agent_s': 100.0, 'calls': stale,
+         'agent_error': 'Agent exceeded turns budget: 60'},
+        {'id': 'b', 'resolved': False, 'agent_s': 100.0, 'calls': [edit(5, 6), submit(10, 11)],
+         'agent_error': 'Agent exceeded session timeout'},
+        {'id': 'c', 'resolved': True, 'agent_s': 100.0, 'calls': [edit(5, 6), submit(10, 11)]},
+    ]
+
+
+def test_cli_counts_turn_cap_time_cap_and_stale_submits_from_synthetic_runs(tmp_path, capsys):
+    top = write_run(tmp_path, 'capped', capped_tasks())
+    assert counters.main([str(top)]) == 0
+    rows = {line.split()[0]: line.split()[-1] for line in capsys.readouterr().out.splitlines()[2:]}
+    assert (rows['turn_cap_sessions'], rows['time_cap_sessions'], rows['stale_submits']) == ('1', '1', '1')
+
+
+def test_rule_on_stale_submits_passes_and_fails(tmp_path, capsys):
+    rule = write_rules(tmp_path / 'r.json', [{'name': 'no stale', 'counter': 'stale_submits', 'on': 'value', 'max': 0}])
+    clean = write_run(tmp_path, 'clean', three_tasks())
+    assert counters.main([str(clean), '--rules', str(rule)]) == 0
+    assert 'PASS 1, FAIL 0, UNKNOWN 0' in capsys.readouterr().out
+    stale = write_run(tmp_path, 'stale', capped_tasks())
+    assert counters.main([str(stale), '--rules', str(rule)]) == 0
+    assert 'PASS 0, FAIL 1, UNKNOWN 0' in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not (REAL_RUN / 'output').is_dir(), reason='results/ is not in git')
+def test_real_run_end_classes_and_stale_submits_over_all_tasks():
+    run = counters.load_run(REAL_RUN)
+    out = counters.run_counters(run.sessions, run.tokens_per_s)
+    assert out['tasks'] == 40
+    assert out['stale_submits'] == 0 and out['turn_cap_sessions'] == 0
+    # the report's own end classes for this run: 33 submit and 7 time_cap
+    assert out['time_cap_sessions'] == 7

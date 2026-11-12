@@ -29,7 +29,7 @@ import report
 
 SECONDS = ('agent_s', 'edit_s', 'after_edit_s', 'over_limit_s', 'failed_edit_attempts_s')
 PAIRED = ('edit_call', 'edit_s', 'after_edit_calls', 'after_edit_s', 'over_limit_s', 'compactions')
-REPORT_FIELDS = ('resolved', 'agent_s', 'no_edit', 'compactions', 'failed_edit_attempts', 'failed_edit_attempts_s')
+REPORT_FIELDS = ('end', 'resolved', 'agent_s', 'no_edit', 'compactions', 'failed_edit_attempts', 'failed_edit_attempts_s')
 RULE_ON = ('value', 'diff', 'ratio')
 PYTHON = re.compile(r'python[\d.]*')
 
@@ -116,12 +116,16 @@ def session_values(row: dict, events: list[dict], patch_paths: set[str], max_cal
            'thoughts': len(thinking), 'thought_chars': sum(len(str(e.get('content') or '')) for e in thinking),
            'counted_calls': len(counted), 'edit_call': None, 'edit_s': None,
            'submits': sum(1 for c in outcomes if c['name'] == 'submit_patch'),
-           'after_edit_calls': None, 'after_edit_s': None, 'verify': None, 'over_limit_s': None}
+           'after_edit_calls': None, 'after_edit_s': None, 'verify': None, 'over_limit_s': None,
+           'stale_submit': False}
     if edits:
         first, last = counted[edits[0]], counted[edits[-1]]
         out['edit_call'] = edits[0]
         out['edit_s'] = first['call_ts'] - start
         out['verify'] = _verify(counted[edits[0] + 1:], source)
+        # A submit issued before the last edit grades the earlier patch only if the session is cut off.
+        submitted = [c['call_ts'] for c in outcomes if c['name'] == 'submit_patch' and c['call_ts'] is not None]
+        out['stale_submit'] = bool(submitted) and max(submitted) <= last['call_ts']
         if last['ts'] is not None:
             later = [c for c in outcomes if c['name'] == 'submit_patch' and c['call_ts'] is not None
                      and c['call_ts'] > last['ts']]
@@ -157,6 +161,9 @@ def run_counters(sessions: list[dict], tokens_per_s: float | None) -> dict:
         'no_source_edit': sum(s['edit_call'] is None for s in sessions),
         'empty_patch': sum(s['no_edit'] is True for s in sessions),
         'no_submit': sum(s['submits'] == 0 for s in sessions),
+        'turn_cap_sessions': sum(s['end'] == 'turn_cap' for s in sessions),
+        'time_cap_sessions': sum(s['end'] == 'time_cap' for s in sessions),
+        'stale_submits': sum(s['stale_submit'] for s in sessions),
         'agent_s': _mean(known('agent_s')), 'output_tokens': _mean([s['output_tokens'] for s in sessions]),
         'thought_chars': sum(s['thought_chars'] for s in sessions) / thoughts if thoughts else None,
         'edit_call': _mean(known('edit_call')), 'edit_s': _mean(known('edit_s')),
