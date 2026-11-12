@@ -11,10 +11,17 @@ Per task, in seconds since the agent loop started (the task prompt event, report
   response time of the K-th counted call. After the limit the real harness keeps the loop alive until the model
   stops calling tools, so that end is a lower bound on the cost of a limit; --extra-turn adds the time to the next
   model event.
-- Replayed agent time is min(real agent_s, 60 * C, end under K) and the task total is duration_s - agent_s plus it.
+  --call-tail-s adds the measured length of that tail (52 s on 31b-v3-dev40).
+- The harness also has max_turns, a cap on model calls. A cap of T cuts a session that has at least T model steps (a
+  model event with prompt tokens) at the time the T-th step is complete, and the tool call of that step is refused.
+  A cap at or above the run's measured max_turns changes nothing.
+- Replayed agent time is min(real agent_s, 60 * C, end under K, end under T) and the task total is duration_s -
+  agent_s plus it.
 - A task is kept when it was resolved in the real run and its last source edit is counted call K or earlier and was
-  issued before 60 * C. It assumes that a session cut after its last edit is graded on the same patch, which is
-  optimistic for a patch that a later check would have changed. An unresolved task is never kept.
+  issued before 60 * C and before the end under T. It assumes that a session cut after its last edit is graded on the
+  same patch, which is optimistic for a patch that a later check would have changed. An unresolved task is never kept.
+- A session ended by the time cap or the turn cap is graded on its last submit_patch if it made one, so a source edit
+  after the last submit before the end is lost (stale). The call limit does not do this: submit_patch still works.
 - The projection is (startup + hidden_tasks * factor * mean + 3 * sd * sqrt(hidden_tasks)) / 3600 with the sample
   standard deviation, as tools/timing.py takes it.
 
@@ -34,7 +41,7 @@ import math
 import re
 import statistics
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -69,6 +76,8 @@ class Task:
     responses: list[float]
     model_times: list[float]
     last_edit: Edit | None
+    steps: list[float] = field(default_factory=list)
+    submits: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -78,6 +87,7 @@ class Run:
     startup_s: float
     cap_min: float
     max_calls: int
+    max_turns: int | None = None
 
 
 @dataclass
@@ -92,6 +102,8 @@ class Cell:
     projected_h: float
     under_limit: bool
     lost: list[dict]
+    turns: int | None = None
+    turn_share: float = 0.0
 
 
 def _read_json(path: Path) -> object:
@@ -136,13 +148,21 @@ def _load_task(out: Path, row: dict) -> Task:
     if any(c['call_ts'] is None for c in counted):
         raise FrontierError(f'task {tid} has a counted call without a timestamp in its trace')
     counted.sort(key=lambda c: c['call_ts'])
+    steps: list[float] = []
+    for e in events:
+        if e['type'] in report.MODEL_EVENTS and (e.get('usage') or {}).get('prompt_tokens'):
+            steps.append(e['ts'] - start)
+        elif e['type'] == 'tool_call' and steps and e.get('ts'):
+            steps[-1] = max(steps[-1], e['ts'] - start)
+    submits = [c['call_ts'] - start for c in report.tool_outcomes(events)
+               if c['name'] == 'submit_patch' and c['call_ts'] is not None]
     edits = [Edit(c['call_ts'] - start, rank) for rank, c in enumerate(counted, start=1) if is_source_edit(c, source)]
     return Task(
         id=tid, resolved=bool(row['resolved']), agent_s=float(row['agent_s']), duration_s=float(row['duration_s']),
         # A call with no response was cut by the session end; it never answers inside any replayed session.
         responses=[math.inf if c['ts'] is None else c['ts'] - start for c in counted],
         model_times=sorted(e['ts'] - start for e in events if e['type'] in report.MODEL_EVENTS and e.get('ts')),
-        last_edit=edits[-1] if edits else None)
+        last_edit=edits[-1] if edits else None, steps=steps, submits=submits)
 
 
 def load_run(out: Path) -> Run:
@@ -153,54 +173,75 @@ def load_run(out: Path) -> Run:
         meta = _read_json(out / 'timing_meta.json')
         tasks = [_load_task(out, row) for row in rep['tasks']]
         return Run(label=str(meta['label']), tasks=tasks, startup_s=float(meta['vllm_startup_s'] + meta['pre_vllm_s']),
-                   cap_min=float(meta['budgets']['max_time_minutes']), max_calls=int(meta['budgets']['max_tool_calls']))
+                   cap_min=float(meta['budgets']['max_time_minutes']), max_calls=int(meta['budgets']['max_tool_calls']),
+                   max_turns=None if meta['budgets'].get('max_turns') is None else int(meta['budgets']['max_turns']))
     except (KeyError, TypeError, AttributeError) as exc:
         raise FrontierError(f'unexpected structure in {out}: {type(exc).__name__} {exc}') from exc
 
 
-def _end_under_limit(task: Task, calls: int, extra_turn: bool) -> float:
+def _end_under_limit(task: Task, calls: int, extra_turn: bool, tail_s: float = 0.0) -> float:
     if len(task.responses) <= calls:
         return math.inf
     answered = task.responses[calls - 1]
-    if not extra_turn:
-        return answered
-    following = next((m for m in task.model_times if m > answered + 1e-6), None)
-    return answered + (following - answered if following is not None else 0.0)
+    if extra_turn:
+        following = next((m for m in task.model_times if m > answered + 1e-6), None)
+        answered += following - answered if following is not None else 0.0
+    return answered + tail_s
 
 
-def _lost(task: Task, cap_s: float, calls: int, cut_s: float) -> dict:
+def _end_under_turns(task: Task, turns: int | None, max_turns: int | None) -> float:
+    if turns is None or (max_turns is not None and turns >= max_turns) or len(task.steps) < turns:
+        return math.inf
+    return task.steps[turns - 1]
+
+
+def _stale(task: Task, end: float) -> bool:
+    """The graded patch is the last submitted one, so a source edit after the last submit before the end is lost."""
+    inside = [s for s in task.submits if s < end]
+    return bool(inside) and task.last_edit is not None and inside[-1] < task.last_edit.issue
+
+
+def _lost(task: Task, cap_s: float, calls: int, under_t: float, cut_s: float, stale: bool) -> dict:
     edit = task.last_edit
     if edit is None:
         return {'id': task.id, 'cut_by': 'no edit', 'cut_s': round(cut_s, 1), 'last_edit_s': None, 'last_edit_call': None}
-    by = [name for name, hit in (('time', edit.issue >= cap_s), ('calls', edit.rank > calls)) if hit]
-    return {'id': task.id, 'cut_by': '+'.join(by), 'cut_s': round(cut_s, 1), 'last_edit_s': round(edit.issue, 1),
+    by = [name for name, hit in (('time', edit.issue >= cap_s), ('calls', edit.rank > calls),
+                                 ('turns', edit.issue >= under_t)) if hit]
+    return {'id': task.id, 'cut_by': '+'.join(by) or 'stale', 'cut_s': round(cut_s, 1), 'last_edit_s': round(edit.issue, 1),
             'last_edit_call': edit.rank}
 
 
 def replay(tasks: Sequence[Task], startup_s: float, cap_min: float, calls: int, factor: float,
-           extra_turn: bool = False, limit_h: float = timing.PROJECTION_LIMIT_H) -> Cell:
+           extra_turn: bool = False, limit_h: float = timing.PROJECTION_LIMIT_H, *, turns: int | None = None,
+           max_turns: int | None = None, call_tail_s: float = 0.0) -> Cell:
     if len(tasks) < 2:
         raise FrontierError('the standard deviation needs at least two tasks')
     cap_s = 60 * cap_min
-    totals, kept, by_time, by_calls, lost = [], 0, 0, 0, []
+    totals, kept, by_time, by_calls, by_turns, lost = [], 0, 0, 0, 0, []
     for t in tasks:
-        under_k = _end_under_limit(t, calls, extra_turn)
-        end = min(t.agent_s, cap_s, under_k)
+        under_k = _end_under_limit(t, calls, extra_turn, call_tail_s)
+        under_t = _end_under_turns(t, turns, max_turns)
+        end = min(t.agent_s, cap_s, under_k, under_t)
         totals.append(t.duration_s - t.agent_s + end)
-        hit_time = cap_s <= min(t.agent_s, under_k)
+        hit_time = cap_s <= min(t.agent_s, under_k, under_t)
+        hit_turns = under_t <= min(t.agent_s, cap_s, under_k)
         by_time += hit_time
-        by_calls += not hit_time and under_k < t.agent_s
+        by_turns += hit_turns
+        by_calls += under_k < min(t.agent_s, cap_s, under_t)
         if not t.resolved:
             continue
-        if t.last_edit is not None and t.last_edit.rank <= calls and t.last_edit.issue < cap_s:
+        # submit_patch still works after the call limit, so only the time cap and the turn cap make an edit stale
+        stale = min(cap_s, under_t) < min(t.agent_s, under_k) and _stale(t, end)
+        if (t.last_edit is not None and t.last_edit.rank <= calls and t.last_edit.issue < min(cap_s, under_t)
+                and not stale):
             kept += 1
         else:
-            lost.append(_lost(t, cap_s, calls, end))
+            lost.append(_lost(t, cap_s, calls, under_t, end, stale))
     mean, sd = statistics.fmean(totals), statistics.stdev(totals)
     hidden = timing.HIDDEN_TASKS
     projected = (startup_s + hidden * factor * mean + 3 * sd * math.sqrt(hidden)) / 3600
     return Cell(cap_min, calls, kept, mean, sd, by_time / len(tasks), by_calls / len(tasks), projected,
-                projected < limit_h, lost)
+                projected < limit_h, lost, turns, by_turns / len(tasks))
 
 
 def frontier(cells: Sequence[Cell]) -> list[Cell]:
@@ -219,9 +260,14 @@ def default_calls(measured: int) -> list[int]:
     return sorted({*range(CALLS_FIRST, measured, CALLS_STEP), measured})
 
 
+def _show(turns: int | None) -> str:
+    return '-' if turns is None else str(turns)
+
+
 def self_check(run: Run, factor: float) -> str | None:
     """None when the replay at the run's own limits reproduces the real run, else what differs."""
-    real = replay(run.tasks, run.startup_s, run.cap_min, run.max_calls, factor)
+    real = replay(run.tasks, run.startup_s, run.cap_min, run.max_calls, factor, turns=run.max_turns,
+                  max_turns=run.max_turns)
     real_resolved = sum(t.resolved for t in run.tasks)
     real_mean = statistics.fmean(t.duration_s for t in run.tasks)
     problems = []
@@ -233,7 +279,8 @@ def self_check(run: Run, factor: float) -> str | None:
     if abs(real.mean_s - real_mean) > 0.01:
         problems.append(f'replay mean {real.mean_s:.2f} s but mean duration_s is {real_mean:.2f} s')
     if problems:
-        return 'self-check failed at (%g min, %d calls): %s' % (run.cap_min, run.max_calls, '; '.join(problems))
+        return 'self-check failed at (%g min, %d calls, %s turns): %s' % (
+            run.cap_min, run.max_calls, _show(run.max_turns), '; '.join(problems))
     return None
 
 
@@ -257,6 +304,18 @@ def _one_number(text: str, name: str) -> float:
     return values[0]
 
 
+def _tail(text: str | None) -> float:
+    if text is None:
+        return 0.0
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        raise FrontierError(f'--call-tail-s needs a number of seconds that is not negative, got {text!r}')
+    return value
+
+
 def _factor(arg: str | None) -> tuple[float, str]:
     if arg is not None:
         return _one_number(arg, '--hidden-factor'), '--hidden-factor'
@@ -268,10 +327,12 @@ def _factor(arg: str | None) -> tuple[float, str]:
 
 
 def _table(cells: Sequence[Cell]) -> list[str]:
-    lines = [f'{"C":>5} {"K":>3} {"kept":>4} {"mean s":>7} {"sd s":>6} {"time":>6} {"calls":>6} {"proj h":>7}  under']
+    lines = [f'{"C":>5} {"K":>3} {"T":>3} {"kept":>4} {"mean s":>7} {"sd s":>6} {"time":>6} {"calls":>6} {"turns":>6} '
+             f'{"proj h":>7}  under']
     for c in cells:
-        lines.append(f'{c.cap_min:>5g} {c.calls:>3} {c.kept:>4} {c.mean_s:>7.1f} {c.sd_s:>6.1f} {c.time_share:>6.3f} '
-                     f'{c.call_share:>6.3f} {c.projected_h:>7.2f}  {"yes" if c.under_limit else "no"}')
+        lines.append(f'{c.cap_min:>5g} {c.calls:>3} {_show(c.turns):>3} {c.kept:>4} {c.mean_s:>7.1f} {c.sd_s:>6.1f} '
+                     f'{c.time_share:>6.3f} {c.call_share:>6.3f} {c.turn_share:>6.3f} {c.projected_h:>7.2f}  '
+                     f'{"yes" if c.under_limit else "no"}')
     return lines
 
 
@@ -279,7 +340,9 @@ def run_tool(args: argparse.Namespace) -> int:
     out = Path(args.run_dir)
     caps = _numbers(args.caps, '--caps', False) if args.caps else None
     calls = [int(k) for k in _numbers(args.calls, '--calls', True)] if args.calls else None
+    turns = [int(t) for t in _numbers(args.turns, '--turns', True)] if args.turns else None
     limit_h = _one_number(args.limit_h, '--limit-h') if args.limit_h else timing.PROJECTION_LIMIT_H
+    tail_s = _tail(args.call_tail_s)
     factor, source = _factor(args.hidden_factor)
     if args.json and Path(args.json).resolve().is_relative_to(out.resolve()):
         raise FrontierError(f'--json {args.json} is inside the run directory {out}, which this tool never writes to')
@@ -291,9 +354,12 @@ def run_tool(args: argparse.Namespace) -> int:
     for k in calls or ():
         if k > run.max_calls:
             raise FrontierError(f'--calls {k} is above the call limit the run was measured at, {run.max_calls} calls')
+    for t in turns or ():
+        if run.max_turns is not None and t > run.max_turns:
+            raise FrontierError(f'--turns {t} is above the turn cap the run was measured at, {run.max_turns} turns')
     startup = f'{run.startup_s:g}'
     print(f'{run.label}: {len(run.tasks)} tasks, startup {startup} s, hidden factor {factor:g} ({source}), '
-          f'limit {limit_h:g} h, measured at {run.cap_min:g} min and {run.max_calls} calls')
+          f'limit {limit_h:g} h, measured at {run.cap_min:g} min, {run.max_calls} calls and {_show(run.max_turns)} turns')
     problem = self_check(run, factor)
     if problem:
         print(problem, file=sys.stderr)
@@ -301,17 +367,19 @@ def run_tool(args: argparse.Namespace) -> int:
     real = replay(run.tasks, run.startup_s, run.cap_min, run.max_calls, factor)
     print(f'self-check: ok, replay at ({run.cap_min:g} min, {run.max_calls} calls) keeps {real.kept} of '
           f'{sum(t.resolved for t in run.tasks)} resolved, mean {real.mean_s:.2f} s')
-    cells = [replay(run.tasks, run.startup_s, c, k, factor, args.extra_turn, limit_h)
-             for c in (caps or default_caps(run.cap_min)) for k in (calls or default_calls(run.max_calls))]
+    cells = [replay(run.tasks, run.startup_s, c, k, factor, args.extra_turn, limit_h, turns=t, max_turns=run.max_turns,
+                    call_tail_s=tail_s)
+             for c in (caps or default_caps(run.cap_min)) for k in (calls or default_calls(run.max_calls))
+             for t in (turns or [run.max_turns])]
     print('\n'.join(_table(cells)))
     best = frontier(cells)
     print('frontier, lowest projection for each kept count under the limit:' if best else
           'frontier: no cell is under the limit')
     for c in best:
-        print(f'  kept {c.kept}: C={c.cap_min:g} K={c.calls} mean {c.mean_s:.1f} s projected {c.projected_h:.2f} h')
+        print(f'  kept {c.kept}: C={c.cap_min:g} K={c.calls} T={_show(c.turns)} mean {c.mean_s:.1f} s projected {c.projected_h:.2f} h')
     if args.json:
         payload = {'run': str(out), 'label': run.label, 'hidden_factor': factor, 'limit_h': limit_h,
-                   'extra_turn': args.extra_turn, 'cells': [vars(c) for c in cells]}
+                   'extra_turn': args.extra_turn, 'call_tail_s': tail_s, 'cells': [vars(c) for c in cells]}
         try:
             Path(args.json).write_text(json.dumps(payload, indent=2) + '\n')
         except OSError as exc:
@@ -324,6 +392,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('run_dir', help='run output directory, for example results/kaggle/31b-v3-dev40/output')
     ap.add_argument('--caps', help='comma-separated caps in minutes')
     ap.add_argument('--calls', help='comma-separated call limits')
+    ap.add_argument('--turns', help='comma-separated caps on model turns (max_turns); default is the measured one')
+    ap.add_argument('--call-tail-s', help='seconds added to a session cut by the call limit; 52 s was measured on '
+                    '31b-v3-dev40, so the default 0 understates a call limit')
     ap.add_argument('--hidden-factor', help='scorer to dev per-task time; default is the floor from the scored runs')
     ap.add_argument('--limit-h', help='projection limit in hours')
     ap.add_argument('--extra-turn', action='store_true', help='add one more model turn after the call limit')

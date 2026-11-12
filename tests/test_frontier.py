@@ -350,3 +350,187 @@ def test_source_edit_through_the_report_helpers(monkeypatch):
     assert frontier.is_source_edit(shell(SCRIPT), paths) is True
     assert frontier.is_source_edit(shell(SCRIPT.replace('pkg/mod.py', 'pkg/other.py')), paths) is False
     assert frontier.is_source_edit(shell(SCRIPT, ok=False), paths) is False
+
+
+def turn_task(tid='t', resolved=True, agent_s=300.0, duration_s=310.0, steps=(), submits=(), edit=None, responses=()):
+    t = task(tid, resolved, agent_s, duration_s, responses, edit)
+    t.steps, t.submits = list(steps), list(submits)
+    return t
+
+
+def every(step, n=10):
+    return [step * i for i in range(1, n + 1)]
+
+
+def test_turn_cut_needs_at_least_t_steps_and_ends_at_the_t_th_step():
+    t = turn_task(steps=every(10.0), responses=every(20.0))
+    assert cell([t, t], cap=10, calls=10, turns=4).mean_s == pytest.approx(10.0 + 40.0)
+    assert cell([t, t], cap=10, calls=10, turns=10).mean_s == pytest.approx(10.0 + 100.0)
+    # 10 steps, T = 11: the session never reached the cap and ends as it really did
+    assert cell([t, t], cap=10, calls=10, turns=11).mean_s == pytest.approx(310.0)
+
+
+def test_turn_cap_at_or_above_the_measured_one_does_not_cut():
+    t = turn_task(steps=every(10.0))
+    assert cell([t, t], cap=10, calls=10, turns=4, max_turns=4).mean_s == pytest.approx(310.0)
+    assert cell([t, t], cap=10, calls=10, turns=4, max_turns=5).mean_s == pytest.approx(10.0 + 40.0)
+    assert cell([t, t], cap=10, calls=10, turns=4, max_turns=None).mean_s == pytest.approx(10.0 + 40.0)
+
+
+def test_kept_needs_the_last_edit_before_the_end_under_the_turn_cap():
+    base = dict(steps=every(10.0), responses=every(10.0))
+    early = turn_task('a', edit=(35.0, 3), **base)
+    late = turn_task('b', edit=(45.0, 4), **base)
+    at_end = turn_task('c', edit=(40.0, 4), **base)
+    out = cell([early, late, at_end], cap=10, calls=10, turns=4)
+    assert out.kept == 1
+    lost = {x['id']: x for x in out.lost}
+    assert set(lost) == {'b', 'c'} and lost['b']['cut_by'] == 'turns' and lost['c']['cut_by'] == 'turns'
+
+
+def stale_session(**kw):
+    base = dict(steps=every(10.0), responses=every(10.0), submits=[10.0], edit=(30.0, 3))
+    return turn_task(**{**base, **kw})
+
+
+def test_stale_rule_for_a_turn_cut():
+    stale = cell([stale_session(), stale_session()], cap=10, calls=10, turns=4)
+    assert stale.kept == 0 and stale.lost[0]['cut_by'] == 'stale'
+    resubmitted = stale_session(submits=[10.0, 35.0])
+    assert cell([resubmitted, resubmitted], cap=10, calls=10, turns=4).kept == 2
+    never = stale_session(submits=[])
+    assert cell([never, never], cap=10, calls=10, turns=4).kept == 2
+    # no turn cut and no time cut: nothing ended the session early
+    assert cell([stale_session(), stale_session()], cap=10, calls=10).kept == 2
+
+
+def test_stale_rule_for_a_time_cut_but_not_for_a_call_cut():
+    s = stale_session()
+    assert cell([s, s], cap=0.6, calls=10).kept == 0
+    # K = 4 cuts at the 4th answer, 40 s; submit_patch still works after the call limit
+    assert cell([s, s], cap=10, calls=4).kept == 2
+    # a call cut that comes before the turn cut is a call cut
+    assert cell([s, s], cap=10, calls=4, turns=6).kept == 2
+
+
+def test_turn_cap_share_time_cap_share_and_call_cap_share():
+    by_calls = turn_task('a', responses=every(10.0), steps=every(20.0))
+    by_turns = turn_task('b', responses=every(20.0), steps=every(10.0))
+    by_time = turn_task('c', responses=every(25.0), steps=every(40.0))
+    out = cell([by_calls, by_turns, by_time], cap=2.0, calls=5, turns=4)
+    # a: K ends at 50 s, before T at 80 s and the cap; b: T ends at 40 s, before K at 100 s; c: the cap at 120 s
+    assert out.call_share == pytest.approx(1 / 3)
+    assert out.turn_share == pytest.approx(1 / 3)
+    assert out.time_share == pytest.approx(1 / 3)
+    assert out.turns == 4
+
+
+def test_call_tail_is_added_only_to_a_session_cut_by_the_call_limit():
+    t = turn_task(responses=every(20.0))
+    assert cell([t, t], cap=10, calls=4, call_tail_s=0.0).mean_s == pytest.approx(10.0 + 80.0)
+    assert cell([t, t], cap=10, calls=4, call_tail_s=52.0).mean_s == pytest.approx(10.0 + 132.0)
+    # n = 10 is not above K = 10 and the cap ends this session: no tail
+    assert cell([t, t], cap=1, calls=10, call_tail_s=52.0).mean_s == pytest.approx(10.0 + 60.0)
+    assert cell([t, t], cap=10, calls=10, call_tail_s=52.0).mean_s == pytest.approx(310.0)
+
+
+def test_call_tail_with_an_extra_turn_adds_both():
+    t = task(agent_s=300.0, duration_s=310.0, responses=ten_calls(), model_times=[70.0, 90.0, 95.0])
+    out = cell([t, t], cap=10, calls=4, extra_turn=True, call_tail_s=5.0)
+    assert out.mean_s == pytest.approx(10.0 + 90.0 + 5.0)
+
+
+def write_turn_run(root: Path, tasks: list[dict], max_turns=60) -> Path:
+    out = write_run(root, tasks)
+    for t in tasks:
+        path = out / 'results' / 'traces' / f'trace_{t["id"]}.json'
+        trace = json.loads(path.read_text())
+        for step in trace['steps'][1:]:
+            step['tool_calls'][0]['extra']['usage'] = {'prompt_tokens': 100, 'completion_tokens': 5}
+        path.write_text(json.dumps(trace))
+    meta = json.loads((out / 'timing_meta.json').read_text())
+    if max_turns is not None:
+        meta['budgets']['max_turns'] = max_turns
+    (out / 'timing_meta.json').write_text(json.dumps(meta))
+    return out
+
+
+def test_load_run_reads_steps_submits_and_max_turns(tmp_path):
+    tasks = good_tasks()
+    tasks[0]['calls'] = [read_call(5, 8), edit_call(20, 25), ('submit_patch', {}, 30, 31), read_call(40, 44)]
+    run = frontier.load_run(write_turn_run(tmp_path, tasks, max_turns=12))
+    a = next(t for t in run.tasks if t.id == 'a')
+    assert a.steps == [5.0, 20.0, 30.0, 40.0]
+    assert a.submits == [30.0]
+    assert run.max_turns == 12
+    assert frontier.load_run(write_turn_run(tmp_path / 'none', good_tasks(), max_turns=None)).max_turns is None
+
+
+def test_a_step_ends_at_the_latest_tool_call_that_follows_it(tmp_path):
+    tasks = good_tasks()
+    tasks[0]['calls'] = [read_call(5, 8), edit_call(20, 25), read_call(40, 44)]
+    out = write_turn_run(tmp_path, tasks)
+    path = out / 'results' / 'traces' / 'trace_a.json'
+    trace = json.loads(path.read_text())
+    # a second call in the same model step carries no usage of its own
+    extra_call = {'function_name': 'read_file', 'arguments': {}, 'extra': {'timestamp': 1000.0 + 12}}
+    trace['steps'][1]['tool_calls'].append(extra_call)
+    path.write_text(json.dumps(trace))
+    a = next(t for t in frontier.load_run(out).tasks if t.id == 'a')
+    assert a.steps == [12.0, 20.0, 40.0]
+
+
+def run_cli(tmp_path, *extra, max_turns=60):
+    out = write_turn_run(tmp_path, good_tasks(), max_turns=max_turns)
+    return frontier.main([str(out), '--hidden-factor', '1.2', *extra])
+
+
+def test_turns_above_the_measured_max_turns_are_refused(tmp_path, capsys):
+    assert run_cli(tmp_path, '--turns', '30,61') == 2
+    captured = capsys.readouterr()
+    assert captured.err.count('\n') == 1 and '--turns 61' in captured.err and 'measured at, 60 ' in captured.err
+    assert captured.out == ''
+
+
+@pytest.mark.parametrize('value', ['0', '2.5', 'x', '4,-1'])
+def test_bad_turn_values_give_one_line_error(tmp_path, capsys, value):
+    assert run_cli(tmp_path, '--turns', value) == 2
+    assert capsys.readouterr().err.count('\n') == 1
+
+
+def test_a_comma_list_of_turns_makes_a_grid_and_json_cells_hold_turns(tmp_path, capsys):
+    dest = tmp_path / 'cells.json'
+    assert run_cli(tmp_path, '--caps', '5', '--calls', '10', '--turns', '2,3', '--json', str(dest)) == 0
+    text = capsys.readouterr().out
+    assert 'self-check: ok' in text and 'T=2' in text and 'T=3' in text
+    cells = json.loads(dest.read_text())['cells']
+    assert [c['turns'] for c in cells] == [2, 3]
+    assert all('turn_share' in c for c in cells)
+
+
+def test_default_grid_shows_the_measured_max_turns_or_a_dash(tmp_path, capsys):
+    assert run_cli(tmp_path / 'a', '--caps', '5', '--calls', '10') == 0
+    assert 'T=60' in capsys.readouterr().out
+    assert run_cli(tmp_path / 'b', '--caps', '5', '--calls', '10', max_turns=None) == 0
+    assert 'T=-' in capsys.readouterr().out
+
+
+def test_call_tail_flag_must_not_be_negative(tmp_path, capsys):
+    assert run_cli(tmp_path, '--call-tail-s', '-1') == 2
+    assert capsys.readouterr().err.count('\n') == 1
+    assert run_cli(tmp_path / 'ok', '--call-tail-s', '0') == 0
+
+
+@pytest.mark.skipif(not REAL_RUN.is_dir(), reason='the real dev run is not on this machine')
+def test_regression_on_the_real_v3_run_with_turn_caps_and_a_call_tail():
+    run = frontier.load_run(REAL_RUN)
+
+    def at(cap, calls, turns=None, **kw):
+        return frontier.replay(run.tasks, run.startup_s, cap, calls, 1.44, turns=turns, max_turns=run.max_turns, **kw)
+
+    for cap, turns, kept, mean in [(5.5, 26, 19, 215.7), (5.5, 29, 20, 225.2), (5.5, 32, 21, 235.2),
+                                   (4.0, 28, 16, 200.2), (7.0, 28, 19, 231.4)]:
+        c = at(cap, 40, turns)
+        assert (c.kept, round(c.mean_s, 1)) == (kept, mean), (cap, turns)
+    c = at(5.5, 24, call_tail_s=52.2)
+    assert c.kept == 20 and round(c.mean_s, 1) == 236.1
