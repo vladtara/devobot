@@ -27,3 +27,8 @@ One session on `data/dev_mech12.txt` (12 dev tasks, one sample each) with `v3-k2
 If 1 fails the model ignores the sentence and the candidate is dropped. If 1 holds and 3 fails it is dropped.
 
 If the counters hold and the last rule does not apply, the change goes into the next 40-task run. dev_mech12 is a dev set; no held-out task is read for this. The wording is checked against dev traces and repository snapshots before the run (`.docs/log/traces/2026-11-12-candidate-wording-review.md`).
+
+## Result (2026-11-12): rejected
+
+Paired smoke run `think-base-smoke2` and `think-v7-smoke2` (one kernel session, rich_3471 and fastapi_15661, each session cut at 1.5 minutes; reading rule written in the ledger before the push). Thoughts after the first message: base 19 thoughts, mean 636 characters, 8 over 400 characters; v7 18 thoughts, mean 663 characters, 10 over 400. The ratio of means is 1.04, which the rule calls ignored. Every session made 9 to 12 counted tool calls. The sentence does not shorten thoughts, so the candidate is dropped. What does limit thoughts is the hard `thinking_budget`; see `candidates/RESULTS.md` for what each level would save.
+
