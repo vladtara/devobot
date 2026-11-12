@@ -20,7 +20,9 @@ The limit is 11 h for both figures. At 4.0 minutes the plain projection is over 
 
 ## What it costs
 
-Of v3's 22 resolved dev sessions, 11 had their final patch in place by 240 s (`patch_final_s` in the run's `report.json`). The same 11 had it by 167 s, which is 240 s divided by the hidden factor. A session cut at the cap is graded on the patch in place, so 11 of 40 is a lower bound for dev at this cap. The kernel-time replay recorded on `.docs/STATE.md` expects v3 at any cap the scorer's time allows to solve about what v0 does (7 of 58 on the public set).
+The replay of the v3 dev run (`.docs/log/traces/2026-11-11-cap-and-call-frontier.md`, which takes the last source edit from the traces) keeps 16 of v3's 22 resolved dev tasks at a 4.0-minute cut and 14 at a 3.0-minute cut. The scorer is slower than our kernel, by a factor of up to 1.44, so its 4.0 minutes are about 2.8 minutes of ours and the expectation is about 14 of 40, which is what v0 resolves at every cap. That is why the entry is expected near v0's 7 of 58.
+
+The report's `patch_final_s` is the time of the last successful `submit_patch`, so it is later than the last edit: by that field 11 of the 22 had finished by 240 s.
 
 ## What an entry would test (written before any run)
 
