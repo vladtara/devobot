@@ -1,6 +1,6 @@
 {
   "written": "2026-11-12, before any run of this candidate or of its parts",
-  "relabelled": "Relabelled 2026-11-13 for the turn-cap frame (max_turns = max_tool_calls = 26), before any run; ruling 3 of 2026-11-12 19:04 UTC on .docs/STATE.md. The rules are those of the k24 file except one guard. Amended 2026-11-13 after an independent review and before any run: under a turn cap a session that is stopped without a submit is graded on its work tree, so a session that never submits is no loss there (replay of the 40-call run at 26 turns: 27 of 40 sessions end without a submit, against 5). The guard on sessions that never submit is replaced by the guard on edits lost after the last submit. The v5 part's rule on calls after the last edit is read on the sessions that submit inside the cut in both runs.",
+  "relabelled": "Relabelled 2026-11-13 for the turn-cap frame (max_turns = max_tool_calls = 26), before any run; ruling 3 of 2026-11-12 19:04 UTC on .docs/STATE.md. The rules are those of the k24 file except one guard. Amended 2026-11-13 after an independent review and before any run: under a turn cap a session that is stopped without a submit is graded on its work tree, so a session that never submits is no loss there (replay of the 40-call run at 26 turns: 27 of 40 sessions end without a submit, against 5). The guard on sessions that never submit is replaced by the guard on edits lost after the last submit. The v5 part's rule on calls after the last edit is read on the sessions that submit inside the cut in both runs. Second amendment of 2026-11-13, before any run: the rule on lost edits is a difference to the base, because the base config can lose an edit the same way.",
   "source": "candidates/v13-k24-cap7.notes.md",
   "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v13t26-dev40 --base results/kaggle/31b-v3t26-dev40 --scale-seconds --rules candidates/v13-t26-cap7.rules.json",
   "reading": "v12 with a 512-token thinking limit, on dev40 against the 40-task run of v3-t26-cap7 (another kernel session, so seconds are scaled). Each part keeps its own counter. A guard that fails speaks against entering the config.",
@@ -54,9 +54,9 @@
       "max": 1
     },
     {
-      "name": "guard: no session loses a source edit made after its last submit",
+      "name": "guard: no more sessions than in the base run lose a source edit made after their last submit",
       "counter": "stale_submits",
-      "on": "value",
+      "on": "diff",
       "max": 0
     },
     {

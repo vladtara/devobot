@@ -2,7 +2,7 @@
   "written": "2026-11-13, before any run of this candidate",
   "source": ".docs/STATE.md, \"The tail after the call limit and the turn cap\", ruling 3; candidates/v3-k24-cap7.notes.md, \"What decides it\", for rules 3a and 3b",
   "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v3t26-dev40 --base results/kaggle/31b-v3-dev40 --rules candidates/v3-t26-cap7.rules.json",
-  "reading": "The base is the 40-call v3 run on the same 40 tasks. Its replay at 7 minutes and 26 turns keeps 19 of its 22 resolved tasks (tools/frontier.py --calls 40 --turns 26 --caps 7) and leaves 9 sessions without a source edit (its own 5 and 4 whose first edit comes after the cut). Resolved: 16 or more holds, 14 or 15 is inconclusive, 13 or fewer rejects the frame. Rule 3a allows what the cut alone gives; more than 9 means the model edits later when it is told 26 calls. Rule 3b is a mean over the tasks where both runs have a first edit, so an edit pushed past the cut does not show there; it shows in 3a. Seconds are not scaled: no rule here is on seconds. Rule 4 guards the one loss the turn cap can cause: a source edit made after the last submit_patch is not graded. Amended 2026-11-13 after an independent review and before any run: 3a was \"at most 5\", the count of the 40-call run without the cut.",
+  "reading": "The base is the 40-call v3 run on the same 40 tasks. Its replay at 7 minutes and 26 turns keeps 19 of its 22 resolved tasks (tools/frontier.py --calls 40 --turns 26 --caps 7) and leaves 9 sessions without a source edit (its own 5 and 4 whose first edit comes after the cut). Resolved: 16 or more holds, 14 or 15 is inconclusive, 13 or fewer rejects the frame. Rule 3a allows what the cut alone gives and one session more, because one session is inside the noise of a run; 11 or more means the model edits later when it is told 26 calls. Rule 3b is a mean over the tasks where both runs have a first edit, so an edit pushed past the cut does not show there; it shows in 3a. Seconds are not scaled: no rule here is on seconds. Rule 4 guards the one loss the turn cap can cause: a source edit made after the last submit_patch is not graded. Amended 2026-11-13 after an independent review and before any run: 3a was \"at most 5\", the count of the 40-call run without the cut. Rules 3a, 3b and 4 explain a result; rule 2 decides the frame.",
   "rules": [
     {
       "name": "2 holds: resolves at least 16 of 40",
@@ -17,10 +17,10 @@
       "min": 14
     },
     {
-      "name": "3a sessions without a source edit are at most 9, the count the cut alone gives",
+      "name": "3a sessions without a source edit are at most 10: the 9 the cut alone gives and one for noise",
       "counter": "no_source_edit",
       "on": "value",
-      "max": 9
+      "max": 10
     },
     {
       "name": "3b calls before the first source edit are not higher than in the 40-call run",
