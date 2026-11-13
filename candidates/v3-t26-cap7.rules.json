@@ -1,0 +1,38 @@
+{
+  "written": "2026-11-13, before any run of this candidate",
+  "source": ".docs/STATE.md, \"The tail after the call limit and the turn cap\", ruling 3; candidates/v3-k24-cap7.notes.md, \"What decides it\", for rules 3a and 3b",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v3t26-dev40 --base results/kaggle/31b-v3-dev40 --rules candidates/v3-t26-cap7.rules.json",
+  "reading": "The base is the 40-call v3 run on the same 40 tasks. Its replay at 7 minutes and 26 turns keeps 19 of its 22 resolved tasks (tools/frontier.py --calls 40 --turns 26 --caps 7). Resolved: 16 or more holds, 14 or 15 is inconclusive, 13 or fewer rejects the frame. Seconds are not scaled: no rule here is on seconds. Rule 4 guards the one loss the turn cap can cause: a source edit made after the last submit_patch is not graded.",
+  "rules": [
+    {
+      "name": "2 holds: resolves at least 16 of 40",
+      "counter": "resolved",
+      "on": "value",
+      "min": 16
+    },
+    {
+      "name": "2 not rejected: resolves at least 14 of 40",
+      "counter": "resolved",
+      "on": "value",
+      "min": 14
+    },
+    {
+      "name": "3a sessions without a source edit are at most 5",
+      "counter": "no_source_edit",
+      "on": "value",
+      "max": 5
+    },
+    {
+      "name": "3b calls before the first source edit are not higher than in the 40-call run",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "4 no session loses a source edit made after its last submit",
+      "counter": "stale_submits",
+      "on": "value",
+      "max": 0
+    }
+  ]
+}

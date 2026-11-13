@@ -1,0 +1,75 @@
+{
+  "written": "2026-11-12, before any run of this candidate or of its parts",
+  "relabelled": "Relabelled 2026-11-13 for the turn-cap frame (max_turns = max_tool_calls = 26), before any run; ruling 3 of 2026-11-12 19:04 UTC on .docs/STATE.md. The rules are those of the k24 file, unchanged.",
+  "source": "candidates/v12-k24-cap7.notes.md",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v12t26-dev40 --base results/kaggle/31b-v3t26-dev40 --scale-seconds --rules candidates/v12-t26-cap7.rules.json",
+  "reading": "v5 with the two sentences of v8, on dev40 against the 40-task run of v3-t26-cap7 (another kernel session, so seconds are scaled). Each part keeps its own counter. A guard that fails speaks against entering the config.",
+  "rules": [
+    {
+      "name": "v8 part: calls before the first source edit are at least 2 lower",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": -2
+    },
+    {
+      "name": "v8 part: seconds to the first source edit are at least 15 lower",
+      "counter": "edit_s",
+      "on": "diff",
+      "max": -15
+    },
+    {
+      "name": "v8 part: at least half of the verifying sessions check and test in one call",
+      "counter": "verify_joint_share",
+      "on": "value",
+      "min": 0.5
+    },
+    {
+      "name": "v5 part: failed edit attempts are lower",
+      "counter": "failed_edit_attempts",
+      "on": "diff",
+      "max": -1
+    },
+    {
+      "name": "v5 part: seconds of failed edit attempts are lower",
+      "counter": "failed_edit_attempts_s",
+      "on": "diff",
+      "max": -0.1
+    },
+    {
+      "name": "v5 part: calls from the last source edit to the submit are lower by at least a third",
+      "counter": "after_edit_calls",
+      "on": "ratio",
+      "max": 0.667
+    },
+    {
+      "name": "guard: sessions without a source edit are at most 2 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 2
+    },
+    {
+      "name": "guard: sessions with an empty patch are at most 1 more",
+      "counter": "empty_patch",
+      "on": "diff",
+      "max": 1
+    },
+    {
+      "name": "guard: sessions that never submit are at most 1 more",
+      "counter": "no_submit",
+      "on": "diff",
+      "max": 1
+    },
+    {
+      "name": "guard: compactions per session are at most 0.3 higher",
+      "counter": "compactions",
+      "on": "diff",
+      "max": 0.3
+    },
+    {
+      "name": "guard: resolves at most 2 tasks fewer",
+      "counter": "resolved",
+      "on": "diff",
+      "min": -2
+    }
+  ]
+}
