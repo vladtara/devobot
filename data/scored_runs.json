@@ -14,5 +14,21 @@
     "public_resolved": 7,
     "public_tasks": 58,
     "note": "The interval is an upper bound on the run: it includes any wait in the queue, and scored_by_utc is the first time the score was seen."
+  },
+  {
+    "ref": "58288400",
+    "config": "v3-cap40 (candidates/v3-cap40/), 40 calls, 4.0 min cap",
+    "sent_utc": "2026-11-13T00:03:38Z",
+    "scored_by_utc": "2026-11-13T10:26:35Z",
+    "dev_mean_task_s": 215.55,
+    "dev_run": "31b-v3-dev40",
+    "dev_timing_meta": "results/kaggle/31b-v3-dev40/output/timing_meta.json",
+    "dev_timing_sha256": "dd91fa7246a5e37d3aa2c180ca9cbe6ed7abda7a52c13d65066c7d15a60d2543",
+    "cap_minutes": 4.0,
+    "startup_s": 467.8,
+    "hidden_tasks": 120,
+    "public_resolved": 9,
+    "public_tasks": 58,
+    "note": "The interval is an upper bound on the run: it includes any wait in the queue. sent_utc is the watcher log's submit line (results/submissions/watch-v3-cap40.log: \"2026-11-13T00:03:38Z submitted\"). scored_by_utc is the first poll line that shows the score (results/submissions/poll-2026-11-13.log: \"2026-11-13T10:26:35Z ... SubmissionStatus.COMPLETE,0.15\"); the last PENDING poll line before it is \"2026-11-13T10:21:34Z ... SubmissionStatus.PENDING\". dev_mean_task_s is the mean task time of the dev run at this cap by tools/timing.py (project, cap 4.0). public_resolved 9 is read from the displayed 0.15, which is 9 of 58 cut to two decimals."
   }
 ]
