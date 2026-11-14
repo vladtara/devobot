@@ -1,0 +1,401 @@
+"""Build the fresh dev set: snapshots, task files, gold file, bundle, manifest and notice.
+
+The 165 tasks of the public soundness dataset come from repositories other than the ones the agent
+was tuned on. Their snapshots in that dataset are `git archive` tarballs without `.git`, so the
+harness cannot tag a baseline or collect an agent patch from them. This tool fetches each base commit
+from GitHub, checks commit and tree against the dataset manifest, and packs a work tree with `.git`
+and the agent identity in the organizers' form. It writes two task files with the eight competition
+fields and an empty patch (pull request text or issue text as the statement), keeps the gold patches
+apart, and checks first that the task rows equal the pinned upstream parquet files.
+
+The dataset folder is read as data only. No repository code is run and no submodule is fetched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+GIT_ENV = {
+    'HOME': '/nonexistent',
+    'GIT_CONFIG_NOSYSTEM': '1',
+    'GIT_CONFIG_GLOBAL': '/dev/null',
+    'GIT_TERMINAL_PROMPT': '0',
+    'LC_ALL': 'C',
+    # Without an identity git writes the login and host name of this machine into the reflog.
+    'GIT_AUTHOR_NAME': 'Agent',
+    'GIT_COMMITTER_NAME': 'Agent',
+    'GIT_AUTHOR_EMAIL': 'agent@eval',
+    'GIT_COMMITTER_EMAIL': 'agent@eval',
+}
+FETCH_PAUSES = (2, 5, 8)
+TAR_MTIME = '2026-01-01 00:00:00'
+TASK_FIELDS = ('instance_id', 'repo', 'base_commit', 'patch', 'test_patch', 'problem_statement', 'hints_text',
+               'created_at')
+COMPARED_FIELDS = ('base_commit', 'patch', 'test_patch', 'problem_statement', 'created_at', 'FAIL_TO_PASS',
+                   'PASS_TO_PASS')
+UPSTREAM_COLUMNS = ['instance_id', 'repo', *COMPARED_FIELDS, 'pr_description']
+UPSTREAM_SPLITS = ('train', 'test')
+KAGGLE_DATASET = 'dmitriigluzdov/gemma-4-task-soundness-and-local-results'
+HEX40 = re.compile(r'[0-9a-f]{40}')
+SAFE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
+
+
+class BuildError(Exception):
+    pass
+
+
+def git(*args: str, cwd: Path | None = None, data: bytes | None = None) -> bytes:
+    """Run git without any user or system config, so the host's settings cannot change a snapshot."""
+    proc = subprocess.run(['git', *args], cwd=cwd, input=data, capture_output=True, env={**os.environ, **GIT_ENV})
+    if proc.returncode != 0:
+        raise BuildError(f'git {" ".join(args)} exited {proc.returncode}: {proc.stderr.decode(errors="replace").strip()}')
+    return proc.stdout
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch(work: Path, url: str, commit: str) -> None:
+    for pause in (*FETCH_PAUSES, None):
+        try:
+            git('-C', str(work), 'fetch', '--quiet', '--depth=1', '--end-of-options', url, commit)
+            return
+        except BuildError:
+            if pause is None:
+                raise
+            time.sleep(pause)
+
+
+def pack(work: Path, dest: Path) -> None:
+    tar = subprocess.Popen(['tar', '--sort=name', f'--mtime={TAR_MTIME}', '--owner=0', '--group=0', '--numeric-owner',
+                            '-cf', '-', '-C', str(work), '.'], stdout=subprocess.PIPE, env={**os.environ, 'LC_ALL': 'C'})
+    with open(dest, 'wb') as raw, gzip.GzipFile(filename='', mode='wb', fileobj=raw, compresslevel=6, mtime=0) as gz:
+        shutil.copyfileobj(tar.stdout, gz, 1 << 20)
+    if tar.wait() != 0:
+        raise BuildError(f'tar exited {tar.returncode} for {work}')
+
+
+def build_snapshot(url: str, base_commit: str, tree: str, dest: Path, work_root: Path) -> dict:
+    """Shallow-fetch the base commit, check commit, tree and a clean status, and pack the work tree with .git."""
+    work_root.mkdir(parents=True, exist_ok=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=dest.name + '.', dir=work_root))
+    partial = dest.with_name(dest.name + '.part')
+    try:
+        git('init', '--quiet', '--initial-branch=main', str(work))
+        fetch(work, url, base_commit)
+        git('-C', str(work), 'update-ref', 'refs/heads/main', 'FETCH_HEAD')
+        git('-C', str(work), 'reset', '--quiet', '--hard', 'main')
+        head = git('-C', str(work), 'rev-parse', 'HEAD').decode().strip()
+        if head != base_commit:
+            raise BuildError(f'{url}: HEAD is {head}, expected base commit {base_commit}')
+        got_tree = git('-C', str(work), 'rev-parse', 'HEAD^{tree}').decode().strip()
+        if got_tree != tree:
+            raise BuildError(f'{url}: tree of {base_commit} is {got_tree}, expected tree {tree}')
+        status = git('-C', str(work), 'status', '--porcelain')
+        if status:
+            raise BuildError(f'{url}: status not clean after checkout: {status.decode(errors="replace")[:200]}')
+        git('-C', str(work), 'config', 'user.email', 'agent@eval')
+        git('-C', str(work), 'config', 'user.name', 'Agent')
+        files = len(git('-C', str(work), 'ls-files', '-z').split(b'\0')) - 1
+        has_src_dir = (work / 'src').is_dir()
+        (work / '.git' / 'FETCH_HEAD').unlink(missing_ok=True)
+        shutil.rmtree(work / '.git' / 'hooks', ignore_errors=True)
+        shutil.rmtree(work / '.git' / 'logs', ignore_errors=True)
+        pack(work, partial)
+        partial.replace(dest)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {'snapshot_sha256': sha256_file(dest), 'snapshot_bytes': dest.stat().st_size, 'files': files,
+            'has_src_dir': has_src_dir}
+
+
+def pr_statement(pr_description: str) -> str:
+    """The competition statement is the pull request title, a blank line and the body; upstream has one newline."""
+    title, sep, body = pr_description.partition('\n')
+    return f'{title}\n\n{body}' if sep else pr_description
+
+
+def task_record(row: dict, statement: str) -> dict:
+    """The eight fields of a competition task, with no gold patch: the harness only fills an empty patch from its own secret."""
+    rec = {k: row[k] for k in TASK_FIELDS}
+    rec['patch'] = ''
+    rec['problem_statement'] = statement
+    return rec
+
+
+def touches_async(patch: str) -> bool:
+    return any(line.startswith(('+', '-', '@@')) and 'async def' in line for line in patch.splitlines())
+
+
+def differing_rows(tasks: list[dict], upstream: dict[str, dict]) -> list[str]:
+    """Ids whose content differs from the upstream row, or that upstream lacks. Repo names differ there in case only."""
+    out = []
+    for row in tasks:
+        up = upstream.get(row['instance_id'])
+        if (up is None or up['repo'].lower() != row['repo'].lower()
+                or any(list(up[k]) != list(row[k]) if k.endswith('_PASS') else up[k] != row[k]
+                       for k in COMPARED_FIELDS)):
+            out.append(row['instance_id'])
+    return out
+
+
+def make_bundle(snapshots: Path, dest: Path, ids: list[str] | None = None) -> str:
+    """One plain tar of the .tgz files under their bare names; the members are compressed already.
+
+    With `ids` it holds exactly those snapshots, so a folder left over from a larger build adds nothing.
+    """
+    paths = sorted(snapshots.glob('*.tgz')) if ids is None else [snapshots / f'{i}.tgz' for i in sorted(ids)]
+    partial = dest.with_name(dest.name + '.part')
+    with tarfile.open(partial, 'w', format=tarfile.GNU_FORMAT) as tar:
+        for path in paths:
+            info = tarfile.TarInfo(path.name)
+            info.size = path.stat().st_size
+            info.mode = 0o644
+            info.mtime = 0
+            with open(path, 'rb') as f:
+                tar.addfile(info, f)
+    partial.replace(dest)
+    return sha256_file(dest)
+
+
+def load_upstream(upstream_dir: Path) -> dict[str, dict]:
+    rows = {}
+    for split in UPSTREAM_SPLITS:
+        for row in pq.read_table(upstream_dir / f'{split}.parquet', columns=UPSTREAM_COLUMNS).to_pylist():
+            rows[row['instance_id']] = row
+    return rows
+
+
+def provenance_problems(sources: dict, upstream_dir: Path, tasks: list[dict], upstream: dict[str, dict]) -> list[str]:
+    problems = []
+    for src in sources['dataset_sources']:
+        got = sha256_file(upstream_dir / f'{src["split"]}.parquet')
+        if got != src['sha256']:
+            problems.append(f'{src["split"]}.parquet has sha256 {got}, the dataset records {src["sha256"]}')
+    problems += [f'{i}: differs from the upstream row' for i in differing_rows(tasks, upstream)]
+    return problems
+
+
+def format_problems(tasks: list[dict], meta: dict[str, dict]) -> list[str]:
+    """Values of the third-party manifest become git arguments and file names, so each must have its plain form."""
+    problems = []
+    for task in tasks:
+        task_id = task['instance_id']
+        m = meta.get(task_id)
+        if not SAFE_NAME.fullmatch(task_id):
+            problems.append(f'{task_id!r}: instance_id is not a plain file name')
+        if m is None:
+            problems.append(f'{task_id}: missing from the task manifest')
+            continue
+        for key in ('base_commit', 'original_tree'):
+            if not HEX40.fullmatch(str(m.get(key))):
+                problems.append(f'{task_id}: {key} {m.get(key)!r} is not 40 hex digits')
+        parts = str(m.get('canonical_repo')).split('/')
+        if len(parts) != 2 or not all(SAFE_NAME.fullmatch(p) for p in parts):
+            problems.append(f'{task_id}: canonical_repo {m.get("canonical_repo")!r} is not owner/name')
+    return problems
+
+
+def commit_problems(tasks: list[dict], meta: dict[str, dict], upstream: dict[str, dict]) -> list[str]:
+    """The snapshot is built at the manifest's commit, and the rows were checked at the upstream commit."""
+    problems = []
+    for task in tasks:
+        task_id = task['instance_id']
+        built_at, checked_at = meta[task_id]['base_commit'], upstream.get(task_id, {}).get('base_commit')
+        if built_at != checked_at:
+            problems.append(f'{task_id}: manifest base_commit {built_at} differs from the upstream {checked_at}')
+    return problems
+
+
+def tasks_word(count: int) -> str:
+    return f'{count} task' + ('' if count == 1 else 's')
+
+
+def id_set_problems(ids: set[str], folders: list[Path]) -> list[str]:
+    """A build into a folder that holds another id set would leave files that describe different tasks."""
+    problems = []
+    for folder in folders:
+        path = folder / 'manifest.json'
+        if path.is_file():
+            present = set(json.loads(path.read_text())['tasks'])
+            if present != ids:
+                problems.append(f'{path} describes {tasks_word(len(present))}, this run builds a different set of '
+                                f'{tasks_word(len(ids))}; pass --replace to overwrite it')
+    return problems
+
+
+def write_jsonl(path: Path, records: list[dict]) -> None:
+    path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+
+
+def notice_text(manifest: dict, revision: str) -> str:
+    repos: dict[str, dict] = {}
+    for task in manifest['tasks'].values():
+        entry = repos.setdefault(task['repo'], {'canonical': task['canonical_repo'], 'licenses': set(), 'tasks': 0})
+        entry['licenses'].add(task['license'])
+        entry['tasks'] += 1
+    lines = [
+        '# Notice',
+        '',
+        'This data set is derived from two sources.',
+        '',
+        f'- The Kaggle dataset `{KAGGLE_DATASET}` (CC BY 4.0): the choice of the sound tasks, their issue '
+        'statements, base commits, trees, repository licences and canonical repository names.',
+        '- The collection `whitecircle/swe-rebench-v2-clean-python-tasks` on Hugging Face at revision '
+        f'`{revision}` (CC-BY-4.0, derived from SWE-rebench V2): the task rows, including the pull request '
+        'descriptions.',
+        '',
+        'The snapshots hold source code of these repositories at the base commits, under their own licences:',
+        '',
+    ]
+    for repo in sorted(repos):
+        entry = repos[repo]
+        name = repo if entry['canonical'] == repo else f'{repo} (now {entry["canonical"]})'
+        lines.append(f'- {name}: {", ".join(sorted(entry["licenses"]))}, {tasks_word(entry["tasks"])}')
+    lines += [
+        '',
+        'Changes we made:',
+        '',
+        '- Snapshots rebuilt from GitHub at the base commits as a work tree with `.git` (one shallow commit, '
+        'the agent identity in `.git/config`), instead of `git archive` tarballs. Commit and tree are checked '
+        'against the dataset manifest.',
+        '- `tasks_pr.jsonl` takes its statements from the upstream `pr_description` (title, a blank line, the '
+        'body); `tasks_issue.jsonl` keeps the issue texts.',
+        '- Gold patches are kept apart in `gold.jsonl`; both task files carry an empty `patch`. `FAIL_TO_PASS` '
+        'and `PASS_TO_PASS` are left out of the task files.',
+        '',
+    ]
+    return '\n'.join(lines)
+
+
+def build_all(args: argparse.Namespace) -> int:
+    sources = json.loads((args.bundle / 'validation_sources.json').read_text())
+    tasks = [json.loads(line) for line in (args.bundle / 'validation_tasks.jsonl').read_text().splitlines() if line]
+    if args.task_id:
+        unknown = set(args.task_id) - {t['instance_id'] for t in tasks}
+        if unknown:
+            print(f'PROBLEM: unknown task ids: {", ".join(sorted(unknown))}')
+            return 1
+        wanted = set(args.task_id)
+        tasks = [t for t in tasks if t['instance_id'] in wanted]
+    meta = sources['task_manifest']
+    problems = format_problems(tasks, meta)
+    if not problems and not args.replace:
+        problems = id_set_problems({t['instance_id'] for t in tasks},
+                                   [f for f in (args.out, args.versioned) if f is not None])
+    if not problems:
+        upstream = load_upstream(args.upstream)
+        problems = provenance_problems(sources, args.upstream, tasks, upstream) + commit_problems(tasks, meta, upstream)
+    for p in problems:
+        print(f'PROBLEM: {p}')
+    if problems:
+        return 1
+    snapshots = args.out / 'snapshots'
+    work_root = args.out / 'work'
+
+    def one(task: dict) -> dict:
+        m = meta[task['instance_id']]
+        return build_snapshot(f'https://github.com/{m["canonical_repo"]}.git', m['base_commit'], m['original_tree'],
+                              snapshots / f'{task["instance_id"]}.tgz', work_root)
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {t['instance_id']: pool.submit(one, t) for t in tasks}
+    built, failed = {}, []
+    for task_id, future in futures.items():
+        try:
+            built[task_id] = future.result()
+        except BuildError as exc:
+            failed.append(f'{task_id}: {exc}')
+    shutil.rmtree(work_root, ignore_errors=True)
+    for f in failed:
+        print(f'PROBLEM: {f}')
+    if failed:
+        return 1
+
+    statements = {t['instance_id']: pr_statement(upstream[t['instance_id']]['pr_description']) for t in tasks}
+    pr_records = [task_record(t, statements[t['instance_id']]) for t in tasks]
+    write_jsonl(args.out / 'tasks_pr.jsonl', pr_records)
+    write_jsonl(args.out / 'tasks_issue.jsonl', [task_record(t, t['problem_statement']) for t in tasks])
+    write_jsonl(args.out / 'gold.jsonl', [{'instance_id': t['instance_id'], 'patch': t['patch']} for t in tasks])
+    write_jsonl(args.out / 'tasks_local.jsonl', [{**r, 'patch': t['patch']} for r, t in zip(pr_records, tasks)])
+    bundle = args.out / 'snapshots.bundle'
+    bundle_sha = make_bundle(snapshots, bundle, [t['instance_id'] for t in tasks])
+
+    by_split = {s['split']: s for s in sources['dataset_sources']}
+    revision = by_split['train']['revision']
+    manifest = {
+        'bundle': {'file': bundle.name, 'sha256': bundle_sha, 'bytes': bundle.stat().st_size},
+        'files': {name: {'sha256': sha256_file(args.out / name)} for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl')},
+        'upstream': {'revision': revision, 'train_sha256': by_split['train']['sha256'],
+                     'test_sha256': by_split['test']['sha256']},
+        'tasks': {},
+    }
+    for t in tasks:
+        task_id = t['instance_id']
+        m, info = meta[task_id], built[task_id]
+        manifest['tasks'][task_id] = {
+            'repo': t['repo'], 'canonical_repo': m['canonical_repo'], 'base_commit': m['base_commit'],
+            'tree': m['original_tree'], 'license': m['license'], 'snapshot_sha256': info['snapshot_sha256'],
+            'snapshot_bytes': info['snapshot_bytes'], 'has_src_dir': info['has_src_dir'],
+            'gold_async': touches_async(t['patch']), 'pr_chars': len(statements[task_id]),
+        }
+    manifest_text = json.dumps(manifest, indent=2) + '\n'
+    notice = notice_text(manifest, revision)
+    for folder in (args.out, args.versioned):
+        if folder is None:
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'manifest.json').write_text(manifest_text, encoding='utf-8')
+        (folder / 'NOTICE.md').write_text(notice, encoding='utf-8')
+    src_count = sum(info['has_src_dir'] for info in built.values())
+    print(f'{src_count} of {len(built)} snapshots have a top-level src directory; '
+          f'bundle {bundle.stat().st_size} bytes, sha256 {bundle_sha}')
+    print(f'{len(built)} snapshots, {len(built)} commits and trees equal to the manifest, '
+          f'{len(differing_rows(tasks, upstream))} differing rows')
+    return 0
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='command', required=True)
+    run = sub.add_parser('all', help='check provenance, then build snapshots, task files, bundle, manifest, notice')
+    run.add_argument('--bundle', type=Path, required=True,
+                     help='folder of the soundness dataset (validation_tasks.jsonl, validation_sources.json)')
+    run.add_argument('--upstream', type=Path, required=True, help='folder holding train.parquet and test.parquet')
+    run.add_argument('--out', type=Path, required=True, help='output folder for the large files')
+    run.add_argument('--versioned', type=Path, default=None, help='folder that gets copies of manifest.json and NOTICE.md')
+    run.add_argument('--workers', type=int, default=4)
+    run.add_argument('--task-id', action='append', default=[], help='build only this task (repeatable)')
+    run.add_argument('--replace', action='store_true',
+                     help='overwrite a build in --out or --versioned whose manifest holds another id set')
+    args = ap.parse_args(argv)
+    sys.exit(build_all(args))
+
+
+if __name__ == '__main__':
+    main()
