@@ -6,7 +6,10 @@ g0 applies the rule of gate G0 (candidates/adapter-probe.notes.md, with its two 
 results/probe/adapter_probe.json, results/probe/vllm_server_facts.json and results/llm_calls.json of the
 entry that names the adapter. Each rule reads pass, rerun or stop, and a rerun names the rerun to make.
 --probe-only reads a run that stopped after the probe: it has no task calls, so the routing rule is left out.
-Exit code 0 for pass, 2 for rerun, 3 for stop.
+A run whose run_meta.json says probe_only: true is read so without the flag; the flag is refused for a run
+whose run_meta.json does not say it.
+Exit code 0 for pass, 2 for rerun or a reading by hand (also when the probe wrote no report), 3 for stop,
+1 for a call the reader refuses or a file it cannot read.
 """
 
 from __future__ import annotations
@@ -79,8 +82,7 @@ def effect_row(counts: dict) -> dict:
         return row('effect', 'pass', f'applied on {applied} of {n} prompts (row 4)')
     if counts['silent'] == n:
         return row('effect', 'rerun', f'silent no-op: effect at most {NO_EFFECT_RATIO} times the noise on all {n} '
-                                      'prompts (row 3); one rerun with --alpha 64, not --alias-keys, which matches '
-                                      'no module on this build; still no effect: stop')
+                                      'prompts (row 3); one rerun with --alpha 64; still no effect: stop')
     return row('effect', 'rerun', f'probe too weak: applied on {applied} of {n} prompts (row 5); '
                                   'one rerun with --alpha 64')
 
@@ -96,16 +98,21 @@ def stable_row(counts: dict) -> dict:
 def speed_row(speed: dict, base: str, adapter: str, entry: dict | None) -> dict:
     try:
         b, a = speed[base], speed[adapter]
-        slowdowns = {'decode on the adapter server': b['decode_tps'] / a['decode_tps'],
+        decode = b['decode_tps'] / a['decode_tps']
+        slowdowns = {'decode on the adapter server': decode,
                      'prefill on the adapter server': a['prefill_s'] / b['prefill_s']}
     except (KeyError, TypeError, ZeroDivisionError):
         return row('speed', 'rerun', f'no speed figures for {base} and {adapter}; rerun with --probe-only')
     reference = REFERENCE_TPS.get((entry or {}).get('concurrency'))
     if reference and (entry or {}).get('tokens_per_s'):
+        # First amendment: decode is judged against the base on a server without an adapter only. Prefill has
+        # no such reference, so the on-server prefill ratio still decides.
         key = (f'adapter entry against the base on a server without an adapter '
                f'({reference} at concurrency {entry["concurrency"]})')
+        del slowdowns['decode on the adapter server']
         slowdowns = {key: reference / entry['tokens_per_s'], **slowdowns}
-        note = ''
+        note = (f'; decode on the adapter server {decode:.2f} is shown only, the entry decides decode; prefill is '
+                'read on the adapter server because there is no prefill reference')
     else:
         note = ('; no adapter entry calls at concurrency 1 or 3 were read, so this compares on the adapter '
                 'server only')
@@ -189,19 +196,37 @@ def prompt_rows(probe: dict) -> list[dict]:
 
 def cmd_g0(args: argparse.Namespace) -> int:
     results = Path(args.run_dir) / 'results'
-    probe = read_json(results / 'probe' / 'adapter_probe.json', 'no adapter_probe.json: the probe did not finish, '
-                                                                'see the kernel log')
+    meta_path = results / 'run_meta.json'
+    meta = read_json(meta_path, 'unreadable') if meta_path.exists() else None
+    probe_only = args.probe_only
+    if meta is not None:
+        marked = meta.get('probe_only') is True
+        if probe_only and not marked:
+            raise SystemExit(f'{meta_path}: this run is not probe-only (no probe_only: true); '
+                             'read it without --probe-only')
+        if marked and not probe_only:
+            # Every rerun of the table is probe-only; reading its empty call list would stop the route.
+            print(f'{meta_path} says probe_only: true, so the run is read as probe-only')
+        probe_only = marked
+    probe_path = results / 'probe' / 'adapter_probe.json'
+    if not probe_path.exists():
+        detail = (f'the probe wrote no report ({probe_path} is missing); read the server start in '
+                  'results/probe/vllm_server.log and the kernel log by hand (rows 1 and 2)')
+        print(f'G0: rerun: {detail}')
+        if args.json:
+            Path(args.json).write_text(json.dumps({'verdict': 'rerun', 'rows': [row('probe', 'rerun', detail)]},
+                                                  indent=1) + '\n')
+        return EXIT_CODES['rerun']
+    probe = read_json(probe_path, 'unreadable')
     facts_path = results / 'probe' / 'vllm_server_facts.json'
     facts = read_json(facts_path, 'unreadable') if facts_path.exists() else {}
     call_models, entry = None, None
-    if not args.probe_only:
+    if not probe_only:
         calls = read_json(results / 'llm_calls.json', 'no llm_calls.json; pass --probe-only for a probe-only run')
         agent = [c for c in calls if c.get('kind') != 'compaction']
         # The compaction summarizer is the harness's own call, not the agent's, so routing reads agent calls.
         call_models = [c.get('model') for c in agent]
-        meta_path = results / 'run_meta.json'
-        meta = read_json(meta_path, 'unreadable') if meta_path.exists() else {}
-        concurrency = (meta.get('run_cfg') or {}).get('concurrency')
+        concurrency = ((meta or {}).get('run_cfg') or {}).get('concurrency')
         entry = entry_speed(calls, int(concurrency) if concurrency is not None else None)
         print(f'agent calls {len(agent)}, compaction calls {len(calls) - len(agent)} to '
               f'{", ".join(sorted({str(c.get("model")) for c in calls if c.get("kind") == "compaction"})) or "none"}; '

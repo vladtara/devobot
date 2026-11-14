@@ -80,9 +80,10 @@ def test_g0_passes_an_applied_stable_fast_adapter():
     assert ag.verdict(rows) == 'pass' and [r['reading'] for r in rows] == ['pass'] * 5
 
 
-def test_g0_asks_for_the_alias_variant_when_nothing_moves():
+def test_g0_asks_for_alpha_64_only_when_nothing_moves():
+    # Second amendment: the duplicate key names match no module on this build, so the detail names none.
     rows = run(effect=0.0)
-    assert ag.verdict(rows) == 'rerun' and 'alias-keys' in rows[0]['detail']
+    assert ag.verdict(rows) == 'rerun' and 'alpha 64' in rows[0]['detail'] and 'alias' not in rows[0]['detail']
 
 
 def test_g0_asks_for_a_stronger_probe_between_the_two_thresholds():
@@ -215,7 +216,10 @@ def test_g0_cli_probe_only_skips_routing_and_reports_a_missing_probe(tmp_path, c
     (results / 'llm_calls.json').write_text('[]')
     with pytest.raises(SystemExit) as stop:
         ag.main(['g0', str(tmp_path), '--probe-only'])
-    assert 'adapter_probe.json' in str(stop.value.code)
+    # A start failure leaves no report; that is read by hand from the log, never the stop code.
+    lines = capsys.readouterr().out.splitlines()
+    assert stop.value.code == ag.EXIT_CODES['rerun'] and len(lines) == 1
+    assert 'wrote no report' in lines[0] and 'by hand' in lines[0]
     (results / 'probe' / 'adapter_probe.json').write_text(json.dumps(dk.adapter_probe(fake_server(3.0), rounds=2)))
     with pytest.raises(SystemExit) as stop:
         ag.main(['g0', str(tmp_path), '--probe-only'])
@@ -234,3 +238,58 @@ def test_the_noise_floor_keeps_an_exactly_repeating_base_from_deciding_alone():
     # The fake base repeats itself exactly, so without the floor every ratio would be infinite.
     assert 'silent no-op' in run(effect=0.06)[0]['detail']
     assert run(effect=3.0, jitter=0.1)[1]['reading'] == 'pass'
+
+
+def probe_with_speed(base_decode, adapter_decode, base_prefill=9.0, adapter_prefill=9.0):
+    probe = dk.adapter_probe(fake_server(3.0), rounds=2)
+    probe['speed'] = {'base': {'decode_tps': base_decode, 'prefill_s': base_prefill},
+                      'probe': {'decode_tps': adapter_decode, 'prefill_s': adapter_prefill}}
+    return probe
+
+
+def test_g0_speed_lets_the_entry_alone_decide_decode_when_it_is_read():
+    # First amendment: the base on the adapter's server is no reference, so its 1.39 is shown, not applied.
+    probe = probe_with_speed(46.0, 33.0)
+    rows = ag.g0_rows(probe, {'kv_cache_tokens': 46080}, ['probe'], entry={'concurrency': 3, 'tokens_per_s': 25.0})
+    assert rows[2]['reading'] == 'pass' and ag.verdict(rows) == 'pass'
+    assert '1.04' in rows[2]['detail'] and '1.39' in rows[2]['detail'] and 'shown only' in rows[2]['detail']
+
+
+def test_g0_speed_still_stops_on_prefill_on_the_adapter_server_when_the_entry_is_read():
+    probe = probe_with_speed(33.0, 33.0, adapter_prefill=12.6)
+    rows = ag.g0_rows(probe, {'kv_cache_tokens': 46080}, ['probe'], entry={'concurrency': 3, 'tokens_per_s': 25.0})
+    assert rows[2]['reading'] == 'stop' and 'prefill on the adapter server 1.40' in rows[2]['detail']
+    assert 'no prefill reference' in rows[2]['detail']
+
+
+def test_g0_speed_without_entry_calls_stops_on_the_on_server_decode_ratio():
+    probe = probe_with_speed(46.0, 33.0)
+    rows = ag.g0_rows(probe, {'kv_cache_tokens': 46080}, None)
+    assert rows[2]['reading'] == 'stop' and 'decode on the adapter server 1.39' in rows[2]['detail']
+    assert 'adapter server only' in rows[2]['detail']
+
+
+def write_probe_only_output(root, meta):
+    results = root / 'results'
+    (results / 'probe').mkdir(parents=True)
+    (results / 'probe' / 'adapter_probe.json').write_text(json.dumps(dk.adapter_probe(fake_server(3.0), rounds=2)))
+    (results / 'probe' / 'vllm_server_facts.json').write_text(json.dumps({'kv_cache_tokens': 46080}))
+    (results / 'llm_calls.json').write_text('[]')
+    (results / 'run_meta.json').write_text(json.dumps(meta))
+
+
+def test_g0_cli_reads_a_probe_only_run_as_such_without_the_flag(tmp_path, capsys):
+    # The kernel marks the run; a forgotten flag must not turn a rerun into a stop of the route.
+    write_probe_only_output(tmp_path, {'label': 'on', 'probe_only': True, 'tasks': 0})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g0', str(tmp_path)])
+    out = capsys.readouterr().out
+    assert stop.value.code == 0 and 'G0: pass' in out and 'routing' not in out and 'probe-only' in out
+
+
+def test_g0_cli_refuses_the_flag_for_a_run_that_is_not_probe_only(tmp_path):
+    write_probe_only_output(tmp_path, {'label': 'on', 'run_cfg': {'concurrency': 3}, 'tasks': 3})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g0', str(tmp_path), '--probe-only'])
+    assert stop.value.code not in ag.EXIT_CODES.values()
+    assert 'not probe-only' in str(stop.value.code) and 'run_meta.json' in str(stop.value.code)
