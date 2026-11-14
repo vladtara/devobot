@@ -299,3 +299,25 @@ def test_layers_to_transform_must_cover_the_adapter_layers(tmp_path):
     for layers in (None, [0, 1]):
         out, shapes = reference_adapter(tmp_path, layers_to_transform=layers)
         assert tl.adapter_problems(out, shapes, sample) == []
+
+
+def test_the_load_arguments_give_the_text_model_sdpa_and_leave_the_towers_alone(tmp_path, monkeypatch):
+    # The quantization config needs compressed_tensors, absent here; the stub records what load_base would pass.
+    monkeypatch.setattr(tl, 'CompressedTensorsConfig', lambda **k: ('quantization', k))
+    kwargs = tl.load_kwargs('cpu')
+    assert kwargs.pop('quantization_config') == ('quantization', {'dequantize': True})
+    text = {**tiny_text(False, 0), 'num_hidden_layers': 3,
+            'layer_types': ['sliding_attention'] * 2 + ['full_attention']}
+    audio = {'hidden_size': 32, 'num_hidden_layers': 1, 'num_attention_heads': 2, 'subsampling_conv_channels': [8, 4],
+             'output_proj_dims': 64}
+    vision = {'hidden_size': 32, 'intermediate_size': 64, 'num_hidden_layers': 1, 'num_attention_heads': 2,
+              'num_key_value_heads': 2, 'head_dim': 16, 'position_embedding_size': 64}
+    Gemma4ForConditionalGeneration(Gemma4Config(text_config=text, audio_config=audio,
+                                                vision_config=vision)).save_pretrained(tmp_path / 'm')
+    with pytest.raises(ValueError, match='Gemma4AudioModel'):
+        Gemma4ForConditionalGeneration.from_pretrained(tmp_path / 'm', **{**kwargs, 'attn_implementation': 'sdpa'})
+    model = Gemma4ForConditionalGeneration.from_pretrained(tmp_path / 'm', **kwargs)
+    assert model.model.language_model.config._attn_implementation == 'sdpa'
+    assert model.config.get_text_config()._attn_implementation == 'sdpa'
+    assert model.model.audio_tower.config._attn_implementation == 'eager'
+    assert model.model.vision_tower.config._attn_implementation == 'sdpa'

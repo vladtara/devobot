@@ -81,8 +81,14 @@ def module_shapes_of(model: torch.nn.Module, names: list[str]) -> dict[str, tupl
     return shapes
 
 
-def config_shapes(text_cfg: dict) -> dict[str, tuple[int, int]]:
-    """Module shapes from a text config, by the rules of target_modules and transformers' Gemma 4 layers."""
+def config_shapes(config: dict) -> dict[str, tuple[int, int]]:
+    """Module shapes from config.json as a dict, the whole file or its text_config, by the rules of target_modules
+    and transformers' Gemma 4 layers."""
+    text_cfg = config.get('text_config', config)
+    # transformers reads a missing global_head_dim as 512 and a null num_global_key_value_heads as the plain count.
+    text_cfg = {**text_cfg, 'global_head_dim': text_cfg.get('global_head_dim', 512),
+                'num_global_key_value_heads': text_cfg.get('num_global_key_value_heads')
+                or text_cfg['num_key_value_heads']}
     count = text_cfg['num_hidden_layers']
     first_shared = count - (text_cfg.get('num_kv_shared_layers') or 0)
     shapes = {}
@@ -99,9 +105,9 @@ def config_shapes(text_cfg: dict) -> dict[str, tuple[int, int]]:
     return shapes
 
 
-def shape_differences(model: torch.nn.Module, names: list[str], text_cfg: dict) -> list[str]:
-    """Where the modules picked for training differ from those the text config implies, by name or shape."""
-    got, want = module_shapes_of(model, names), config_shapes(text_cfg)
+def shape_differences(model: torch.nn.Module, names: list[str], config: dict) -> list[str]:
+    """Where the modules picked for training differ from those the config implies, by name or shape."""
+    got, want = module_shapes_of(model, names), config_shapes(config)
     differences = [f'module {n} is picked but the config implies no such module' for n in sorted(set(got) - set(want))]
     differences += [f'module {n} is implied by the config but not picked' for n in sorted(set(want) - set(got))]
     differences += [f'module {n} has shape {list(got[n])}, the config implies {list(want[n])}'
@@ -124,10 +130,16 @@ def projection_problems(model: torch.nn.Module) -> list[str]:
     return problems
 
 
+def load_kwargs(device: str, dtype=torch.bfloat16) -> dict:
+    """The keyword arguments of load_base's from_pretrained. A plain 'sdpa' reaches every sub-config, and the audio
+    tower of E2B and E4B refuses it, so sdpa is asked for the text model only; the towers keep transformers' choice
+    (sdpa where the tower supports it, eager otherwise)."""
+    return {'quantization_config': CompressedTensorsConfig(dequantize=True), 'dtype': dtype,
+            'attn_implementation': {'text_config': 'sdpa'}, 'device_map': {'': device}}
+
+
 def load_base(model_dir: Path, device: str, dtype=torch.bfloat16) -> Gemma4ForConditionalGeneration:
-    model = Gemma4ForConditionalGeneration.from_pretrained(
-        model_dir, quantization_config=CompressedTensorsConfig(dequantize=True), dtype=dtype,
-        attn_implementation='sdpa', device_map={'': device})
+    model = Gemma4ForConditionalGeneration.from_pretrained(model_dir, **load_kwargs(device, dtype))
     packed = [n for n, _ in [*model.named_parameters(), *model.named_buffers()] if 'weight_packed' in n]
     assert not packed, f'{len(packed)} packed weights left after dequantizing, first {packed[0]}'
     problems = projection_problems(model)
@@ -568,7 +580,7 @@ def cmd_train(args) -> int:
     text_cfg = model.config.get_text_config()
     names = target_modules(model, text_cfg)
     # The loaded config folds the global head sizes into per_layer_config, so the shapes come from the file.
-    raw_cfg = json.loads((Path(args.model) / 'config.json').read_text())['text_config']
+    raw_cfg = json.loads((Path(args.model) / 'config.json').read_text())
     differences = shape_differences(model, names, raw_cfg)
     if differences:
         print(f'{len(differences)} differences between the modules picked and the config; nothing trained:',
@@ -616,7 +628,7 @@ def cmd_check(args) -> int:
     adapter_dir = Path(args.adapter_dir)
     reference = json.loads((Path(args.sample) / 'adapter_config.json').read_text())
     if args.config:
-        shapes = config_shapes(json.loads(Path(args.config).read_text())['text_config'])
+        shapes = config_shapes(json.loads(Path(args.config).read_text()))
     else:
         path = Path(args.shapes) if args.shapes else adapter_dir / 'module_shapes.json'
         shapes = {k: tuple(v) for k, v in json.loads(path.read_text()).items()}

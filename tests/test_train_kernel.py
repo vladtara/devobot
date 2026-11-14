@@ -82,3 +82,35 @@ def test_targets_seeds_torch_before_the_attach(kernel):
     torch.rand(10)
     kernel.targets(Tl, model, {'modules': 0, 'trainable': 6})
     assert torch.equal(draws[0], draws[1])
+
+
+def fake_install(kernel, monkeypatch, tmp_path, versions: list) -> list:
+    """install() on a fake dataset; VERSIONS are the torchao versions pip reports, one per lookup."""
+    calls = []
+    data = tmp_path / 'data'
+    data.mkdir()
+    for name in kernel.CODE_FILES:
+        (data / name).write_text('')
+    monkeypatch.setattr(kernel, 'CODE', tmp_path / 'code')
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    monkeypatch.setattr(kernel.subprocess, 'run', lambda args, **k: calls.append(args[3:]))
+    monkeypatch.setattr(kernel, 'installed_version', lambda name: versions.pop(0) if name == 'torchao' else '1')
+    kernel.install(data)
+    return calls
+
+
+def test_install_uninstalls_an_old_torchao_after_the_pins(kernel, monkeypatch, tmp_path, capsys):
+    calls = fake_install(kernel, monkeypatch, tmp_path, ['0.10.0', None])
+    assert [c[:1] for c in calls] == [['install'], ['uninstall']] and calls[1][-1] == 'torchao' and '-y' in calls[1]
+    assert 'rehearsal: torchao 0.10.0 was present' in capsys.readouterr().out
+
+
+def test_install_says_when_torchao_is_absent(kernel, monkeypatch, tmp_path, capsys):
+    calls = fake_install(kernel, monkeypatch, tmp_path, [None])
+    assert [c[:1] for c in calls] == [['install']]
+    assert 'rehearsal: torchao absent' in capsys.readouterr().out
+
+
+def test_install_fails_when_torchao_survives_the_uninstall(kernel, monkeypatch, tmp_path):
+    with pytest.raises(AssertionError, match='torchao'):
+        fake_install(kernel, monkeypatch, tmp_path, ['0.10.0', '0.10.0'])

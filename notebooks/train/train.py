@@ -121,11 +121,33 @@ def find_model() -> tuple[str, Path]:
     raise FileNotFoundError(f'none of {list(MODELS)} is mounted under /kaggle/input')
 
 
+def installed_version(name: str) -> str | None:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def drop_torchao() -> None:
+    """peft 0.21.1 raises ImportError when it creates a LoRA module beside a torchao older than 0.16, and Kaggle's
+    image holds 0.10.0. Nothing here uses torchao, and it must go before anything imports peft."""
+    version = installed_version('torchao')
+    if version is None:
+        say('torchao absent')
+        return
+    subprocess.run([sys.executable, '-m', 'pip', 'uninstall', '-y', '-q', 'torchao'], check=True)
+    importlib.invalidate_caches()
+    left = installed_version('torchao')
+    assert left is None, f'torchao {left} is still installed after pip uninstall'
+    say(f'torchao {version} was present and is uninstalled')
+
+
 def install(data: Path) -> None:
     packages = ['-r', str(data / 'train_requirements.txt')]
     if importlib.util.find_spec('pytest') is None:
         packages.append(PYTEST_PIN)
     subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *packages], check=True)
+    drop_torchao()
     CODE.mkdir(parents=True, exist_ok=True)
     for name in CODE_FILES:
         shutil.copy2(data / name, CODE / name)

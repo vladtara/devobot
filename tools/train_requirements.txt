@@ -1,3 +1,4 @@
+# No torchao older than 0.16 may be installed: peft 0.21.1 then raises ImportError on creating a LoRA module.
 transformers==5.22.2
 compressed-tensors==0.15.0.1
 peft==0.21.1
