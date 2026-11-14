@@ -227,6 +227,7 @@ def test_sync_rewrites_only_the_carried_blocks_and_check_sees_the_difference(tmp
     eval_py.write_text('before\n# >>> devset:shared\nold\n# <<< devset:shared\nafter\n')
     soundness_py.write_text(
         '# >>> devset:shared\nold\n# <<< devset:shared\n# >>> devset:sweep\nold\n# <<< devset:sweep\n')
+    write_teacher_kernel(tmp_path)
     assert dk.main(['check', '--root', str(tmp_path)]) == 1
     assert dk.main(['sync', '--root', str(tmp_path)]) == 0
     assert dk.main(['check', '--root', str(tmp_path)]) == 0
@@ -239,11 +240,19 @@ def test_sync_rewrites_only_the_carried_blocks_and_check_sees_the_difference(tmp
         assert dk.block_of(soundness_py.read_text(), name) == dk.block_of(canonical, name)
 
 
+def write_teacher_kernel(root):
+    """The teacher kernel with its two blocks, so a minimal root has every kernel that KERNELS names."""
+    (root / 'notebooks' / 'teacher').mkdir(parents=True)
+    (root / 'notebooks' / 'teacher' / 'teacher.py').write_text(
+        '# >>> devset:shared\n# <<< devset:shared\n# >>> devset:teacher\n# <<< devset:teacher\n')
+
+
 def kernel_root(tmp_path, soundness_text):
     (tmp_path / 'notebooks' / 'eval').mkdir(parents=True)
     (tmp_path / 'notebooks' / 'soundness').mkdir(parents=True)
     (tmp_path / 'notebooks' / 'eval' / 'eval.py').write_text('no blocks here\n')
     (tmp_path / 'notebooks' / 'soundness' / 'soundness.py').write_text(soundness_text)
+    write_teacher_kernel(tmp_path)
     return tmp_path
 
 

@@ -1,0 +1,19 @@
+{
+  "id": "surtrootsurtroot/devobot-teacher",
+  "title": "devobot-teacher",
+  "code_file": "teacher.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_internet": "true",
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461",
+  "dataset_sources": [
+    "metric/gemma-4-developer-agent-wheelhouse",
+    "surtrootsurtroot/devobot-train",
+    "surtrootsurtroot/devobot-teacher-runs"
+  ],
+  "competition_sources": ["gemma-4-developer-agent"],
+  "kernel_sources": [],
+  "model_sources": []
+}

@@ -10,6 +10,19 @@ A run whose run_meta.json says probe_only: true is read so without the flag; the
 whose run_meta.json does not say it.
 Exit code 0 for pass, 2 for rerun or a reading by hand (also when the probe wrote no report), 3 for stop,
 1 for a call the reader refuses or a file it cannot read.
+
+  adapter_gate.py g1 SUMMARY_JSON --ref gemma [--scale-budget 53] (--sound-tasks N | --sound-list FILE) [--json OUT]
+
+g1 applies the rule of gate G1 with amendments A1, A2 and A4 to the summary.json that
+tools/kaggle_teacher.py summarize writes. A teacher passes when it verifies at least 5 tasks more than the
+reference (6 when two teachers are read against one reference), counted over the tasks both arms ran, returns
+thought text in at least 90 percent of the calls of its verified sessions, and its sessions that pass every filter
+of A1, projected to the sound pool and the scale budget, number at least 400. The reference must return thought
+text as often, or no teacher is read. --sound-list also holds the projection to 16 sessions per repository, with
+the repositories of data/train/pool.jsonl.
+No reading is given, and the exit code is 1, when the summary lacks its token budget B, when an arm ran fewer than
+90 percent of the tasks asked or has a session the budget guard skipped, or when more than 10 percent of an arm's
+calls were priced by fallback. Otherwise exit code 0 when a teacher passes, 3 when none does.
 """
 
 from __future__ import annotations
@@ -41,6 +54,18 @@ NO_ADAPTER = ('no adapter is listed by /v1/models; read results/probe/vllm_serve
               'fixed once and rerun with --probe-only (row 2), a second failure stops')
 READINGS = ('pass', 'rerun', 'stop')
 EXIT_CODES = {'pass': 0, 'rerun': 2, 'stop': 3}
+# G1 with amendments A1 and A4: margin of one teacher (two teachers ask one more), thought share, projected
+# sessions, the scale budget in dollars, sessions per task at scale and per repository after selection.
+MARGIN_MIN = 5
+REASONING_MIN = 0.90
+YIELD_MIN = 400
+# The 56 dollars of Phase 2 less the router's 5.5 percent fee on credit purchases, which A4 counts in the total.
+SCALE_BUDGET = 53.0
+RAN_MIN = 0.90
+FALLBACK_MAX = 0.10
+SCALE_SAMPLES = 2
+REPO_CAP = 16
+POOL = Path(__file__).resolve().parent.parent / 'data' / 'train' / 'pool.jsonl'
 
 
 def row(rule: str, reading: str, detail: str) -> dict:
@@ -247,6 +272,140 @@ def cmd_g0(args: argparse.Namespace) -> int:
     return EXIT_CODES[result]
 
 
+def margin_min(teachers: int) -> int:
+    # A4: two teachers read against one reference give two chances to pass by luck.
+    return MARGIN_MIN + 1 if teachers >= 2 else MARGIN_MIN
+
+
+def g1_projection(arm: dict, scale_budget: float, sound_tasks: int, samples: int,
+                  repo_tasks: dict[str, int] | None = None) -> int:
+    """Sessions passing every filter of A1 at scale: the sessions the budget buys on the sound pool, times the
+    arm's share of such sessions, and at most REPO_CAP of them per repository when the repositories are known."""
+    sessions = arm.get('sessions') or 0
+    if not sessions:
+        return 0
+    if repo_tasks is not None:
+        sound_tasks = sum(repo_tasks.values())
+    ceiling = samples * sound_tasks
+    per_session = arm['cost_usd'] / sessions
+    bought = min(scale_budget / per_session, ceiling) if per_session > 0 else ceiling
+    share = len(arm['kept']) / sessions
+    if repo_tasks is None:
+        return int(bought * share)
+    fill = bought / ceiling if ceiling else 0.0
+    return int(sum(min(REPO_CAP, samples * n * fill * share) for n in repo_tasks.values()))
+
+
+def g1_rows(arms: dict, ref: str, scale_budget: float, sound_tasks: int, samples: int = SCALE_SAMPLES,
+            repo_tasks: dict[str, int] | None = None) -> list[dict]:
+    """One row per teacher: b, c and the margin against the reference, the thought share, the projection."""
+    if ref not in arms:
+        raise ValueError(f'reference arm {ref!r} is not in the summary, which has {", ".join(arms)}')
+    reference = arms[ref]
+    ref_share = reference.get('reasoning_share') or 0.0
+    need = margin_min(len(arms) - 1)
+    rows = []
+    for name, arm in arms.items():
+        if name == ref:
+            continue
+        # Paired over the tasks both arms ran, so a task one arm never ran is no gain for the other.
+        paired = set(arm['ran_tasks']) & set(reference['ran_tasks'])
+        mine, theirs = set(arm['verified']) & paired, set(reference['verified']) & paired
+        b, c = len(mine - theirs), len(theirs - mine)
+        share = arm.get('reasoning_share') or 0.0
+        sessions = arm.get('sessions') or 0
+        projected = g1_projection(arm, scale_budget, sound_tasks, samples, repo_tasks)
+        reasons = []
+        if ref_share < REASONING_MIN:
+            reasons.append(f'the reference {ref} returned thought text in {ref_share:.0%} of its calls, below '
+                           f'{REASONING_MIN:.0%}, so no teacher is read against it (A2)')
+        if b - c < need:
+            reasons.append(f'margin {b - c} (b {b}, c {c}) is below {need}')
+        if share < REASONING_MIN:
+            reasons.append(f'thought text in {share:.0%} of the calls of verified sessions, below {REASONING_MIN:.0%}')
+        if projected < YIELD_MIN:
+            reasons.append(f'projected {projected} sessions that pass every filter, below {YIELD_MIN}')
+        rows.append({'arm': name, 'paired': len(paired), 'b': b, 'c': c, 'margin': b - c, 'margin_min': need,
+                     'verified': len(arm['verified']),
+                     'reasoning_share': share, 'sessions': sessions, 'kept': len(arm['kept']),
+                     'dollars_per_session': arm['cost_usd'] / sessions if sessions else None,
+                     'projected': projected, 'reading': 'stop' if reasons else 'pass',
+                     'detail': '; '.join(reasons) if reasons else
+                     f'margin {b - c} of at least {need}, thought share {share:.0%}, projected {projected}'})
+    return rows
+
+
+def g1_choice(rows: list[dict]) -> str | None:
+    """The passing teacher with the largest margin, the cheaper one on a tie; None when none passes."""
+    passing = [r for r in rows if r['reading'] == 'pass']
+    if not passing:
+        return None
+    return max(passing, key=lambda r: (r['margin'], -(r['dollars_per_session'] or 0.0)))['arm']
+
+
+def sound_repositories(sound_list: Path, pool: Path) -> dict[str, int]:
+    ids = [line.strip() for line in sound_list.read_text().splitlines() if line.strip()]
+    repos = {row['instance_id']: row['repo'] for row in map(json.loads, pool.read_text().splitlines()) if row}
+    missing = [i for i in ids if i not in repos]
+    if missing:
+        raise SystemExit(f'{sound_list}: task ids not in {pool}: {", ".join(missing[:5])}')
+    counts: dict[str, int] = {}
+    for i in ids:
+        counts[repos[i]] = counts.get(repos[i], 0) + 1
+    return counts
+
+
+def g1_problems(summary: dict) -> list[str]:
+    """Why a summary gives no G1 reading: no token budget, an arm that ran too few tasks or skipped sessions, an
+    arm whose dollars rest on fallback prices."""
+    problems = [] if summary.get('token_budget') is not None else [
+        'the summary has no token budget B; rerun kaggle_teacher.py summarize --token-budget B']
+    for name, arm in summary['arms'].items():
+        asked, ran = arm['tasks_asked'], len(arm['ran_tasks'])
+        if ran < RAN_MIN * asked:
+            problems.append(f'{name} ran {ran} of {asked} tasks, below {RAN_MIN:.0%}')
+        if arm['skipped_sessions']:
+            problems.append(f'{name} has {arm["skipped_sessions"]} skipped sessions')
+        if arm['cost_fallback_calls'] > FALLBACK_MAX * arm['calls']:
+            problems.append(f'{name} priced {arm["cost_fallback_calls"]} of {arm["calls"]} calls by fallback, above '
+                            f'{FALLBACK_MAX:.0%}')
+    return problems
+
+
+def cmd_g1(args: argparse.Namespace) -> int:
+    summary = read_json(Path(args.summary), 'unreadable')
+    repo_tasks = sound_repositories(Path(args.sound_list), Path(args.pool)) if args.sound_list else None
+    sound_tasks = sum(repo_tasks.values()) if repo_tasks is not None else args.sound_tasks
+    try:
+        print(f'token budget B {summary.get("token_budget")}')
+        for name, arm in summary['arms'].items():
+            print(f'{name}: asked {arm["tasks_asked"]}, ran {len(arm["ran_tasks"])}, skipped '
+                  f'{arm["skipped_sessions"]}, failed {arm["failed_sessions"]}, transient model errors '
+                  f'{arm["transient_model_errors"]}; {arm["cost_fallback_calls"]} of {arm["calls"]} calls priced by '
+                  f'fallback')
+        problems = g1_problems(summary)
+        if problems:
+            print('no G1 reading: ' + '; '.join(problems))
+            return 1
+        rows = g1_rows(summary['arms'], args.ref, args.scale_budget, sound_tasks, args.samples, repo_tasks)
+    except (KeyError, TypeError, ValueError) as e:
+        raise SystemExit(f'{args.summary}: {e!r}')
+    print(f'reference {args.ref}: {len(summary["arms"][args.ref]["verified"])} verified, thought share '
+          f'{summary["arms"][args.ref].get("reasoning_share")}; {sound_tasks} sound tasks, scale budget '
+          f'{args.scale_budget:g} dollars, {args.samples} samples per task')
+    print('arm        paired   b   c  margin  share  $/session  kept/sessions  projected  reading')
+    for r in rows:
+        cost = f'{r["dollars_per_session"]:.4f}' if r['dollars_per_session'] is not None else '-'
+        print(f'{r["arm"]:10s} {r["paired"]:6d} {r["b"]:3d} {r["c"]:3d}  {r["margin"]:4d}    '
+              f'{r["reasoning_share"]:.2f}  {cost:>9s}  {r["kept"]:>5d}/{r["sessions"]:<7d}  {r["projected"]:9d}  {r["reading"]}')
+        print(f'           {r["detail"]}')
+    choice = g1_choice(rows)
+    print(f'\nG1: {choice or "stop"}')
+    if args.json:
+        Path(args.json).write_text(json.dumps({'choice': choice, 'rows': rows}, indent=1) + '\n')
+    return EXIT_CODES['pass'] if choice else EXIT_CODES['stop']
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -257,6 +416,19 @@ def main(argv: list[str] | None = None) -> None:
                     help='tokens the KV cache must hold (default: %(default)s)')
     g0.add_argument('--json', help='also write the rows and the per-prompt table to this file')
     g0.set_defaults(fn=cmd_g0)
+    g1 = sub.add_parser('g1', help='apply the rule of gate G1 to a summarized teacher pilot')
+    g1.add_argument('summary', metavar='SUMMARY_JSON', help='results/teacher/<label>/summary.json')
+    g1.add_argument('--ref', required=True, help='name of the reference arm')
+    g1.add_argument('--scale-budget', type=float, default=SCALE_BUDGET,
+                    help='call dollars of the scale phase (default %(default)g: the 56 dollars of A4 less the '
+                         '5.5 percent purchase fee)')
+    g1.add_argument('--samples', type=int, default=SCALE_SAMPLES, help='sessions per task at scale')
+    sound = g1.add_mutually_exclusive_group(required=True)
+    sound.add_argument('--sound-tasks', type=int, help='number of sound pool tasks')
+    sound.add_argument('--sound-list', help='the sound list; also holds the projection to 16 per repository')
+    g1.add_argument('--pool', default=str(POOL), help='pool list with the repository of each task')
+    g1.add_argument('--json', help='also write the rows to this file')
+    g1.set_defaults(fn=cmd_g1)
     args = parser.parse_args(argv)
     sys.exit(args.fn(args))
 

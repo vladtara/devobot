@@ -176,10 +176,10 @@ def dataset_exists(dataset: str = DATASET) -> bool:
     return res.returncode == 0 and 'not found' not in (res.stdout + res.stderr).lower()
 
 
-def wait_dataset_ready(timeout: int = 900) -> None:
+def wait_dataset_ready(timeout: int = 900, dataset: str = DATASET) -> None:
     t0 = time.time()
     while time.time() - t0 < timeout:
-        res = kaggle('datasets', 'status', DATASET, check=False, capture=True)
+        res = kaggle('datasets', 'status', dataset, check=False, capture=True)
         text = (res.stdout + res.stderr).strip().lower()
         if 'ready' in text:
             return
@@ -188,7 +188,7 @@ def wait_dataset_ready(timeout: int = 900) -> None:
     raise SystemExit('dataset version did not become ready in time')
 
 
-def wait_dataset_serves(run_json: str, timeout: int = 900, pause: int = 15) -> None:
+def wait_dataset_serves(run_json: str, timeout: int = 900, pause: int = 15, dataset: str = DATASET) -> None:
     """Waits until the dataset serves this run.json.
 
     A kernel mounts the newest processed version, and `datasets status` still says ready, for the
@@ -197,7 +197,7 @@ def wait_dataset_serves(run_json: str, timeout: int = 900, pause: int = 15) -> N
     t0 = time.time()
     while True:
         with tempfile.TemporaryDirectory(prefix='served-') as tmp:
-            kaggle('datasets', 'download', DATASET, '-f', 'run.json', '-p', tmp, '--force', check=False, capture=True)
+            kaggle('datasets', 'download', dataset, '-f', 'run.json', '-p', tmp, '--force', check=False, capture=True)
             served = Path(tmp) / 'run.json'
             if served.is_file() and served.read_text() == run_json:
                 return

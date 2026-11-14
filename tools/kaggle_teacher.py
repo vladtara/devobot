@@ -1,0 +1,454 @@
+"""Push, pull and summarize teacher runs: hosted models through the competition harness on training tasks.
+
+  python tools/kaggle_teacher.py access --kernel devobot-teacher
+  python tools/kaggle_teacher.py run --label L --arms data/train/pilot_arms.json --tasks FILE --submission ZIP \\
+      --budget-usd X [--samples 1] [--concurrency 4] [--max-time-minutes M] --kernel devobot-teacher
+  python tools/kaggle_teacher.py status --label L
+  python tools/kaggle_teacher.py pull --label L
+  python tools/kaggle_teacher.py summarize --label L --token-budget B
+
+A run is one version of the private dataset <owner>/devobot-teacher-runs (run.json and submission.zip) and one push
+of the CPU kernel notebooks/teacher/teacher.py, which mounts it beside <owner>/devobot-train. `run` refuses a task
+outside data/train/sound_plain.txt or data/train/pool.jsonl, a budget above 56 dollars (amendment A4), an arm
+without its pins (A2: provider, quantization, reasoning) and a submission that tools/pack.py does not pass, and
+pushes only once the dataset serves the new run.json. The arms file is {"arms": [{name, model, price_in, price_out,
+provider, quantization, reasoning}, ...]}, with LiteLLM model strings and dollars per million tokens. `access`
+pushes notebooks/teacher/access_check.py under the kernel name, to see whether a pushed kernel reaches the router
+and reads the key secret. --key-dataset also mounts <owner>/devobot-teacher-key, for when the secret does not
+reach a pushed kernel.
+
+summarize reads the pulled output and writes results/teacher/<label>/summary.json. Per arm: the verified task ids
+(resolved in a session without a network command), sessions, dollars, the share of calls with thought text in
+verified sessions, sessions dropped for a network command, output tokens per second, the median generated
+characters of verified sessions; the tasks asked, the tasks ran (a session neither skipped by the budget guard nor
+ended in a model-call failure), the skipped and failed sessions, the transient model errors that sessions recovered
+from, and the calls priced by fallback; per session
+every filter of amendment A1 (resolved, no network command, the exclusion rule of tools/train_exclude.py, no
+thought above 2,048 tokens, a generated part within the token budget B); and the sessions that pass them all, at
+most 2 per task and 16 per repository, shortest first. Tokens are counted with the served tokenizer over the
+thought text, the text and the tool calls of each agent call.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import statistics
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+import devset_kernel as dk
+import kaggle_eval as ke
+import train_exclude as te
+
+ROOT = ke.ROOT
+KERNEL_DIR = ROOT / 'notebooks' / 'teacher'
+RUNS_DIR = ROOT / 'results' / 'teacher'
+TRAIN_DIR = ROOT / 'data' / 'train'
+DATASET_NAME = 'devobot-teacher-runs'
+DATASET = f'{ke.OWNER}/{DATASET_NAME}'
+KEY_DATASET = f'{ke.OWNER}/devobot-teacher-key'
+BUDGET_CAP = 56.0
+THOUGHT_MAX = 2048
+TASK_CAP = 2
+REPO_CAP = 16
+PATH_ARGUMENTS = ('filepath', 'path', 'file_path')
+
+
+def check_label(label: str) -> str:
+    # A label names a folder under results/teacher/, so it must not climb out of it.
+    if not ke.LABEL_PATTERN.fullmatch(label):
+        raise SystemExit(f'label {label!r}: use letters, digits, dot, underscore, hyphen')
+    return label
+
+
+def slug(name: str) -> str:
+    return f'{ke.OWNER}/{name}'
+
+
+def read_arms(path: Path) -> list[dict]:
+    try:
+        arms = json.loads(path.read_text())['arms']
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f'{path}: expected {{"arms": [...]}}: {e!r}')
+    if not isinstance(arms, list) or not arms or not all(isinstance(a, dict) for a in arms):
+        raise SystemExit(f'{path}: arms must be a non-empty list of objects')
+    problems = [p for arm in arms for p in dk.arm_problems(arm)]
+    names = [a.get('name') for a in arms]
+    if len(set(names)) != len(names):
+        problems.append(f'two arms share a name: {names}')
+    if problems:
+        raise SystemExit(f'{path}: ' + '; '.join(problems))
+    return arms
+
+
+def read_tasks(path: Path) -> list[str]:
+    """The task ids of a run, each in the sound list and in the pool."""
+    ids = ke.read_task_ids(str(path))
+    if not ids or len(set(ids)) != len(ids):
+        raise SystemExit(f'{path}: expected distinct task ids, one per line')
+    sound_file, pool_file = TRAIN_DIR / 'sound_plain.txt', TRAIN_DIR / 'pool.jsonl'
+    try:
+        sound = set(ke.read_task_ids(str(sound_file)))
+        pool = {row['instance_id'] for row in te.read_jsonl(pool_file)}
+    except (OSError, ValueError, KeyError) as e:
+        raise SystemExit(f'cannot read the sound list or the pool: {e!r}')
+    for name, allowed in ((sound_file, sound), (pool_file, pool)):
+        outside = [i for i in ids if i not in allowed]
+        if outside:
+            raise SystemExit(f'task ids outside {name}: {", ".join(outside)}')
+    return ids
+
+
+def check_submission(path: Path) -> None:
+    """Refuse a zip that tools/pack.py does not pass, or one with adapters, which a hosted model cannot load."""
+    import pack
+
+    if not zipfile.is_zipfile(path):
+        raise SystemExit(f'{path} is not a zip file that tools/pack.py could check')
+    with tempfile.TemporaryDirectory(prefix='teacher-submission-') as tmp:
+        with zipfile.ZipFile(path) as zf:
+            zf.extractall(tmp)
+        try:
+            problems = pack.check(Path(tmp), 120, pack.DEFAULT_SETUP_SECONDS, pack.DEFAULT_STARTUP_MINUTES)
+            if getattr(pack.discover_adapters(Path(tmp)), 'adapters', None):
+                problems.append('the submission carries adapters, which a hosted model cannot load')
+        except Exception as e:
+            problems = [f'{type(e).__name__}: {e}']
+    if problems:
+        raise SystemExit(f'tools/pack.py does not pass {path}: ' + '; '.join(problems))
+
+
+def train_hashes() -> dict:
+    manifest_path = TRAIN_DIR / 'manifest.json'
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        return {'bundle_sha256': manifest['bundle']['sha256'],
+                'tasks_sha256': manifest['files']['tasks_pr.jsonl']['sha256']}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f'{manifest_path} gives no sha256 of the bundle and tasks_pr.jsonl: {e!r}')
+
+
+def kernel_metadata(name: str, code_file: str, key_dataset: bool) -> dict:
+    base = json.loads((KERNEL_DIR / 'kernel-metadata.json').read_text())
+    meta = {**ke.named_kernel_metadata(base, ke.OWNER, name), 'code_file': code_file}
+    # The teacher must reach the router and must never use GPU quota; the agent must never see gold patches.
+    if meta.get('enable_gpu') != 'false' or meta.get('enable_internet') != 'true':
+        raise SystemExit(f'{KERNEL_DIR / "kernel-metadata.json"} must set enable_gpu "false" and enable_internet "true"')
+    if any('gold' in source for source in meta.get('dataset_sources', [])):
+        raise SystemExit(f'{KERNEL_DIR / "kernel-metadata.json"} mounts a gold dataset')
+    if key_dataset:
+        meta['dataset_sources'] = [*meta['dataset_sources'], KEY_DATASET]
+    return meta
+
+
+def prepare_kernel(dest: Path, name: str, code_file: str = 'teacher.py', key_dataset: bool = False) -> Path:
+    meta = kernel_metadata(name, code_file, key_dataset)
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    shutil.copyfile(KERNEL_DIR / code_file, dest / code_file)
+    (dest / 'kernel-metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
+    return dest
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    label = check_label(args.label)
+    name = ke.validate_kernel_name(args.kernel)
+    arms = read_arms(Path(args.arms))
+    task_ids = read_tasks(Path(args.tasks))
+    if not 0 < args.budget_usd <= BUDGET_CAP:
+        raise SystemExit(f'--budget-usd {args.budget_usd:g}: a teacher run spends more than 0 and at most '
+                         f'{BUDGET_CAP:g} dollars (A4)')
+    if args.samples < 1 or args.concurrency < 1:
+        raise SystemExit('--samples and --concurrency must be at least 1')
+    if args.max_time_minutes is not None and args.max_time_minutes <= 0:
+        raise SystemExit('--max-time-minutes must be positive')
+    check_submission(Path(args.submission))
+    run_cfg = {'label': label, 'arms': arms, 'task_ids': task_ids, 'samples': args.samples, 'seed': args.seed,
+               'concurrency': args.concurrency, 'budget_usd': args.budget_usd, **train_hashes()}
+    if args.max_time_minutes is not None:
+        run_cfg['max_time_minutes'] = args.max_time_minutes
+    run_dir = RUNS_DIR / label
+    if (run_dir / 'output').exists():
+        raise SystemExit(f'{label} already has output/; choose a new label')
+    ke.check_kernel_free(slug(name))
+    upload = run_dir / 'upload'
+    if upload.exists():
+        shutil.rmtree(upload)
+    upload.mkdir(parents=True)
+    shutil.copyfile(args.submission, upload / 'submission.zip')
+    run_json = json.dumps(run_cfg, indent=1)
+    (upload / 'run.json').write_text(run_json)
+    (upload / 'dataset-metadata.json').write_text(json.dumps(
+        {'title': DATASET_NAME, 'id': DATASET, 'licenses': [{'name': 'CC0-1.0'}]}, indent=1))
+    (run_dir / 'run.json').write_text(run_json)
+    print(f'run config: {run_json}')
+    if ke.dataset_exists(DATASET):
+        ke.kaggle('datasets', 'version', '-p', str(upload), '-m', label, '--dir-mode', 'zip')
+    else:
+        ke.kaggle('datasets', 'create', '-p', str(upload), '--dir-mode', 'zip')
+    ke.wait_dataset_ready(dataset=DATASET)
+    ke.wait_dataset_serves(run_json, dataset=DATASET)
+    kernel_dir = prepare_kernel(run_dir / 'kernel', name, key_dataset=args.key_dataset)
+    # Until this push succeeds the label has no kernel, rather than one that holds another run.
+    (run_dir / 'kernel.txt').unlink(missing_ok=True)
+    ke.kaggle('kernels', 'push', '-p', str(kernel_dir))
+    (run_dir / 'kernel.txt').write_text(name)
+    (run_dir / 'pushed_at.txt').write_text(time.strftime('%Y-%m-%dT%H:%M:%S'))
+    print(f'pushed {slug(name)}; check with: python tools/kaggle_teacher.py status --label {label}')
+
+
+def cmd_access(args: argparse.Namespace) -> None:
+    name = ke.validate_kernel_name(args.kernel)
+    ke.check_kernel_free(slug(name))
+    kernel_dir = prepare_kernel(RUNS_DIR / 'access' / name, name, 'access_check.py', args.key_dataset)
+    ke.kaggle('kernels', 'push', '-p', str(kernel_dir))
+    print(f'pushed {slug(name)}; read its log in the web editor or with: kaggle kernels output {slug(name)}')
+
+
+def recorded_slug(label: str) -> str:
+    name = ke.recorded_kernel(label, RUNS_DIR)
+    if not name:
+        raise SystemExit(f'{label} has no kernel.txt; it was never pushed')
+    return slug(ke.validate_kernel_name(name))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    ke.kaggle('kernels', 'status', recorded_slug(check_label(args.label)), check=False)
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    label = check_label(args.label)
+    kernel = recorded_slug(label)
+    res = ke.kaggle('kernels', 'status', kernel, check=False, capture=True)
+    status = ke.kernel_status(res.stdout + res.stderr)
+    if status != 'COMPLETE':
+        raise SystemExit(f'{kernel} is {status or "of unknown status"}, not COMPLETE; nothing pulled')
+    label_dir = RUNS_DIR / label
+    staging = Path(tempfile.mkdtemp(prefix='pull-', dir=label_dir))
+    try:
+        ke.kaggle('kernels', 'output', kernel, '-p', str(staging))
+        tar = staging / 'results.tar.gz'
+        if tar.exists() and not (staging / 'run_meta.json').exists():
+            with tarfile.open(tar) as archive:
+                archive.extractall(staging, filter='data')
+        try:
+            found = json.loads((staging / 'run_meta.json').read_text()).get('label')
+        except (OSError, ValueError, AttributeError):
+            found = None
+        if found != label:
+            raise SystemExit(f'{kernel} holds the output of {found or "no labelled run"}, not {label}; '
+                             'nothing moved; read its log')
+        ke.move_into(staging, label_dir / 'output')
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    for summary in sorted((label_dir / 'output').glob('*/summary.json')):
+        arm = json.loads(summary.read_text())
+        print(f'{arm["arm"]}: {arm["resolved"]}/{arm["sessions"]} resolved, {arm["skipped_sessions"]} not run, '
+              f'{arm["dollars"]:.4f} dollars, stopped: {arm.get("stopped")}, failure: {arm.get("failure")}')
+
+
+def session_requests(rows: list[dict]) -> list[dict]:
+    """Call rows with the full request of each call in 'messages', rebuilt along its session and kind."""
+    chains: dict[tuple, list[dict]] = {}
+    for row in rows:
+        chains.setdefault((row.get('task'), row.get('sample'), row.get('kind', 'agent')), []).append(row)
+    rebuilt = {key: iter(dk.rebuild_requests(chain)) for key, chain in chains.items()}
+    return [{**row, 'messages': next(rebuilt[(row.get('task'), row.get('sample'), row.get('kind', 'agent'))])}
+            for row in rows]
+
+
+def tool_arguments(call: dict) -> dict:
+    try:
+        args = json.loads(call.get('arguments') or '{}')
+    except (TypeError, ValueError):
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+def generated_text(record: dict) -> str:
+    """What the model wrote in one call: thought text, text and its tool calls."""
+    calls = [f'{c.get("name")} {c.get("arguments") or ""}' for c in record.get('tool_calls') or []]
+    return '\n'.join([record.get('reasoning') or '', record.get('content') or '', *calls])
+
+
+def session_filters(session: dict, calls: list[dict], token_budget: int, count_tokens, blocks) -> dict:
+    """Every filter of amendment A1 for one session, and whether it passes them all."""
+    records = [c['response_record'] for c in calls if c.get('kind', 'agent') == 'agent']
+    tool_calls = [c for r in records for c in r.get('tool_calls') or []]
+    commands = [tool_arguments(c).get('command') for c in tool_calls if c.get('name') == 'run_command']
+    paths = [value for c in tool_calls for key in PATH_ARGUMENTS
+             if isinstance(value := tool_arguments(c).get(key), str)]
+    exclusion = None
+    if blocks is not None:
+        row = {'instance_id': session['task'], 'repo': session.get('repo'), 'base_commit': session.get('base_commit')}
+        exclusion = te.row_reason(row, blocks) or te.paths_reason(paths, blocks)
+    thoughts = [count_tokens(r.get('reasoning') or '') for r in records]
+    texts = [generated_text(r) for r in records]
+    generated = sum(count_tokens(t) for t in texts)
+    out = {'task': session['task'], 'sample': session.get('sample', 0), 'repo': session.get('repo'),
+           'resolved': session.get('resolved') is True,
+           'no_network': not any(dk.uses_network(c) for c in commands if isinstance(c, str)),
+           'exclusion': exclusion, 'max_thought_tokens': max(thoughts, default=0),
+           'generated_tokens': generated, 'generated_chars': sum(len(t) for t in texts), 'calls': len(records)}
+    out['thought_ok'] = out['max_thought_tokens'] <= THOUGHT_MAX
+    out['within_budget'] = generated <= token_budget
+    out['passes'] = (out['resolved'] and out['no_network'] and exclusion is None and out['thought_ok']
+                     and out['within_budget'])
+    return out
+
+
+def select_sessions(rows: list[dict]) -> tuple[list[dict], dict]:
+    """The passing sessions, shortest first, at most TASK_CAP per task and REPO_CAP per repository."""
+    kept, per_task, per_repo = [], {}, {}
+    dropped = {'task_cap': 0, 'repository_cap': 0}
+    for row in sorted((r for r in rows if r['passes']), key=lambda r: (r['generated_tokens'], r['task'], r['sample'])):
+        if per_task.get(row['task'], 0) >= TASK_CAP:
+            dropped['task_cap'] += 1
+        elif per_repo.get(row['repo'], 0) >= REPO_CAP:
+            dropped['repository_cap'] += 1
+        else:
+            per_task[row['task']] = per_task.get(row['task'], 0) + 1
+            per_repo[row['repo']] = per_repo.get(row['repo'], 0) + 1
+            kept.append({k: row[k] for k in ('task', 'sample', 'repo', 'generated_tokens')})
+    return kept, dropped
+
+
+def read_rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.is_file() else []
+
+
+def summarize_arm(arm_dir: Path, token_budget: int, count_tokens, blocks, task_ids: list[str] | None = None) -> dict:
+    sessions = read_rows(arm_dir / 'sessions.jsonl')
+    calls = read_rows(arm_dir / 'calls.jsonl')
+    # Calls the kernel priced but could not record: their dollars and their pricing still count.
+    unrecorded = read_rows(arm_dir / 'unrecorded.jsonl')
+    by_session: dict[tuple, list[dict]] = {}
+    for call in calls:
+        by_session.setdefault((call.get('task'), call.get('sample')), []).append(call)
+    ran = [s for s in sessions if not s.get('skipped')]
+    failed = [s for s in ran if s.get('model_error')]
+    rows = [session_filters(s, by_session.get((s['task'], s.get('sample', 0)), []), token_budget, count_tokens,
+                            blocks) for s in ran]
+    verified = [r for r in rows if r['resolved'] and r['no_network']]
+    verified_keys = {(r['task'], r['sample']) for r in verified}
+    verified_calls = [c for key in verified_keys for c in by_session.get(key, []) if c.get('kind', 'agent') == 'agent']
+    timed = [c for c in calls if c.get('kind', 'agent') == 'agent' and c.get('latency_s')
+             and (c.get('usage') or {}).get('completion_tokens')]
+    kept, dropped = select_sessions(rows)
+    filters = {'resolved': sum(not r['resolved'] for r in rows), 'network': sum(not r['no_network'] for r in rows),
+               'exclusion': sum(r['exclusion'] is not None for r in rows),
+               'thought': sum(not r['thought_ok'] for r in rows),
+               'token_budget': sum(not r['within_budget'] for r in rows), **dropped}
+    latency = sum(c['latency_s'] for c in timed)
+    return {
+        'verified': sorted({r['task'] for r in verified}),
+        'sessions': len(ran),
+        'skipped_sessions': len(sessions) - len(ran),
+        'failed_sessions': len(failed),
+        'transient_model_errors': sum(s.get('transient_model_errors') or 0 for s in ran),
+        # A task asked but never in sessions.jsonl (a kill of the kernel) is asked and not ran.
+        'tasks_asked': len(task_ids) if task_ids is not None else len({s['task'] for s in sessions}),
+        'ran_tasks': sorted({s['task'] for s in ran if not s.get('model_error')}),
+        'calls': len(calls) + len(unrecorded),
+        'unrecorded_calls': len(unrecorded),
+        'cost_usd': round(sum(c.get('dollars') or 0.0 for c in calls + unrecorded), 6),
+        'cost_fallback_calls': sum(c.get('cost_source') != 'router' for c in calls + unrecorded),
+        'reasoning_share': (sum(bool((c['response_record'].get('reasoning') or '').strip()) for c in verified_calls)
+                            / len(verified_calls)) if verified_calls else None,
+        'network_dropped': filters['network'],
+        'output_tps': round(sum(c['usage']['completion_tokens'] for c in timed) / latency, 2) if latency else None,
+        'median_generated_chars': statistics.median(r['generated_chars'] for r in verified) if verified else None,
+        'filters': filters,
+        'kept': kept,
+        'session_filters': rows,
+    }
+
+
+def summarize_output(out: Path, arms: list[str], token_budget: int, count_tokens, blocks=None,
+                     task_ids: list[str] | None = None) -> dict:
+    """Per arm the readings of G1 and the filters of A1; blocks None leaves out the exclusion rule, task_ids None
+    takes the tasks asked from sessions.jsonl."""
+    return {name: summarize_arm(out / name, token_budget, count_tokens, blocks, task_ids) for name in arms}
+
+
+def cmd_summarize(args: argparse.Namespace) -> None:
+    import train_render
+
+    label = check_label(args.label)
+    out = RUNS_DIR / label / 'output'
+    try:
+        meta = json.loads((out / 'run_meta.json').read_text())
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'{label}: {e}; pull it first')
+    tokenizer = train_render.load_tokenizer(args.tokenizer)
+    count = lambda text: len(tokenizer.encode(text, add_special_tokens=False).ids) if text else 0  # noqa: E731
+    blocks = te.load_blocks(te.read_packages())
+    arms = summarize_output(out, [a['name'] for a in meta['run_cfg']['arms']], args.token_budget, count, blocks,
+                            meta['run_cfg'].get('task_ids'))
+    summary = {'label': label, 'token_budget': args.token_budget, 'thought_max': THOUGHT_MAX, 'task_cap': TASK_CAP,
+               'repository_cap': REPO_CAP, 'arms': arms}
+    path = RUNS_DIR / label / 'summary.json'
+    path.write_text(json.dumps(summary, indent=1) + '\n')
+    print('arm         sessions  verified  dropped(net)  kept  dollars   share  tok/s  median chars')
+    for name, arm in arms.items():
+        share = f'{arm["reasoning_share"]:.2f}' if arm['reasoning_share'] is not None else '-'
+        print(f'{name:10s}  {arm["sessions"]:8d}  {len(arm["verified"]):8d}  {arm["network_dropped"]:12d}  '
+              f'{len(arm["kept"]):4d}  {arm["cost_usd"]:7.4f}  {share:>5s}  {arm["output_tps"]!s:>5s}  '
+              f'{arm["median_generated_chars"]}')
+        print(f'            filters: {arm["filters"]}')
+    for name, arm in arms.items():
+        print(f'{name}: asked {arm["tasks_asked"]}, ran {len(arm["ran_tasks"])}, skipped {arm["skipped_sessions"]}, '
+              f'failed {arm["failed_sessions"]}, transient model errors {arm["transient_model_errors"]}; '
+              f'{arm["cost_fallback_calls"]} of {arm["calls"]} calls priced by fallback')
+    print(f'wrote {path}')
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run', help='upload run.json and the submission, then push the teacher kernel')
+    r.add_argument('--label', required=True)
+    r.add_argument('--arms', required=True, help='JSON file {"arms": [...]}, with the pins of A2')
+    r.add_argument('--tasks', required=True, help='file with one task id per line')
+    r.add_argument('--submission', required=True, help='submission zip that tools/pack.py passes')
+    r.add_argument('--budget-usd', type=float, required=True, help=f'run cap in dollars, at most {BUDGET_CAP:g}')
+    r.add_argument('--samples', type=int, default=1, help='sessions per task and arm')
+    r.add_argument('--concurrency', type=int, default=4)
+    r.add_argument('--max-time-minutes', type=float, help='agent cap per session instead of the submission\'s')
+    r.add_argument('--seed', type=int, default=0, help='recorded in run.json')
+    r.add_argument('--kernel', required=True)
+    r.add_argument('--key-dataset', action='store_true', help=f'also mount {KEY_DATASET}')
+    r.set_defaults(fn=cmd_run)
+    a = sub.add_parser('access', help='push notebooks/teacher/access_check.py under the kernel name')
+    a.add_argument('--kernel', required=True)
+    a.add_argument('--key-dataset', action='store_true', help=f'also mount {KEY_DATASET}')
+    a.set_defaults(fn=cmd_access)
+    s = sub.add_parser('status')
+    s.add_argument('--label', required=True)
+    s.set_defaults(fn=cmd_status)
+    p = sub.add_parser('pull', help='download the output of a COMPLETE kernel into results/teacher/<label>/output')
+    p.add_argument('--label', required=True)
+    p.set_defaults(fn=cmd_pull)
+    m = sub.add_parser('summarize', help='write results/teacher/<label>/summary.json with the filters of A1')
+    m.add_argument('--label', required=True)
+    m.add_argument('--token-budget', type=int, required=True,
+                   help='largest generated part of a kept session in served tokens (B, from the slowdown of G0)')
+    m.add_argument('--tokenizer', default=None, help='served tokenizer.json (default: train_render.TOKENIZER_PATH)')
+    m.set_defaults(fn=cmd_summarize)
+    args = ap.parse_args(argv)
+    if args.cmd == 'summarize' and args.tokenizer is None:
+        import train_render
+
+        args.tokenizer = str(train_render.TOKENIZER_PATH)
+    args.fn(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

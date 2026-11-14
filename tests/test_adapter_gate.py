@@ -293,3 +293,160 @@ def test_g0_cli_refuses_the_flag_for_a_run_that_is_not_probe_only(tmp_path):
         ag.main(['g0', str(tmp_path), '--probe-only'])
     assert stop.value.code not in ag.EXIT_CODES.values()
     assert 'not probe-only' in str(stop.value.code) and 'run_meta.json' in str(stop.value.code)
+
+
+def g1_arm(verified, cost=2.0, share=1.0, kept=None, sessions=40, ran=None, skipped=0, failed=0, fallback=0,
+           transient=0):
+    """A summarized arm: verified task ids, the sessions that pass every filter of A1 (all verified by default),
+    and the tasks it ran out of the 40 asked (all by default)."""
+    ids = [f't{i}' for i in verified]
+    return {'verified': ids, 'sessions': sessions, 'cost_usd': cost, 'reasoning_share': share,
+            'kept': [{'task': t, 'repo': f'r/{t}'} for t in (ids if kept is None else kept)],
+            'tasks_asked': 40, 'ran_tasks': [f't{i}' for i in (range(sessions) if ran is None else ran)],
+            'skipped_sessions': skipped, 'failed_sessions': failed, 'transient_model_errors': transient,
+            'calls': 10 * sessions, 'cost_fallback_calls': fallback}
+
+
+def g1_summary(path, arms, **extra):
+    path.write_text(json.dumps({'label': 'pilot', 'token_budget': 6000, 'arms': arms, **extra}))
+    return path
+
+
+def test_g1_passes_a_teacher_that_is_six_tasks_ahead_and_affordable():
+    arms = {'gemma': g1_arm(range(12)), 'strong': g1_arm(range(4, 22)), 'peer': g1_arm(range(2, 16))}
+    rows = {r['arm']: r for r in ag.g1_rows(arms, 'gemma', scale_budget=56, sound_tasks=690)}
+    assert rows['strong']['margin'] == 10 - 4 and rows['strong']['reading'] == 'pass'
+    assert rows['strong']['projected'] == int(min(56 / 0.05, 1380) * 18 / 40)
+    assert rows['peer']['margin'] == 2 and rows['peer']['reading'] == 'stop'
+    assert ag.g1_choice(list(rows.values())) == 'strong'
+
+
+def test_g1_stops_without_thought_text_or_without_yield():
+    arms = {'gemma': g1_arm(range(10)), 'mute': g1_arm(range(20), share=0.5), 'dear': g1_arm(range(20), cost=40.0)}
+    rows = ag.g1_rows(arms, 'gemma', scale_budget=56, sound_tasks=690)
+    assert [r['reading'] for r in rows] == ['stop', 'stop'] and ag.g1_choice(rows) is None
+    assert 'thought' in rows[0]['detail'] and 'projected' in rows[1]['detail']
+
+
+def test_g1_asks_six_tasks_of_two_teachers_and_five_of_one():
+    one = ag.g1_rows({'gemma': g1_arm(range(10)), 'only': g1_arm(range(15))}, 'gemma', 56, 690)
+    two = ag.g1_rows({'gemma': g1_arm(range(10)), 'a': g1_arm(range(15)), 'b': g1_arm(range(3))}, 'gemma', 56, 690)
+    assert one[0]['margin'] == two[0]['margin'] == 5
+    assert one[0]['reading'] == 'pass' and two[0]['reading'] == 'stop'
+
+
+def test_g1_projects_only_the_sessions_that_pass_every_filter():
+    kept = [f't{i}' for i in range(4, 12)]
+    rows = ag.g1_rows({'gemma': g1_arm(range(12)), 'strong': g1_arm(range(4, 22), kept=kept)}, 'gemma', 56, 690)
+    assert rows[0]['projected'] == int(min(56 / 0.05, 1380) * 8 / 40) and rows[0]['reading'] == 'stop'
+
+
+def test_g1_stops_every_teacher_when_the_reference_lacks_thought_text():
+    rows = ag.g1_rows({'gemma': g1_arm(range(4), share=0.6), 'strong': g1_arm(range(4, 22))}, 'gemma', 56, 690)
+    assert rows[0]['reading'] == 'stop' and 'reference' in rows[0]['detail']
+
+
+def test_g1_projection_holds_at_most_16_sessions_per_repository():
+    arms = {'gemma': g1_arm(range(12)), 'strong': g1_arm(range(4, 22))}
+    repos = {'big/repo': 100, **{f'small/r{i}': 1 for i in range(590)}}
+    [row] = ag.g1_rows(arms, 'gemma', 56, 690, repo_tasks=repos)
+    share, fill = 18 / 40, (56 / 0.05) / 1380
+    assert row['projected'] == int(16 + 2 * 590 * fill * share)
+
+
+def test_g1_cli_exit_codes_and_the_sound_list(tmp_path, capsys):
+    path = g1_summary(tmp_path / 'summary.json', {'gemma': g1_arm(range(12)), 'strong': g1_arm(range(4, 22))})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 0 and 'G1: strong' in out
+    assert 'token budget B 6000' in out and 'scale budget 53 dollars' in out
+    pool, sound = tmp_path / 'pool.jsonl', tmp_path / 'sound.txt'
+    pool.write_text(''.join(json.dumps({'instance_id': f'p{i}', 'repo': f'o/r{i % 3}'}) + '\n' for i in range(30)))
+    sound.write_text(''.join(f'p{i}\n' for i in range(30)))
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-list', str(sound), '--pool', str(pool)])
+    out = capsys.readouterr().out
+    assert stop.value.code == 3 and 'G1: stop' in out
+
+
+def test_g1_pairs_the_margin_over_the_tasks_both_arms_ran():
+    # The reviewer's probe: the budget cut the reference after 15 of 40 tasks; it verified 6 of them. The teacher
+    # verified the same 6 and 12 tasks the reference never ran.
+    arms = {'gemma': g1_arm(range(6), sessions=15),
+            'strong': g1_arm([*range(6), *range(20, 32)])}
+    [row] = ag.g1_rows(arms, 'gemma', 56, 690)
+    assert row['paired'] == 15 and row['b'] == 0 and row['c'] == 0 and row['margin'] == 0
+    assert row['reading'] == 'stop'
+
+
+def test_g1_reads_an_even_run_as_before():
+    arms = {'gemma': g1_arm(range(12)), 'strong': g1_arm(range(4, 22))}
+    [row] = ag.g1_rows(arms, 'gemma', 56, 690)
+    assert row['paired'] == 40 and row['margin'] == 6 and row['reading'] == 'pass'
+
+
+def test_g1_leaves_a_failed_session_out_of_the_pair():
+    # t0 ended in a model-call failure for the reference: it is no loss for it and no gain for the teacher.
+    arms = {'gemma': g1_arm(range(1, 4), ran=range(1, 40), failed=1), 'strong': g1_arm(range(0, 10))}
+    [row] = ag.g1_rows(arms, 'gemma', 56, 690)
+    assert row['paired'] == 39 and row['b'] == 6 and row['c'] == 0
+
+
+def test_g1_cli_gives_no_reading_when_an_arm_ran_too_few_tasks(tmp_path, capsys):
+    path = g1_summary(tmp_path / 'summary.json', {'gemma': g1_arm(range(6), sessions=15, skipped=25),
+                                                  'strong': g1_arm([*range(6), *range(20, 32)])})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and 'G1:' not in out
+    assert 'gemma: asked 40, ran 15, skipped 25, failed 0' in out
+    assert 'strong: asked 40, ran 40, skipped 0, failed 0' in out
+    assert 'gemma ran 15 of 40 tasks' in out and 'gemma has 25 skipped sessions' in out
+
+
+def test_g1_cli_gives_no_reading_for_a_skipped_session_or_too_few_tasks_after_failures(tmp_path, capsys):
+    path = g1_summary(tmp_path / 'summary.json', {'gemma': g1_arm(range(12), skipped=1),
+                                                  'strong': g1_arm(range(4, 22), ran=range(35), failed=5)})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and 'G1:' not in out
+    assert 'gemma has 1 skipped sessions' in out and 'strong ran 35 of 40 tasks' in out
+    # 36 of 40 is 90 percent and enough.
+    g1_summary(path, {'gemma': g1_arm(range(12)), 'strong': g1_arm(range(4, 22), ran=range(36), failed=4)})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    assert stop.value.code in (0, 3) and 'G1:' in capsys.readouterr().out
+
+
+def test_g1_cli_gives_no_reading_when_a_tenth_of_an_arms_calls_are_priced_by_fallback(tmp_path, capsys):
+    path = g1_summary(tmp_path / 'summary.json', {'gemma': g1_arm(range(12), fallback=41),
+                                                  'strong': g1_arm(range(4, 22), fallback=40, transient=3)})
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and 'G1:' not in out
+    assert ('gemma: asked 40, ran 40, skipped 0, failed 0, transient model errors 0; 41 of 400 calls priced by '
+            'fallback') in out
+    assert ('strong: asked 40, ran 40, skipped 0, failed 0, transient model errors 3; 40 of 400 calls priced by '
+            'fallback') in out
+    assert 'gemma priced 41 of 400 calls by fallback' in out and 'strong priced' not in out
+
+
+def test_g1_cli_needs_the_token_budget_of_the_summary(tmp_path, capsys):
+    path = tmp_path / 'summary.json'
+    path.write_text(json.dumps({'label': 'pilot', 'arms': {'gemma': g1_arm(range(12)),
+                                                           'strong': g1_arm(range(4, 22))}}))
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and 'G1:' not in out and 'token budget' in out
+
+
+def test_g1_scale_budget_is_56_dollars_less_the_purchase_fee(capsys):
+    assert ag.SCALE_BUDGET == 53.0
+    with pytest.raises(SystemExit):
+        ag.main(['g1', '--help'])
+    help_text = ' '.join(capsys.readouterr().out.split())
+    assert 'default 53' in help_text and '5.5 percent purchase fee' in help_text

@@ -9,6 +9,8 @@ Blocks use the standard library only and do nothing at import.
   shared: task source paths, checked unpacking of the snapshot bundle, the workspace path wrapper
   sweep:  the task sets a sweep can mount, the soundness sweep plan, failure labels, the environment report
   probe:  the vLLM build and log facts, the adapter probe of gate G0, the model's small files, one raw turn
+  teacher: network commands, the delta form of requests, dollars of a call, the record of a response, the arm
+           pins, the budget guard and the model errors of a teacher run
 """
 
 from __future__ import annotations
@@ -398,12 +400,261 @@ def raw_turn(call, root_call, model: str) -> dict:
             'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
 # <<< devset:probe
 
+# >>> devset:teacher
+import hashlib
+import json
+import re
+import shlex
+
+ARM_KEYS = ('name', 'model', 'price_in', 'price_out', 'provider', 'quantization', 'reasoning')
+ARM_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+NETWORK_PROGRAMS = frozenset({'curl', 'wget', 'ssh', 'scp', 'sftp', 'rsync', 'ftp', 'telnet', 'nc', 'ncat',
+                              'aria2c', 'http', 'https', 'pipx', 'uvx', 'easy_install'})
+# Subcommands that reach a package index or a remote; any other subcommand of these programs stays local.
+NETWORK_SUBCOMMANDS = {
+    'pip': {'install', 'download', 'wheel', 'index', 'search'},
+    'uv': {'add', 'sync', 'lock', 'tool'},
+    'poetry': {'add', 'install', 'update', 'lock'},
+    'conda': {'install', 'create', 'update'},
+    'mamba': {'install', 'create', 'update'},
+    'npm': {'install', 'i', 'ci', 'add'},
+    'yarn': {'install', 'add'},
+    'pnpm': {'install', 'i', 'add'},
+    'apt': {'install', 'update'},
+    'apt-get': {'install', 'update'},
+    'git': {'clone', 'fetch', 'pull', 'push', 'ls-remote'},
+}
+# Subcommands whose own subcommand decides, as in 'uv pip install' or 'git submodule update'.
+NESTED_SUBCOMMANDS = {('uv', 'pip'): NETWORK_SUBCOMMANDS['pip'], ('git', 'submodule'): {'update', 'add'}}
+PREFIX_WORDS = frozenset({'sudo', 'env', 'time', 'nohup', 'exec', 'command'})
+OPTIONS_WITH_VALUE = {'git': {'-C', '-c'}}
+PYTHON = re.compile(r'python(\d+(\.\d+)?)?')
+SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash'})
+# Fields of a model call that say how the model was asked; credentials and endpoints are never among them.
+REQUEST_PARAMS = ('temperature', 'top_p', 'top_k', 'max_tokens', 'max_completion_tokens', 'seed', 'stop',
+                  'reasoning_effort', 'tool_choice', 'parallel_tool_calls', 'response_format', 'extra_body')
+ROUTER_COST_HEADER = 'llm_provider-x-litellm-response-cost'
+WITHHELD = '[key withheld]'
+# ADK's compaction summarizer sends one user message that opens with this sentence, as the eval kernel reads it
+# (google/adk/apps/llm_event_summarizer.py, _DEFAULT_PROMPT_TEMPLATE).
+SUMMARY_OPENING = 'The following is a conversation history between a user and an AI agent.'
+
+
+def command_words(command: str) -> list[list[str]]:
+    """The words of each simple command of a shell line, split at pipes, separators and subshells."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = re.split(r'\s+|([;&|()])', command)
+    commands, current = [], []
+    for token in tokens:
+        if not token:
+            continue
+        if set(token) <= set('();<>|&'):
+            commands.append(current)
+            current = []
+        else:
+            current.append(token)
+    return [words for words in commands + [current] if words]
+
+
+def simple_uses_network(words: list[str]) -> bool:
+    while words and (words[0] in PREFIX_WORDS or re.fullmatch(r'\w+=.*', words[0])):
+        words = words[1:]
+    if not words:
+        return False
+    program, rest = words[0].rsplit('/', 1)[-1], words[1:]
+    if program in SHELLS and '-c' in rest and rest.index('-c') + 1 < len(rest):
+        return uses_network(rest[rest.index('-c') + 1])
+    if PYTHON.fullmatch(program) and rest[:1] == ['-m'] and len(rest) > 1:
+        program, rest = rest[1], rest[2:]
+    if program == 'pip3' or program.startswith('pip3.'):
+        program = 'pip'
+    if program in NETWORK_PROGRAMS:
+        return True
+    if program not in NETWORK_SUBCOMMANDS:
+        return False
+    skip = OPTIONS_WITH_VALUE.get(program, set())
+    subcommands, i = [], 0
+    while i < len(rest):
+        if rest[i] in skip:
+            i += 2
+        elif rest[i].startswith('-'):
+            i += 1
+        else:
+            subcommands.append(rest[i])
+            i += 1
+    nested = NESTED_SUBCOMMANDS.get((program, subcommands[0] if subcommands else None))
+    if nested is not None:
+        return len(subcommands) > 1 and subcommands[1] in nested
+    return bool(subcommands) and subcommands[0] in NETWORK_SUBCOMMANDS[program]
+
+
+def uses_network(command: str) -> bool:
+    """Whether a shell command reaches a package index or a remote host; the sandbox has no network."""
+    return any(simple_uses_network(words) for words in command_words(command))
+
+
+def call_kind(messages: list) -> str:
+    """compaction for the summarizer's one-message request, agent for every other call."""
+    if len(messages) != 1 or not isinstance(messages[0], dict):
+        return 'agent'
+    content = messages[0].get('content')
+    if isinstance(content, list):
+        content = ''.join(str(p.get('text', '')) for p in content if isinstance(p, dict))
+    return 'compaction' if isinstance(content, str) and content.startswith(SUMMARY_OPENING) else 'agent'
+
+
+def request_delta(previous: list | None, current: list) -> dict:
+    """The messages a request adds after the prefix it shares with the previous request of its chain."""
+    shared = 0
+    for before, now in zip(previous or [], current):
+        if before != now:
+            break
+        shared += 1
+    return {'shared': shared, 'messages': current[shared:]}
+
+
+def rebuild_requests(deltas: list[dict]) -> list[list]:
+    requests, previous = [], []
+    for delta in deltas:
+        request = previous[:delta['shared']] + delta['messages']
+        requests.append(request)
+        previous = request
+    return requests
+
+
+def call_cost(usage: dict, price_in: float, price_out: float) -> float:
+    """Dollars of one call from its token counts and the prices per million tokens."""
+    return ((usage.get('prompt_tokens') or 0) * price_in + (usage.get('completion_tokens') or 0) * price_out) / 1e6
+
+
+def call_dollars(usage: dict, hidden: dict | None, price_in: float, price_out: float) -> tuple[float, str]:
+    """Dollars of one call and where they came from: the router's cost field, else the listed prices, else
+    none when the response gives no token counts either (priced at 0, and counted as a fallback)."""
+    usage = usage or {}
+    headers = (hidden or {}).get('additional_headers') or {}
+    for value in (usage.get('cost'), headers.get(ROUTER_COST_HEADER)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            return float(value), 'router'
+    if usage.get('prompt_tokens') is None and usage.get('completion_tokens') is None:
+        return 0.0, 'none'
+    return call_cost(usage, price_in, price_out), 'prices'
+
+
+def response_record(message: dict, finish_reason: str | None = None) -> dict:
+    """What the model returned: thought text, text and tool calls, and why it stopped."""
+    reasoning = (message.get('reasoning_content') or message.get('reasoning')
+                 or (message.get('provider_specific_fields') or {}).get('reasoning') or None)
+    calls = [{'name': (c.get('function') or {}).get('name'), 'arguments': (c.get('function') or {}).get('arguments')}
+             for c in message.get('tool_calls') or []]
+    return {'reasoning': reasoning, 'content': message.get('content') or '', 'tool_calls': calls,
+            'finish_reason': finish_reason}
+
+
+def tools_sha256(tools) -> str | None:
+    if not tools:
+        return None
+    return hashlib.sha256(json.dumps(tools, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def request_params(kwargs: dict) -> dict:
+    return {k: kwargs[k] for k in REQUEST_PARAMS if kwargs.get(k) is not None}
+
+
+def arm_problems(arm: dict) -> list[str]:
+    """Why an arm of run.json cannot run: a missing pin, a name unfit for a folder, a price that is no price."""
+    missing = [k for k in ARM_KEYS if arm.get(k) in (None, '')]
+    if missing:
+        return [f'arm {arm.get("name")!r} lacks {", ".join(missing)}']
+    problems = []
+    if not ARM_NAME.fullmatch(str(arm['name'])):
+        problems.append(f'arm name {arm["name"]!r}: use letters, digits, dot, underscore, hyphen')
+    for key in ('price_in', 'price_out'):
+        # A price of 0 would make every call priced by fallback look free.
+        if not isinstance(arm[key], (int, float)) or isinstance(arm[key], bool) or arm[key] <= 0:
+            problems.append(f'arm {arm["name"]}: {key} must be dollars per million tokens, not {arm[key]!r}')
+    if not isinstance(arm['reasoning'], dict):
+        problems.append(f'arm {arm["name"]}: reasoning must be the object sent with every call')
+    return problems
+
+
+def arm_extra_body(arm: dict) -> dict:
+    """The pins sent with every call: one provider without fallbacks, its quantization, the reasoning setting,
+    no data collection, and the router's cost field in the usage."""
+    return {'provider': {'order': [arm['provider']], 'allow_fallbacks': False, 'quantizations': [arm['quantization']],
+                         'data_collection': 'deny'},
+            'reasoning': arm['reasoning'], 'usage': {'include': True}}
+
+
+def budget_allows(spent: float, mean: float, cap: float, running: int = 0) -> bool:
+    """Whether one more session may start: the running sessions and twice the mean must still fit the cap."""
+    return spent < cap and spent + (running + 2) * mean <= cap
+
+
+def arm_cap(budget: float, arms: int) -> float:
+    """Each arm's share of the run budget, so that an expensive arm cannot starve the arms after it."""
+    return budget / arms
+
+
+def session_allowed(arm_spent: float, run_spent: float, mean: float, arm_cap: float, run_cap: float,
+                    running: int = 0) -> bool:
+    """The guard before a session: the arm's share holds its own dollars, the run budget holds the sum, since an
+    earlier arm can end a little past its share."""
+    return budget_allows(arm_spent, mean, arm_cap, running) and budget_allows(run_spent, mean, run_cap, running)
+
+
+def guard_mean(own: list[float], earlier: list[list[float]]) -> float | None:
+    """The mean session the guard expects: the arm's own finished sessions, else those of the most recent earlier
+    arm; None before any session is known. A session that cost nothing (a sandbox error before any call) says
+    nothing about the price of a session and is left out."""
+    for dollars in (own, *reversed(earlier)):
+        priced = [d for d in dollars if d > 0]
+        if priced:
+            return sum(priced) / len(priced)
+    return None
+
+
+def note_model_call(session: dict, error: str | None) -> None:
+    """Keep model_error for how the session ended: a failed call sets it, a later call answered with a choice
+    clears it. The harness retries a 429, a 5xx, a timeout or a lost connection and the session goes on; the
+    failed calls a session recovered from count in transient_model_errors."""
+    if error is not None:
+        session['model_error'] = error
+        session['unanswered_calls'] = session.get('unanswered_calls', 0) + 1
+        return
+    session['transient_model_errors'] = session.get('transient_model_errors', 0) + session.get('unanswered_calls', 0)
+    session['unanswered_calls'] = 0
+    session['model_error'] = None
+
+
+def withhold(obj, secret: str, placeholder: str = WITHHELD):
+    """obj with the secret replaced in every string; obj itself when no string holds it, so a clean request goes
+    out untouched. Objects with model_dump (LiteLLM's message types) are read as their dicts."""
+    if isinstance(obj, str):
+        return obj.replace(secret, placeholder) if secret in obj else obj
+    if isinstance(obj, dict):
+        items = {k: withhold(v, secret, placeholder) for k, v in obj.items()}
+        return obj if all(items[k] is v for k, v in obj.items()) else items
+    if isinstance(obj, (list, tuple)):
+        items = [withhold(v, secret, placeholder) for v in obj]
+        return obj if all(a is b for a, b in zip(items, obj)) else items
+    if hasattr(obj, 'model_dump'):
+        dumped = obj.model_dump()
+        cleaned = withhold(dumped, secret, placeholder)
+        return obj if cleaned is dumped else cleaned
+    return obj
+# <<< devset:teacher
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # Each kernel with the blocks it must carry; any block a kernel carries, it carries exactly once.
 # eval.py carries probe too (tests/test_devset_kernel.py checks it); requiring it here would refuse the
 # minimal kernel roots that the sync tests build.
-KERNELS = {'notebooks/eval/eval.py': ('shared',), 'notebooks/soundness/soundness.py': ('shared', 'sweep')}
-BLOCKS = ('shared', 'sweep', 'probe')
+KERNELS = {'notebooks/eval/eval.py': ('shared',), 'notebooks/soundness/soundness.py': ('shared', 'sweep'),
+           'notebooks/teacher/teacher.py': ('shared', 'teacher')}
+BLOCKS = ('shared', 'sweep', 'probe', 'teacher')
 
 
 def block_span(lines: list[str], name: str) -> tuple[int, int] | None:

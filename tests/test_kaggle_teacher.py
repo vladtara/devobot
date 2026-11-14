@@ -1,0 +1,937 @@
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import threading
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+import devset_kernel as dk
+import kaggle_teacher as kt
+
+ROOT = Path(__file__).resolve().parent.parent
+KEY = 'sk-test-123'
+SUBMISSION = ROOT / 'candidates' / 'v3-k40-cap45'
+
+
+@pytest.mark.parametrize('command', ['pip install freezegun', 'python3 -m pip download x', 'curl -s example.org',
+                                     'git clone https://github.com/a/b', 'cat x | wget -', 'uv add attrs'])
+def test_network_commands_are_recognised(command):
+    assert dk.uses_network(command)
+
+
+@pytest.mark.parametrize('command', ['git grep -n install', 'python3 -m pytest -q tests/test_pip.py',
+                                     'grep -rn "curly" src', 'git diff HEAD', 'ls pipeline/'])
+def test_local_commands_are_not(command):
+    assert not dk.uses_network(command)
+
+
+@pytest.mark.parametrize('command', ['cd /workspace && pip install -e .', 'bash -c "curl -s x"',
+                                     'git -C repo fetch origin', 'uv pip install attrs', 'X=1 sudo apt-get install y',
+                                     'git submodule update --init'])
+def test_network_commands_hide_behind_chains_options_and_shells(command):
+    assert dk.uses_network(command)
+
+
+@pytest.mark.parametrize('command', ['grep -n "pip install|curl" README.md', 'uv pip list', 'echo "it\'s',
+                                     'git submodule status', 'pip show attrs',
+                                     'cd /workspace && python -m pytest tests/test_x.py -q 2>&1 | tail -20'])
+def test_quoted_words_and_local_subcommands_are_not_network(command):
+    assert not dk.uses_network(command)
+
+
+def test_requests_survive_the_delta_form_with_and_without_a_compaction():
+    first = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'u'}]
+    second = first + [{'role': 'assistant', 'content': None}, {'role': 'tool', 'content': 'r'}]
+    compacted = [first[0], {'role': 'user', 'content': 'summary'}]
+    requests = [first, second, compacted]
+    deltas, previous = [], None
+    for request in requests:
+        deltas.append(dk.request_delta(previous, request))
+        previous = request
+    assert [d['shared'] for d in deltas] == [0, 2, 1] and len(deltas[1]['messages']) == 2
+    assert dk.rebuild_requests(deltas) == requests
+
+
+def test_the_summarizer_request_is_a_compaction_and_every_other_request_an_agent_call():
+    opening = dk.SUMMARY_OPENING + ' Summarize it.'
+    assert dk.call_kind([{'role': 'user', 'content': opening}]) == 'compaction'
+    assert dk.call_kind([{'role': 'user', 'content': [{'type': 'text', 'text': opening}]}]) == 'compaction'
+    assert dk.call_kind([{'role': 'system', 'content': 's'}, {'role': 'user', 'content': opening}]) == 'agent'
+    assert dk.call_kind([{'role': 'user', 'content': 'fix the bug'}]) == 'agent'
+
+
+def test_call_cost_uses_prices_per_million_tokens():
+    assert dk.call_cost({'prompt_tokens': 400_000, 'completion_tokens': 15_000}, 0.15, 1.875) == pytest.approx(0.088125)
+    assert dk.call_cost({}, 0.15, 1.875) == 0.0
+
+
+def test_dollars_come_from_the_router_field_before_the_prices():
+    usage = {'prompt_tokens': 400_000, 'completion_tokens': 15_000}
+    assert dk.call_dollars({**usage, 'cost': 0.07}, {}, 0.15, 1.875) == (0.07, 'router')
+    hidden = {'additional_headers': {'llm_provider-x-litellm-response-cost': 0.05}}
+    assert dk.call_dollars(usage, hidden, 0.15, 1.875) == (0.05, 'router')
+    assert dk.call_dollars(usage, {}, 0.15, 1.875) == (pytest.approx(0.088125), 'prices')
+    assert dk.call_dollars({**usage, 'cost': None}, None, 0.15, 1.875)[1] == 'prices'
+
+
+def test_a_call_without_cost_or_token_counts_is_marked_unpriced():
+    assert dk.call_dollars({}, {}, 0.15, 1.875) == (0.0, 'none')
+    assert dk.call_dollars({'cost': None, 'prompt_tokens': None}, None, 0.15, 1.875) == (0.0, 'none')
+    assert dk.call_dollars({'prompt_tokens': 0, 'completion_tokens': 0}, None, 0.15, 1.875) == (0.0, 'prices')
+
+
+def test_response_record_keeps_thought_text_and_tool_calls():
+    # finish_reason sits inside the record because train_render.from_teacher_calls reads it there.
+    message = {'content': None, 'reasoning_content': 'look at the parser',
+               'tool_calls': [{'id': 'x', 'type': 'function',
+                               'function': {'name': 'run_command', 'arguments': '{"command": "ls"}'}}]}
+    assert dk.response_record(message, 'tool_calls') == {
+        'reasoning': 'look at the parser', 'content': '', 'finish_reason': 'tool_calls',
+        'tool_calls': [{'name': 'run_command', 'arguments': '{"command": "ls"}'}]}
+    assert dk.response_record({'content': 'done', 'reasoning': 'r'})['reasoning'] == 'r'
+    assert dk.response_record({'content': 'done', 'provider_specific_fields': {'reasoning': 'p'}})['reasoning'] == 'p'
+    assert dk.response_record({'content': 'done'}) == {'reasoning': None, 'content': 'done', 'tool_calls': [],
+                                                       'finish_reason': None}
+
+
+def test_budget_guard_stops_before_the_cap():
+    assert dk.budget_allows(0.0, 0.0, 9.0)
+    assert dk.budget_allows(8.0, 0.4, 9.0)
+    assert not dk.budget_allows(8.3, 0.4, 9.0)
+    assert not dk.budget_allows(9.0, 0.0, 9.0)
+    # Sessions still running are expected to cost the mean each.
+    assert dk.budget_allows(7.0, 0.4, 9.0, running=3)
+    assert not dk.budget_allows(7.2, 0.4, 9.0, running=3)
+
+
+def test_the_run_budget_is_split_evenly_over_the_arms():
+    assert dk.arm_cap(9.0, 3) == 3.0
+    # The first arm spent its share: it stops, and the next arm still has its own.
+    assert not dk.session_allowed(arm_spent=3.0, run_spent=3.0, mean=0.1, arm_cap=3.0, run_cap=9.0)
+    assert dk.session_allowed(arm_spent=0.0, run_spent=3.0, mean=0.4, arm_cap=3.0, run_cap=9.0)
+    assert not dk.session_allowed(arm_spent=2.3, run_spent=5.0, mean=0.4, arm_cap=3.0, run_cap=9.0)
+    # Earlier arms that ran past their share still hold the run to the sum.
+    assert not dk.session_allowed(arm_spent=0.0, run_spent=8.9, mean=0.1, arm_cap=3.0, run_cap=9.0)
+
+
+def test_a_later_arm_starts_from_the_previous_arms_mean():
+    assert dk.guard_mean([], []) is None
+    assert dk.guard_mean([], [[0.2, 0.4]]) == pytest.approx(0.3)
+    # A session that cost nothing (a sandbox error before any call) says nothing about the price of a session.
+    assert dk.guard_mean([0.0], [[0.2, 0.4]]) == pytest.approx(0.3)
+    assert dk.guard_mean([0.0], []) is None
+    assert dk.guard_mean([0.1, 0.0, 0.3], [[5.0]]) == pytest.approx(0.2)
+    # The most recent earlier arm with a priced session decides.
+    assert dk.guard_mean([], [[0.9], [0.2], [0.0]]) == pytest.approx(0.2)
+
+
+def test_model_error_tells_how_the_session_ended():
+    session = {}
+    # The harness retried two rate limits and the next call was answered: the session goes on.
+    dk.note_model_call(session, 'RateLimitError')
+    dk.note_model_call(session, 'RateLimitError')
+    assert session['model_error'] == 'RateLimitError'
+    dk.note_model_call(session, None)
+    assert session['model_error'] is None and session['transient_model_errors'] == 2
+    dk.note_model_call(session, None)
+    assert session['transient_model_errors'] == 2
+    # The last call failed: the session ended on the model's side.
+    dk.note_model_call(session, 'Timeout')
+    assert session['model_error'] == 'Timeout' and session['transient_model_errors'] == 2
+
+
+class Dumped:
+    """A stand-in for a pydantic message object of LiteLLM."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def model_dump(self):
+        return self.data
+
+
+def test_withhold_replaces_the_key_in_every_string_and_keeps_a_clean_request():
+    messages = [{'role': 'tool', 'content': f'key: {KEY}\n'},
+                {'role': 'assistant', 'content': None, 'tool_calls': [
+                    Dumped({'id': 'c', 'function': {'name': 'run_command', 'arguments': json.dumps({'k': KEY})}})]},
+                {'role': 'user', 'content': [{'type': 'text', 'text': f'Bearer {KEY}'}]}]
+    out = dk.withhold(messages, KEY)
+    text = json.dumps(out)
+    assert KEY not in text and text.count(dk.WITHHELD) == 3
+    assert out[0] == {'role': 'tool', 'content': f'key: {dk.WITHHELD}\n'}
+    clean = [{'role': 'user', 'content': 'fix it'}, Dumped({'id': 'c'})]
+    assert dk.withhold(clean, KEY) is clean
+
+
+def arm_entry(name='qwen27', **extra):
+    return {'name': name, 'model': f'openrouter/test/{name}', 'price_in': 0.15, 'price_out': 1.875,
+            'provider': 'host', 'quantization': 'bf16', 'reasoning': {'effort': 'high'}, **extra}
+
+
+def test_every_call_carries_the_pinned_provider_and_reasoning():
+    body = dk.arm_extra_body(arm_entry())
+    assert body == {'provider': {'order': ['host'], 'allow_fallbacks': False, 'quantizations': ['bf16'],
+                                 'data_collection': 'deny'},
+                    'reasoning': {'effort': 'high'}, 'usage': {'include': True}}
+
+
+def test_an_arm_without_its_pins_is_refused():
+    assert dk.arm_problems(arm_entry()) == []
+    problems = dk.arm_problems({k: v for k, v in arm_entry().items() if k != 'quantization'})
+    assert problems and 'quantization' in problems[0]
+    assert dk.arm_problems(arm_entry(name='a b'))
+    assert dk.arm_problems(arm_entry(price_in=-1))
+    # A price of 0 would make every fallback-priced call look free.
+    assert dk.arm_problems(arm_entry(price_out=0)) and dk.arm_problems(arm_entry(price_in=0.0))
+
+
+def test_request_params_keep_sampling_fields_and_never_the_key():
+    kwargs = {'api_key': KEY, 'api_base': 'http://x', 'num_retries': 5, 'temperature': 0.2, 'top_k': 64,
+              'extra_body': {'chat_template_kwargs': {'enable_thinking': True}}, 'headers': {'Authorization': KEY}}
+    params = dk.request_params(kwargs)
+    assert params == {'temperature': 0.2, 'top_k': 64, 'extra_body': {'chat_template_kwargs': {'enable_thinking': True}}}
+
+
+# Launcher
+
+
+@pytest.fixture
+def train_lists(tmp_path, monkeypatch):
+    """A versioned train folder with a pool of three tasks, two of them sound, and its manifest."""
+    folder = tmp_path / 'train'
+    folder.mkdir()
+    pool = [{'instance_id': f'o__r{i}-{i}', 'repo': f'o/r{i}', 'base_commit': 'c' * 40, 'license': 'MIT'}
+            for i in range(3)]
+    (folder / 'pool.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in pool))
+    (folder / 'sound_plain.txt').write_text('o__r0-0\no__r1-1\nx__elsewhere-1\n')
+    (folder / 'manifest.json').write_text(json.dumps({'bundle': {'sha256': 'b' * 64},
+                                                     'files': {'tasks_pr.jsonl': {'sha256': 't' * 64}}}))
+    monkeypatch.setattr(kt, 'TRAIN_DIR', folder)
+    monkeypatch.setattr(kt, 'RUNS_DIR', tmp_path / 'runs')
+    calls = []
+
+    def fake_kaggle(*args, check=True, capture=False):
+        calls.append(args)
+        raise AssertionError(f'no kaggle command expected: {args}')
+
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_kaggle)
+    arms = tmp_path / 'arms.json'
+    arms.write_text(json.dumps({'arms': [arm_entry('gemma'), arm_entry('qwen27')]}))
+    return {'folder': folder, 'arms': arms, 'calls': calls, 'tmp': tmp_path}
+
+
+def run_args(lists, tasks, budget=9.0, submission=None, **extra):
+    task_file = lists['tmp'] / 'tasks.txt'
+    task_file.write_text(''.join(t + '\n' for t in tasks))
+    return ['run', '--label', 'teacher-x', '--arms', str(lists['arms']), '--tasks', str(task_file),
+            '--submission', str(submission or lists['tmp'] / 'missing.zip'), '--budget-usd', str(budget),
+            '--kernel', 'devobot-teacher', *extra]
+
+
+def test_run_refuses_a_task_outside_the_sound_list(train_lists):
+    with pytest.raises(SystemExit, match='o__r2-2'):
+        kt.main(run_args(train_lists, ['o__r0-0', 'o__r2-2']))
+    assert train_lists['calls'] == []
+
+
+def test_run_refuses_a_task_outside_the_pool(train_lists):
+    with pytest.raises(SystemExit, match='x__elsewhere-1'):
+        kt.main(run_args(train_lists, ['x__elsewhere-1']))
+    assert train_lists['calls'] == []
+
+
+def test_run_refuses_a_budget_above_the_phase_cap(train_lists):
+    with pytest.raises(SystemExit, match='56'):
+        kt.main(run_args(train_lists, ['o__r0-0'], budget=56.5))
+    assert train_lists['calls'] == []
+
+
+def zip_dir(src: Path, out: Path) -> Path:
+    with zipfile.ZipFile(out, 'w') as zf:
+        for p in sorted(src.rglob('*')):
+            if p.is_file():
+                zf.write(p, p.relative_to(src))
+    return out
+
+
+def test_run_refuses_a_submission_that_pack_does_not_pass(train_lists, tmp_path):
+    broken = tmp_path / 'broken'
+    broken.mkdir()
+    (broken / 'agent.yaml').write_text('name: coder\nmodel: some-other-model\ninstruction: hi\n')
+    with pytest.raises(SystemExit, match='pack'):
+        kt.main(run_args(train_lists, ['o__r0-0'], submission=zip_dir(broken, tmp_path / 'broken.zip')))
+    assert train_lists['calls'] == []
+
+
+def test_run_refuses_an_arm_file_without_pins(train_lists):
+    train_lists['arms'].write_text(json.dumps({'arms': [{'name': 'gemma', 'model': 'openrouter/x',
+                                                         'price_in': 0.1, 'price_out': 0.2}]}))
+    with pytest.raises(SystemExit, match='provider'):
+        kt.main(run_args(train_lists, ['o__r0-0']))
+    assert train_lists['calls'] == []
+
+
+def test_run_uploads_and_waits_until_the_teacher_dataset_serves_the_run(train_lists, monkeypatch, tmp_path):
+    seen = []
+
+    def fake_kaggle(*args, check=True, capture=False):
+        seen.append(args)
+        out = ''
+        if args[:2] == ('kernels', 'status'):
+            out = 'cannot access kernel'
+        elif args[:2] == ('datasets', 'status'):
+            out = 'ready'
+        elif args[:2] == ('datasets', 'download'):
+            target = Path(args[args.index('-p') + 1])
+            upload = kt.RUNS_DIR / 'teacher-x' / 'upload' / 'run.json'
+            (target / 'run.json').write_text(upload.read_text())
+        return subprocess.CompletedProcess(args, 0, out, '')
+
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_kaggle)
+    zipped = zip_dir(SUBMISSION, tmp_path / 'submission.zip')
+    kt.main(run_args(train_lists, ['o__r0-0', 'o__r1-1'], submission=zipped, budget=0.5))
+    run = json.loads((kt.RUNS_DIR / 'teacher-x' / 'run.json').read_text())
+    assert run['task_ids'] == ['o__r0-0', 'o__r1-1'] and run['budget_usd'] == 0.5 and run['samples'] == 1
+    assert run['bundle_sha256'] == 'b' * 64 and run['tasks_sha256'] == 't' * 64
+    assert [a['name'] for a in run['arms']] == ['gemma', 'qwen27'] and run['concurrency'] == 4
+    downloads = [a for a in seen if a[:2] == ('datasets', 'download')]
+    assert downloads and all(a[2] == kt.DATASET for a in downloads)
+    push = [a for a in seen if a[:2] == ('kernels', 'push')]
+    assert len(push) == 1 and seen.index(push[0]) > seen.index(downloads[-1])
+    meta = json.loads((Path(push[0][3]) / 'kernel-metadata.json').read_text())
+    assert meta['enable_internet'] == 'true' and meta['enable_gpu'] == 'false'
+    assert meta['id'].endswith('/devobot-teacher') and kt.DATASET in meta['dataset_sources']
+    assert (kt.RUNS_DIR / 'teacher-x' / 'kernel.txt').read_text() == 'devobot-teacher'
+
+
+def test_teacher_kernel_carries_the_tested_blocks():
+    canonical = (ROOT / 'tools' / 'devset_kernel.py').read_text()
+    text = (ROOT / 'notebooks' / 'teacher' / 'teacher.py').read_text()
+    for name in ('shared', 'teacher'):
+        assert dk.block_of(text, name) == dk.block_of(canonical, name)
+    assert dk.KERNELS['notebooks/teacher/teacher.py'] == ('shared', 'teacher')
+
+
+def test_kernel_metadata_has_internet_and_no_gpu():
+    meta = json.loads((ROOT / 'notebooks' / 'teacher' / 'kernel-metadata.json').read_text())
+    assert meta['code_file'] == 'teacher.py' and meta['enable_internet'] == 'true' and meta['enable_gpu'] == 'false'
+    assert meta['competition_sources'] == ['gemma-4-developer-agent']
+    assert 'metric/gemma-4-developer-agent-wheelhouse' in meta['dataset_sources']
+    assert {f'{kt.ke.OWNER}/devobot-train', kt.DATASET} <= set(meta['dataset_sources'])
+    assert not any('gold' in d for d in meta['dataset_sources'])
+
+
+# Summary
+
+
+def call_row(task, call, command=None, reasoning='think', kind='agent', sample=0, tokens=(100, 10), latency=1.0):
+    tool_calls = [{'name': 'run_command', 'arguments': json.dumps({'command': command})}] if command else []
+    return {'task': task, 'sample': sample, 'call': call, 'kind': kind, 'shared': 0, 'messages': [],
+            'response_record': {'reasoning': reasoning, 'content': '', 'tool_calls': tool_calls,
+                                'finish_reason': 'tool_calls'},
+            'usage': {'prompt_tokens': tokens[0], 'completion_tokens': tokens[1]}, 'latency_s': latency,
+            'dollars': 0.01, 'cost_source': 'router'}
+
+
+def session_row(task, resolved=True, repo=None, sample=0, skipped=None):
+    return {'task': task, 'sample': sample, 'repo': repo or 'o/' + task, 'base_commit': 'c' * 40,
+            'resolved': resolved, 'skipped': skipped, 'dollars': 0.02, 'calls': 2}
+
+
+def write_arm(out: Path, arm: str, sessions: list, calls: list) -> None:
+    (out / arm).mkdir(parents=True)
+    (out / arm / 'sessions.jsonl').write_text(''.join(json.dumps(s) + '\n' for s in sessions))
+    (out / arm / 'calls.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in calls))
+
+
+def words(text: str) -> int:
+    return len(text.split())
+
+
+def test_summary_drops_a_session_with_a_network_command(tmp_path):
+    write_arm(tmp_path, 'qwen27',
+              [session_row('a'), session_row('b'), session_row('c', resolved=False), session_row('d', skipped='budget')],
+              [call_row('a', 0, 'ls'), call_row('a', 1, 'pytest -q'),
+               call_row('b', 0, 'pip install freezegun'), call_row('b', 1, 'pytest -q', reasoning=''),
+               call_row('c', 0, 'ls', reasoning='')])
+    summary = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1000, count_tokens=words)
+    arm = summary['qwen27']
+    assert arm['verified'] == ['a'] and arm['sessions'] == 3 and arm['network_dropped'] == 1
+    assert arm['skipped_sessions'] == 1
+    assert arm['cost_usd'] == pytest.approx(0.05)
+    # Calls with thought text among the calls of verified sessions: both calls of a.
+    assert arm['reasoning_share'] == 1.0
+    assert [s['task'] for s in arm['kept']] == ['a']
+    rows = {s['task']: s for s in arm['session_filters']}
+    assert rows['b']['no_network'] is False and rows['b']['resolved'] is True
+    assert rows['c']['resolved'] is False
+    assert arm['output_tps'] == pytest.approx(10.0)
+
+
+def test_summary_applies_every_filter_of_a1(tmp_path):
+    long_thought = 'w ' * 3000
+    sessions = [session_row('ok'), session_row('think'), session_row('long'), session_row('blocked'),
+                *(session_row(f'r{i}', repo='big/repo') for i in range(18))]
+    calls = [call_row('ok', 0, 'ls'), call_row('think', 0, 'ls', reasoning=long_thought),
+             call_row('long', 0, 'ls', reasoning='w ' * 900), call_row('long', 1, 'ls', reasoning='w ' * 900),
+             {**call_row('blocked', 0), 'response_record': {
+                 'reasoning': 't', 'content': '', 'finish_reason': 'tool_calls',
+                 'tool_calls': [{'name': 'read_file', 'arguments': json.dumps({'filepath': 'fastapi/routing.py'})}]}},
+             *(call_row(f'r{i}', 0, 'ls', reasoning='w ' * (i + 1)) for i in range(18))]
+    write_arm(tmp_path, 'qwen27', sessions, calls)
+    blocks = kt.te.Blocks(*(frozenset(),) * 5, packages=frozenset({'fastapi'}))
+    arm = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1500, count_tokens=words, blocks=blocks)['qwen27']
+    rows = {s['task']: s for s in arm['session_filters']}
+    assert rows['think']['thought_ok'] is False and rows['think']['max_thought_tokens'] == 3000
+    assert rows['long']['within_budget'] is False and rows['long']['thought_ok'] is True
+    assert rows['blocked']['exclusion'] == 'package-path'
+    kept = [s['task'] for s in arm['kept']]
+    assert 'ok' in kept and not {'think', 'long', 'blocked'} & set(kept)
+    # At most 16 per repository, the shortest first.
+    assert [t for t in kept if t.startswith('r')] == [f'r{i}' for i in range(16)]
+    assert arm['filters']['repository_cap'] == 2
+
+
+def test_summary_keeps_at_most_two_sessions_of_a_task(tmp_path):
+    write_arm(tmp_path, 'qwen27', [session_row('a', sample=s) for s in range(3)],
+              [call_row('a', 0, 'ls', sample=s, reasoning='w ' * (3 - s)) for s in range(3)])
+    arm = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1000, count_tokens=words)['qwen27']
+    assert [s['sample'] for s in arm['kept']] == [2, 1] and arm['filters']['task_cap'] == 1
+
+
+def test_summary_counts_the_tasks_asked_ran_skipped_and_failed(tmp_path):
+    # d has no row at all, as after a kill of the kernel; b ended in a model-call failure; a recovered from two.
+    write_arm(tmp_path, 'qwen27',
+              [{**session_row('a'), 'transient_model_errors': 2},
+               {**session_row('b', resolved=False), 'model_error': 'RateLimitError', 'transient_model_errors': 1},
+               session_row('c', skipped='budget')],
+              [call_row('a', 0, 'ls'), {**call_row('b', 0, 'ls'), 'cost_source': 'prices'}])
+    # A call whose record failed is still priced; its dollars and its pricing count.
+    (tmp_path / 'qwen27' / 'unrecorded.jsonl').write_text(json.dumps(
+        {'task': 'b', 'sample': 0, 'dollars': 0.03, 'cost_source': 'none', 'error': 'IndexError'}) + '\n')
+    arm = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1000, count_tokens=words,
+                              task_ids=['a', 'b', 'c', 'd'])['qwen27']
+    assert arm['tasks_asked'] == 4 and arm['ran_tasks'] == ['a']
+    assert arm['skipped_sessions'] == 1 and arm['failed_sessions'] == 1 and arm['sessions'] == 2
+    assert arm['transient_model_errors'] == 3
+    assert arm['calls'] == 3 and arm['unrecorded_calls'] == 1 and arm['cost_fallback_calls'] == 2
+    assert arm['cost_usd'] == pytest.approx(0.05)
+    without = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1000, count_tokens=words)['qwen27']
+    assert without['tasks_asked'] == 3
+
+
+# Dry run of the kernel against a local stand-in for the model
+
+
+# The local LiteLLM (1.108) imports an MCP module that the installed mcp package cannot satisfy whenever a call
+# carries tools; the Kaggle image's LiteLLM (1.82.4) does not. The stand-in modules say no MCP tool is present.
+LOCAL_LITELLM_STUB = '''import sys
+import types
+
+chat = types.ModuleType('litellm.responses.mcp.chat_completions_handler')
+chat.acompletion_with_mcp = None
+proxy = types.ModuleType('litellm.responses.mcp.litellm_proxy_mcp_handler')
+
+
+class LiteLLM_Proxy_MCP_Handler:
+    @staticmethod
+    def should_use_litellm_mcp_gateway(tools=None):
+        return False
+
+
+proxy.LiteLLM_Proxy_MCP_Handler = LiteLLM_Proxy_MCP_Handler
+sys.modules[chat.__name__] = chat
+sys.modules[proxy.__name__] = proxy
+'''
+
+
+class StandIn(BaseHTTPRequestHandler):
+    """A chat endpoint that fixes the task in three calls: edit, submit, a closing text."""
+
+    seen: list = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        StandIn.seen.append({'path': self.path, 'body': body, 'auth': self.headers.get('Authorization')})
+        last = body['messages'][-1]
+        done = any(m.get('role') == 'tool' and 'patch_size' in str(m.get('content')) for m in body['messages'])
+        edited = any(m.get('role') == 'tool' for m in body['messages'])
+        if done or last.get('role') != 'tool' and edited:
+            message, reason = {'role': 'assistant', 'content': 'The patch is submitted.'}, 'stop'
+        elif edited:
+            message, reason = {'role': 'assistant', 'content': None, 'reasoning': 'now submit', 'tool_calls': [
+                {'id': 'call_b', 'type': 'function', 'function': {'name': 'submit_patch', 'arguments': '{}'}}]}, \
+                'tool_calls'
+        else:
+            message, reason = {'role': 'assistant', 'content': None, 'reasoning': 'answer() returns 41', 'tool_calls': [
+                {'id': 'call_a', 'type': 'function', 'function': {'name': 'edit_file', 'arguments': json.dumps(
+                    {'filepath': 'devset_synth_flat/__init__.py', 'old_string': 'return 41',
+                     'new_string': 'return 42'})}}]}, 'tool_calls'
+        usage = {'prompt_tokens': 1000, 'completion_tokens': 50, 'total_tokens': 1050}
+        # Every other call carries the router's cost field, so the fallback to the prices is seen too.
+        if len(StandIn.seen) % 2:
+            usage['cost'] = 0.01
+        data = json.dumps({'id': f'r{len(StandIn.seen)}', 'object': 'chat.completion', 'created': 1,
+                           'model': body['model'], 'usage': usage,
+                           'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def git(cwd, *args):
+    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def synthetic_task(repo: Path, instance_id: str) -> tuple[dict, bytes]:
+    """A flat task whose fix makes answer() return 42; the task record and its snapshot bytes."""
+    (repo / 'devset_synth_flat').mkdir(parents=True)
+    (repo / 'tests').mkdir()
+    (repo / 'devset_synth_flat' / '__init__.py').write_text('def answer():\n    return 41\n')
+    (repo / 'tests' / '__init__.py').write_text('')
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 'agent@eval')
+    git(repo, 'config', 'user.name', 'Agent')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', 'base')
+    base = git(repo, 'rev-parse', 'HEAD').strip()
+    snapshot = repo.parent / f'{instance_id}.tgz'
+    subprocess.run(['tar', '-czf', str(snapshot), '-C', str(repo), '.'], check=True)
+    (repo / 'tests' / 'test_answer.py').write_text(
+        'from devset_synth_flat import answer\n\n\ndef test_answer():\n    assert answer() == 42\n')
+    git(repo, 'add', '-N', 'tests/test_answer.py')
+    test_patch = git(repo, 'diff')
+    record = {'instance_id': instance_id, 'repo': 'synth/flat', 'base_commit': base,
+              'problem_statement': 'answer() should return 42', 'patch': '', 'test_patch': test_patch}
+    return record, snapshot.read_bytes()
+
+
+def train_dataset(root: Path, records: list[dict], snapshots: dict[str, bytes]) -> dict:
+    root.mkdir(parents=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tar:
+        for name, data in snapshots.items():
+            info = tarfile.TarInfo(f'{name}.tgz')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    (root / 'snapshots.bundle').write_bytes(buf.getvalue())
+    manifest = {'bundle': {'file': 'snapshots.bundle', 'sha256': hashlib.sha256(buf.getvalue()).hexdigest()},
+                'tasks': {name: {'snapshot_sha256': hashlib.sha256(data).hexdigest()}
+                          for name, data in snapshots.items()}}
+    (root / 'manifest.json').write_text(json.dumps(manifest))
+    (root / 'tasks_pr.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
+    return {'bundle_sha256': manifest['bundle']['sha256'],
+            'tasks_sha256': hashlib.sha256((root / 'tasks_pr.jsonl').read_bytes()).hexdigest()}
+
+
+def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: float, concurrency: int,
+               extra_stub: str = '') -> dict:
+    """Run the kernel script on synthetic tasks against a local stand-in for the model, with the key in a
+    mounted devobot-teacher-key dataset; extra_stub is more of the sitecustomize module."""
+    owned = tmp / 'input' / 'datasets' / 'own'
+    tasks = [synthetic_task(tmp / 'repos' / name, name) for name in task_names]
+    hashes = train_dataset(owned / 'devobot-train', [r for r, _ in tasks], {r['instance_id']: s for r, s in tasks})
+    runs = owned / 'devobot-teacher-runs'
+    runs.mkdir(parents=True)
+    zip_dir(SUBMISSION, runs / 'submission.zip')
+    (runs / 'run.json').write_text(json.dumps({
+        'label': 'teacher-dry', 'arms': arms, 'task_ids': list(task_names),
+        'samples': 1, 'seed': 0, 'concurrency': concurrency, 'budget_usd': budget, **hashes}))
+    (owned / 'devobot-teacher-key').mkdir()
+    (owned / 'devobot-teacher-key' / 'key.txt').write_text(KEY + '\n')
+    stub = tmp / 'stub'
+    stub.mkdir()
+    (stub / 'sitecustomize.py').write_text(LOCAL_LITELLM_STUB + extra_stub)
+    handler.seen = []
+    handler.key_file = owned / 'devobot-teacher-key' / 'key.txt'
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {k: v for k, v in os.environ.items() if k != 'TEACHER_API_KEY'}
+    env.update({'DEVOBOT_KAGGLE_INPUT': str(tmp / 'input'), 'DEVOBOT_KAGGLE_WORKING': str(tmp / 'working'),
+                'DEVOBOT_TMP': str(tmp / 'tmp'), 'PYTHONPATH': str(stub),
+                'DEVOBOT_TEACHER_API_BASE': f'http://127.0.0.1:{server.server_port}/api/v1'})
+    try:
+        run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'teacher' / 'teacher.py')], env=env,
+                             capture_output=True, text=True, timeout=900)
+    finally:
+        server.shutdown()
+    return {'run': run, 'working': tmp / 'working', 'seen': list(handler.seen)}
+
+
+@pytest.fixture(scope='module')
+def dry_run(tmp_path_factory):
+    """One kernel run: two synthetic tasks, one arm against the stand-in, a cap that the first session's
+    dollars put out of reach for the second."""
+    return kernel_run(tmp_path_factory.mktemp('teacher'), StandIn, [arm_entry('stand')],
+                      ('synth__flat-1', 'synth__flat-2'), budget=0.02, concurrency=2)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_dry_run_records_every_call_as_the_stand_in_received_it(dry_run):
+    run = dry_run['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    arm = dry_run['working'] / 'stand'
+    rows = read_jsonl(arm / 'calls.jsonl')
+    seen = dry_run['seen']
+    assert len(rows) == len(seen) >= 2
+    rebuilt = kt.session_requests(rows)
+    assert [r['messages'] for r in rebuilt] == [s['body']['messages'] for s in seen]
+    for row, received in zip(rows, seen):
+        assert row['task'] == 'synth__flat-1' and row['kind'] == 'agent' and row['request_source'] == 'sent'
+        tools = json.loads((arm / 'tools' / f'{row["tools_sha256"]}.json').read_text())
+        assert tools == received['body']['tools']
+        assert row['params']['extra_body']['chat_template_kwargs'] == {'enable_thinking': True}
+        assert 'finish_reason' in row['response_record'] and row['usage']['completion_tokens'] == 50
+        assert received['body']['provider'] == {'order': ['host'], 'allow_fallbacks': False,
+                                                'quantizations': ['bf16'], 'data_collection': 'deny'}
+        assert received['body']['reasoning'] == {'effort': 'high'} and received['auth'] == f'Bearer {KEY}'
+    assert [r['call'] for r in rows] == list(range(len(rows)))
+    assert rows[0]['response_record']['reasoning'] == 'answer() returns 41'
+    assert rows[0]['dollars'] == 0.01 and rows[0]['cost_source'] == 'router'
+    assert rows[1]['cost_source'] == 'prices' and rows[1]['dollars'] == pytest.approx(dk.call_cost(
+        {'prompt_tokens': 1000, 'completion_tokens': 50}, 0.15, 1.875))
+
+
+def test_dry_run_rows_feed_the_training_renderer(dry_run):
+    import train_render
+
+    arm = dry_run['working'] / 'stand'
+    rows = kt.session_requests(read_jsonl(arm / 'calls.jsonl'))
+    tools = {p.stem: json.loads(p.read_text()) for p in (arm / 'tools').glob('*.json')}
+    session = train_render.from_teacher_calls(rows, tools)
+    assert len(session.requests) == len(rows) and all(r['tools'] for r in session.requests)
+    assert session.kinds == ['agent'] * len(rows)
+    assert session.responses[0]['message']['tool_calls'][0]['function']['name'] == 'edit_file'
+
+
+def test_kernel_stops_the_arm_before_the_next_session_at_the_cap(dry_run):
+    arm = dry_run['working'] / 'stand'
+    sessions = {s['task']: s for s in read_jsonl(arm / 'sessions.jsonl')}
+    assert sessions['synth__flat-1']['resolved'] is True and sessions['synth__flat-1']['skipped'] is None
+    assert sessions['synth__flat-2']['skipped'] == 'budget' and sessions['synth__flat-2']['calls'] == 0
+    summary = json.loads((arm / 'summary.json').read_text())
+    assert summary['arm'] == 'stand' and summary['sessions'] == 1 and summary['skipped_sessions'] == 1
+    assert summary['resolved'] == 1 and summary['cost_fallback_calls'] == len(dry_run['seen']) // 2
+    assert summary['cap_usd'] == 0.02 and summary['dollars'] > 0.02
+    assert (arm / 'results' / 's0' / 'task_results.jsonl').is_file()
+    assert 'budget' in dry_run['run'].stdout
+
+
+def test_no_output_file_holds_the_key(dry_run):
+    run, working = dry_run['run'], dry_run['working']
+    assert KEY not in run.stdout and KEY not in run.stderr
+    assert f'key from the devobot-teacher-key dataset, length {len(KEY)}' in run.stdout
+    files = [p for p in working.rglob('*') if p.is_file()]
+    assert files and (working / 'results.tar.gz') in files
+    for path in files:
+        assert KEY.encode() not in path.read_bytes(), path
+    with tarfile.open(working / 'results.tar.gz') as tar:
+        members = [m for m in tar.getmembers() if m.isfile()]
+        assert any(m.name.endswith('calls.jsonl') for m in members)
+        for member in members:
+            assert KEY.encode() not in tar.extractfile(member).read(), member.name
+
+
+def chat_reply(handler, model: str, choices: list, cost: float) -> None:
+    usage = {'prompt_tokens': 1000, 'completion_tokens': 50, 'total_tokens': 1050, 'cost': cost}
+    data = json.dumps({'id': f'r{len(handler.seen)}', 'object': 'chat.completion', 'created': 1, 'model': model,
+                       'usage': usage, 'choices': choices}).encode()
+    handler.send_response(200)
+    handler.send_header('Content-Type', 'application/json')
+    handler.send_header('Content-Length', str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def error_reply(handler, status: int, message: str, kind: str) -> None:
+    data = json.dumps({'error': {'message': message, 'type': kind}}).encode()
+    handler.send_response(status)
+    handler.send_header('Content-Type', 'application/json')
+    handler.send_header('Content-Length', str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+# More than one LiteLLM call's worth of requests (num_retries 5), so the harness's retry plugin has to step in.
+FLAKY_FAILS = 7
+
+
+class LeakyStandIn(BaseHTTPRequestHandler):
+    """Five models behind one endpoint. echo writes the Authorization header it receives into its thought text,
+    a code comment and its closing text, and has the agent print the key file; blank answers without a choice
+    but with usage; down and full refuse every call; flaky answers 429 to its first FLAKY_FAILS requests, then
+    fixes the task."""
+
+    seen: list = []
+    key_file = None
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        auth = self.headers.get('Authorization')
+        LeakyStandIn.seen.append({'body': body, 'auth': auth})
+        model = body['model']
+        if model.endswith(('/down', '/full')):
+            error_reply(self, 400, 'provider refused', 'invalid_request_error')
+            return
+        if model.endswith('/blank'):
+            chat_reply(self, model, [], 0.03)
+            return
+        step = sum(m.get('role') == 'tool' for m in body['messages'])
+        if model.endswith('/flaky'):
+            if sum(s['body']['model'] == model for s in LeakyStandIn.seen) <= FLAKY_FAILS:
+                error_reply(self, 429, 'rate limited', 'rate_limit_error')
+                return
+            calls = [('edit_file', {'filepath': 'devset_synth_flat/__init__.py', 'old_string': 'return 41',
+                                    'new_string': 'return 42'}), ('submit_patch', {})]
+            if step < len(calls):
+                name, arguments = calls[step]
+                message = {'role': 'assistant', 'content': None, 'tool_calls': [
+                    {'id': f'call_{step}', 'type': 'function',
+                     'function': {'name': name, 'arguments': json.dumps(arguments)}}]}
+                chat_reply(self, model, [{'index': 0, 'finish_reason': 'tool_calls', 'message': message}], 0.005)
+            else:
+                chat_reply(self, model, [{'index': 0, 'finish_reason': 'stop',
+                                          'message': {'role': 'assistant', 'content': 'Submitted.'}}], 0.005)
+            return
+        # The subprocess sandbox maps /tmp in a command to its own folder, and the test's input root is under /tmp.
+        relative = str(LeakyStandIn.key_file).lstrip('/')
+        calls = [('run_command', {'command': f'cd / && cat {relative}'}),
+                 ('edit_file', {'filepath': 'devset_synth_flat/__init__.py', 'old_string': 'return 41',
+                                'new_string': f'return 42  # {auth}'}),
+                 ('submit_patch', {})]
+        if step < len(calls):
+            name, arguments = calls[step]
+            message = {'role': 'assistant', 'content': None, 'reasoning': f'the header was {auth}', 'tool_calls': [
+                {'id': f'call_{step}', 'type': 'function',
+                 'function': {'name': name, 'arguments': json.dumps(arguments)}}]}
+            reason = 'tool_calls'
+        else:
+            message, reason = {'role': 'assistant', 'content': f'Submitted. {auth}'}, 'stop'
+        chat_reply(self, model, [{'index': 0, 'finish_reason': reason, 'message': message}], 0.005)
+
+    def log_message(self, *args):
+        pass
+
+
+# A full disk under the published results of the arm full, and nowhere else.
+FULL_DISK_STUB = '''
+import os
+import pathlib
+
+_full_results = os.path.join(os.environ.get('DEVOBOT_KAGGLE_WORKING', '/nonexistent'), 'full', 'results') + os.sep
+_plain_write_bytes = pathlib.Path.write_bytes
+
+
+def _write_bytes(self, data):
+    if str(self).startswith(_full_results):
+        raise OSError(28, 'No space left on device', str(self))
+    return _plain_write_bytes(self, data)
+
+
+pathlib.Path.write_bytes = _write_bytes
+'''
+LEAKY_ARMS = ('echo', 'full', 'blank', 'down', 'flaky')
+
+
+@pytest.fixture(scope='module')
+def leaky_run(tmp_path_factory):
+    """One kernel run of five arms on one task: a model that echoes the key, one whose results cannot be published,
+    one whose answer has no choice, one that refuses every call, one that recovers from rate limits. The budget
+    gives each arm 0.1 dollars."""
+    return kernel_run(tmp_path_factory.mktemp('leaky'), LeakyStandIn, [arm_entry(n) for n in LEAKY_ARMS],
+                      ('synth__flat-1',), budget=0.5, concurrency=1, extra_stub=FULL_DISK_STUB)
+
+
+def test_an_echoed_key_reaches_no_file_stream_or_request(leaky_run):
+    run, working, seen = leaky_run['run'], leaky_run['working'], leaky_run['seen']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    echo = [s for s in seen if s['body']['model'].endswith('/echo')]
+    assert len(echo) == 4 and all(s['auth'] == f'Bearer {KEY}' for s in echo)
+    # The agent printed the key file and the model echoed the header; both reached the next request withheld.
+    tool_results = [m for m in echo[1]['body']['messages'] if m.get('role') == 'tool']
+    assert dk.WITHHELD in json.dumps(tool_results)
+    for received in seen:
+        assert KEY not in json.dumps(received['body'])
+    assert KEY not in run.stdout and KEY not in run.stderr
+    assert 'withheld from' in run.stdout and 'requests' in run.stdout
+    # The harness files held the key only under the temporary root: the last check of the working folder found none,
+    # so a kill of the kernel at any point would have published none.
+    assert 'held the key at the end' not in run.stdout
+    files = [p for p in working.rglob('*') if p.is_file()]
+    assert (working / 'echo' / 'results' / 's0' / 'task_results.jsonl') in files
+    for path in files:
+        assert KEY.encode() not in path.read_bytes(), path
+    with tarfile.open(working / 'results.tar.gz') as tar:
+        members = [m for m in tar.getmembers() if m.isfile()]
+        assert any(m.name.startswith('echo/results/') for m in members)
+        for member in members:
+            assert KEY.encode() not in tar.extractfile(member).read(), member.name
+    # The harness files hold the placeholder where they held the key, so the scrub ran over them.
+    results = [p for p in (working / 'echo' / 'results').rglob('*') if p.is_file()]
+    assert any(dk.WITHHELD.encode() in p.read_bytes() for p in results)
+    sessions = read_jsonl(working / 'echo' / 'sessions.jsonl')
+    assert sessions[0]['resolved'] is True
+
+
+def test_a_call_whose_record_fails_is_still_priced(leaky_run):
+    arm = leaky_run['working'] / 'blank'
+    [session] = read_jsonl(arm / 'sessions.jsonl')
+    assert session['dollars'] == pytest.approx(0.03) and session['calls'] == 1 and not session['resolved']
+    # An answer without a choice ends the session on the model's side, not on the task's.
+    assert 'no choice' in session['model_error']
+    summary = json.loads((arm / 'summary.json').read_text())
+    assert summary['dollars'] == pytest.approx(0.03) and summary['unrecorded_calls'] == 1
+    [unrecorded] = read_jsonl(arm / 'unrecorded.jsonl')
+    assert unrecorded['task'] == 'synth__flat-1' and unrecorded['cost_source'] == 'router'
+    summarized = kt.summarize_output(leaky_run['working'], ['blank'], token_budget=1000, count_tokens=words,
+                                     blocks=kt.te.Blocks(*(frozenset(),) * 6))['blank']
+    assert summarized['cost_usd'] == pytest.approx(0.03) and summarized['calls'] == 1
+
+
+def test_a_model_call_failure_marks_the_session_failed(leaky_run):
+    working = leaky_run['working']
+    [session] = read_jsonl(working / 'down' / 'sessions.jsonl')
+    assert session['model_error'] and not session['resolved'] and session['skipped'] is None
+    # Its last model call failed, so it stays failed; it recovered from nothing.
+    assert session['transient_model_errors'] == 0
+    summary = kt.summarize_output(working, ['echo', 'blank', 'down'], token_budget=1000, count_tokens=words,
+                                  blocks=kt.te.Blocks(*(frozenset(),) * 6), task_ids=['synth__flat-1'])
+    assert summary['down']['failed_sessions'] == 1 and summary['down']['ran_tasks'] == []
+    assert summary['blank']['failed_sessions'] == 1 and summary['blank']['ran_tasks'] == []
+    assert summary['echo']['ran_tasks'] == ['synth__flat-1'] and summary['echo']['failed_sessions'] == 0
+    assert summary['down']['transient_model_errors'] == 0
+
+
+def test_a_session_that_recovers_from_rate_limits_reads_as_ran_and_verified(leaky_run):
+    run, working = leaky_run['run'], leaky_run['working']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    flaky = [s for s in leaky_run['seen'] if s['body']['model'].endswith('/flaky')]
+    assert len(flaky) > FLAKY_FAILS
+    [session] = read_jsonl(working / 'flaky' / 'sessions.jsonl')
+    assert session['resolved'] is True and session['model_error'] is None
+    assert session['transient_model_errors'] > 0
+    arm = json.loads((working / 'flaky' / 'summary.json').read_text())
+    assert arm['failed_sessions'] == 0 and arm['transient_model_errors'] == session['transient_model_errors']
+    summary = kt.summarize_output(working, ['flaky'], token_budget=1000, count_tokens=words,
+                                  blocks=kt.te.Blocks(*(frozenset(),) * 6), task_ids=['synth__flat-1'])['flaky']
+    assert summary['ran_tasks'] == ['synth__flat-1'] and summary['verified'] == ['synth__flat-1']
+    assert summary['failed_sessions'] == 0 and summary['transient_model_errors'] == session['transient_model_errors']
+
+
+def test_a_failed_publish_costs_neither_the_later_arms_nor_run_meta(leaky_run):
+    run, working = leaky_run['run'], leaky_run['working']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    full = json.loads((working / 'full' / 'summary.json').read_text())
+    assert 'publish' in full['failure'] and 'No space left on device' in full['failure']
+    # The write failed, so nothing reached the arm's results: no file there escaped the scrub.
+    assert not [p for p in (working / 'full' / 'results').rglob('*') if p.is_file()]
+    for name in LEAKY_ARMS[LEAKY_ARMS.index('full') + 1:]:
+        later = json.loads((working / name / 'summary.json').read_text())
+        assert later['failure'] is None and later['sessions'] == 1
+    meta = json.loads((working / 'run_meta.json').read_text())
+    assert [a['arm'] for a in meta['arms']] == list(LEAKY_ARMS)
+    with tarfile.open(working / 'results.tar.gz') as tar:
+        assert 'run_meta.json' in tar.getnames()
+
+
+def test_each_arm_has_its_share_of_the_budget(leaky_run):
+    for name in LEAKY_ARMS:
+        summary = json.loads((leaky_run['working'] / name / 'summary.json').read_text())
+        assert summary['cap_usd'] == pytest.approx(0.1)
+
+
+def test_summary_of_the_dry_run(dry_run):
+    summary = kt.summarize_output(dry_run['working'], ['stand'], token_budget=1000, count_tokens=words,
+                                  blocks=kt.te.Blocks(*(frozenset(),) * 6))['stand']
+    assert summary['verified'] == ['synth__flat-1'] and summary['sessions'] == 1
+    assert [s['task'] for s in summary['kept']] == ['synth__flat-1'] and summary['reasoning_share'] == pytest.approx(
+        2 / 3 if len(dry_run['seen']) == 3 else 1.0)
+
+
+class WordTokenizer:
+    class Encoding:
+        def __init__(self, text):
+            self.ids = text.split()
+
+    def encode(self, text, add_special_tokens=False):
+        return self.Encoding(text)
+
+
+def test_summarize_writes_the_summary_that_g1_reads(tmp_path, monkeypatch, capsys):
+    import adapter_gate as ag
+    import train_render
+
+    monkeypatch.setattr(kt, 'RUNS_DIR', tmp_path)
+    out = tmp_path / 'pilot' / 'output'
+    for name, tasks in (('gemma', ['a']), ('qwen27', ['a', 'b'])):
+        write_arm(out, name, [{**session_row(t), 'transient_model_errors': int(name == 'qwen27' and t == 'b')}
+                              for t in tasks],
+                  [{**call_row(t, 0, 'ls'), 'cost_source': 'prices' if name == 'gemma' else 'router'} for t in tasks])
+    (out / 'run_meta.json').write_text(json.dumps({'label': 'pilot', 'run_cfg': {
+        'arms': [arm_entry('gemma'), arm_entry('qwen27')], 'task_ids': ['a', 'b']}}))
+    monkeypatch.setattr(train_render, 'load_tokenizer', lambda path: WordTokenizer())
+    monkeypatch.setattr(kt.te, 'load_blocks', lambda packages: kt.te.Blocks(*(frozenset(),) * 6))
+    kt.main(['summarize', '--label', 'pilot', '--token-budget', '1000', '--tokenizer', 'unused'])
+    summary = json.loads((tmp_path / 'pilot' / 'summary.json').read_text())
+    assert summary['token_budget'] == 1000 and set(summary['arms']) == {'gemma', 'qwen27'}
+    assert summary['arms']['qwen27']['verified'] == ['a', 'b'] and len(summary['arms']['qwen27']['kept']) == 2
+    assert summary['arms']['gemma']['tasks_asked'] == 2 and summary['arms']['gemma']['ran_tasks'] == ['a']
+    # Paired over the tasks both arms ran: b is not one of them for the reference.
+    rows = ag.g1_rows(summary['arms'], 'gemma', 56, 690)
+    assert rows[0]['arm'] == 'qwen27' and rows[0]['b'] == 0 and rows[0]['c'] == 0 and rows[0]['paired'] == 1
+    out_text = capsys.readouterr().out
+    assert 'filters' in out_text
+    assert ('gemma: asked 2, ran 1, skipped 0, failed 0, transient model errors 0; 1 of 1 calls priced by '
+            'fallback') in out_text
+    assert ('qwen27: asked 2, ran 2, skipped 0, failed 0, transient model errors 1; 0 of 2 calls priced by '
+            'fallback') in out_text
+
+
+def fake_output_kaggle(status, label, seen):
+    def kaggle(*args, check=True, capture=False):
+        seen.append(args)
+        out = ''
+        if args[:2] == ('kernels', 'status'):
+            out = f'devobot-teacher has status "KernelWorkerStatus.{status}"'
+        elif args[:2] == ('kernels', 'output'):
+            target = Path(args[args.index('-p') + 1])
+            (target / 'run_meta.json').write_text(json.dumps({'label': label}))
+            (target / 'stand').mkdir()
+            (target / 'stand' / 'summary.json').write_text(json.dumps({
+                'arm': 'stand', 'resolved': 1, 'sessions': 1, 'skipped_sessions': 0, 'dollars': 0.01}))
+        return subprocess.CompletedProcess(args, 0, out, '')
+    return kaggle
+
+
+def test_pull_places_a_labelled_output_and_refuses_another_label(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(kt, 'RUNS_DIR', tmp_path)
+    (tmp_path / 'pilot').mkdir()
+    (tmp_path / 'pilot' / 'kernel.txt').write_text('devobot-teacher')
+    seen = []
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_output_kaggle('RUNNING', 'pilot', seen))
+    with pytest.raises(SystemExit, match='not COMPLETE'):
+        kt.main(['pull', '--label', 'pilot'])
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_output_kaggle('COMPLETE', 'other', seen))
+    with pytest.raises(SystemExit, match='other'):
+        kt.main(['pull', '--label', 'pilot'])
+    assert not (tmp_path / 'pilot' / 'output').exists()
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_output_kaggle('COMPLETE', 'pilot', seen))
+    kt.main(['pull', '--label', 'pilot'])
+    assert (tmp_path / 'pilot' / 'output' / 'stand' / 'summary.json').is_file()
+    assert 'stand: 1/1 resolved' in capsys.readouterr().out
+    assert sorted(p.name for p in (tmp_path / 'pilot').iterdir()) == ['kernel.txt', 'output']
