@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -306,7 +307,7 @@ GATE_KEYS = {'zip_sha256', 'submission', 'submission_sha256', 'config_sha256', '
              'hidden_factor_floor', 'hidden_factor_source', 'scored_runs_path', 'scored_runs_sha256',
              'scored_runs_default', 'warnings', 'created', 'verdict', 'paired_bound_h', 'paired_reference', 'eligible_by', 'paired_reference_dev_timing',
              'paired_reference_dev_timing_sha256', 'paired_bound_plain_h', 'paired_bound_reweighted_h',
-             'paired_resolved_share_ref', 'paired_resolved_share_cand'}
+             'paired_resolved_share_ref', 'paired_resolved_share_cand', 'cap_shift_bound_h', 'cap_shift_reference'}
 
 
 def test_gate_record_is_written_next_to_the_zip(pack, sub, tmp_path, capsys):
@@ -598,3 +599,376 @@ def test_an_entry_without_a_public_result_gives_no_bound(pack, sub, tmp_path, ca
     del entry['public_tasks']
     pack.main([str(sub), '--no-zip', '--scored-runs', str(scored_file(tmp_path, [entry])), '--timing', str(meta)])
     assert 'not available at 4.5 min: the scored run names no public_resolved and public_tasks' in capsys.readouterr().out
+
+
+def limits_of(submission: Path) -> dict:
+    section = yaml.safe_load((submission / 'eval_config.yaml').read_text())['evaluation']
+    return {key: section[key] for key in timing.LIMIT_KEYS}
+
+
+def set_budget(submission: Path, **budgets) -> None:
+    """Change keys of eval_config.yaml, which leaves the submission's config hash as it is."""
+    path = submission / 'eval_config.yaml'
+    config = yaml.safe_load(path.read_text())
+    config['evaluation'].update(budgets)
+    path.write_text(yaml.safe_dump(config))
+
+
+def shift_scored(tmp_path: Path, sub: Path, done='2026-11-11T10:00:00Z', config=None, **entry) -> Path:
+    """A scored run of the submission's own config and limits at cap 4 min that names no dev timing file: no paired
+    bound, and a cap-shift bound of T_ref + 120 * 0.5 / 60 = T_ref + 1 h for the submission's 4.5 min. config replaces
+    the hash and a key in entry that key; a key given as None is left out."""
+    row = {**SCORED, 'scored_by_utc': done, 'cap_minutes': 4.0,
+           'config_sha256': report.submission_hashes(sub)[1] if config is None else config, **limits_of(sub), **entry}
+    return scored_file(tmp_path, [{key: value for key, value in row.items() if value is not None}])
+
+
+def test_a_cap_that_fails_the_projection_packs_by_the_cap_shift_bound(pack, sub, tmp_path, capsys):
+    # Factor 2.5 puts the projection near 14 h and no paired bound exists; T_ref 10 h plus 1 h is 11 h.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'out' / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(shift_scored(tmp_path, sub)), '--timing', str(meta),
+               '--hidden-factor', '2.5'])
+    text = capsys.readouterr().out
+    assert 'PROBLEM' not in text and 'eligible (cap-shift bound 11.00 h from r1)' in text
+    assert 'paired bound not available, cap-shift bound 11.00 h from r1, eligible by cap-shift bound' in text
+    record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
+    assert (record['cap_shift_bound_h'], record['cap_shift_reference']) == (11.0, 'r1')
+    assert (record['paired_bound_h'], record['paired_reference']) == (None, None)
+    assert record['eligible_by'] == 'cap-shift bound'
+    assert any('not the default' in w and 'and the cap-shift one, may not be the repository' in w
+               for w in record['warnings'])
+
+
+def test_a_cap_shift_bound_over_its_limit_is_refused_with_its_figure(pack, sub, tmp_path, capsys):
+    # 36 s more than 10.5 h: 11.51 h.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = shift_scored(tmp_path, sub, done='2026-11-11T10:30:36Z')
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '2.5'])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert ('PROBLEM: max_time_minutes 4.5 is not eligible under ADR-009 and ADR-011: failed projection; '
+            'cap-shift bound 11.51 h from r1 is over 11.5 h') in out
+
+
+def test_a_scored_run_of_another_config_gives_no_cap_shift_bound(pack, sub, tmp_path, capsys):
+    # The entry carries the hash of the whole submission, which is not the config hash: it counts eval_config.yaml.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = shift_scored(tmp_path, sub, config=report.submission_hashes(sub)[0])
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '2.5'])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert 'PROBLEM: max_time_minutes 4.5 is not eligible' in out and 'cap-shift bound' not in out
+
+
+def test_gate_record_has_no_cap_shift_bound_without_a_scored_run_of_the_config(pack, sub, tmp_path):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(scored_file(tmp_path, [SCORED])),
+               '--timing', str(meta)])
+    record = json.loads((tmp_path / 'submission.gate.json').read_text())
+    assert (record['cap_shift_bound_h'], record['cap_shift_reference']) == (None, None)
+
+
+def test_an_entry_with_a_malformed_config_hash_refuses_the_gate_and_names_the_entry(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(shift_scored(tmp_path, sub, config='C' * 64)),
+                   '--timing', str(meta)])
+    assert str(exc.value.code).startswith('timing: scored run r1: config_sha256 is not 64 lowercase hex characters')
+    assert 'chosen cap' not in capsys.readouterr().out
+
+
+def assert_refused_without_a_cap_shift_bound(pack, sub: Path, scored: Path, meta: Path, capsys) -> None:
+    """The pack fails its 4.5 min and no line of the output names a cap-shift bound. Factor 2.5 fails the projection."""
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '2.5'])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert 'PROBLEM: max_time_minutes 4.5 is not eligible' in out and 'cap-shift bound' not in out
+
+
+@pytest.mark.parametrize('key, value', [('timeout_seconds', 300), ('max_tool_calls', 60), ('max_turns', 100)])
+def test_a_submission_with_a_higher_limit_than_the_scored_run_of_its_config_gets_no_cap_shift_bound(pack, sub, tmp_path,
+                                                                                                    capsys, key, value):
+    # The scored run is of the submission as it was. Raising a limit afterwards leaves the config hash as it is, and
+    # the dev run is taken with the raised limit, as the gate asks. Under one cap such sessions can run longer.
+    scored = shift_scored(tmp_path, sub)
+    config = report.submission_hashes(sub)[1]
+    set_budget(sub, **{key: value})
+    assert report.submission_hashes(sub)[1] == config and limits_of(sub)[key] == value
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    assert_refused_without_a_cap_shift_bound(pack, sub, scored, meta, capsys)
+
+
+@pytest.mark.parametrize('key', timing.LIMIT_KEYS)
+@pytest.mark.parametrize('step', [10, -10])
+def test_a_scored_run_with_another_limit_gives_no_cap_shift_bound(pack, sub, tmp_path, capsys, key, step):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = shift_scored(tmp_path, sub, **{key: limits_of(sub)[key] + step})
+    assert_refused_without_a_cap_shift_bound(pack, sub, scored, meta, capsys)
+
+
+def test_a_scored_run_that_names_no_limits_gives_no_cap_shift_bound(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    scored = shift_scored(tmp_path, sub, **dict.fromkeys(timing.LIMIT_KEYS))
+    assert_refused_without_a_cap_shift_bound(pack, sub, scored, meta, capsys)
+
+
+def test_an_entry_with_a_malformed_limit_refuses_the_gate_and_names_the_entry(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(shift_scored(tmp_path, sub, max_tool_calls='30')),
+                   '--timing', str(meta)])
+    assert str(exc.value.code) == "timing: scored run r1: max_tool_calls is not a number: '30'"
+    assert 'chosen cap' not in capsys.readouterr().out
+
+
+def test_an_entry_that_contradicts_its_dev_timing_file_refuses_the_gate_by_name(pack, sub, tmp_path, capsys):
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    other = tmp_path / 'other'
+    shutil.copytree(sub, other)
+    append_prompt(other, 'Be brief.')
+    ours, theirs = report.submission_hashes(sub)[1], report.submission_hashes(other)[1]
+    for dev, message in [
+        (write_timing_meta(tmp_path / 'config.json', other, label='ref-dev'),
+         f"config_sha256 is {ours}, but its dev timing file (run 'ref-dev') records {theirs}"),
+        (write_timing_meta(tmp_path / 'calls.json', sub, label='ref-dev', limits={'max_tool_calls': 40}),
+         "max_tool_calls is 30, but its dev timing file (run 'ref-dev') records 40"),
+    ]:
+        scored = shift_scored(tmp_path, sub, dev_run='ref-dev', dev_timing_meta=str(dev))
+        with pytest.raises(SystemExit) as exc:
+            pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta)])
+        assert str(exc.value.code) == f'timing: scored run r1: {message}'
+        assert 'chosen cap' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('lacking', [(), ('config_sha256',), ('cap_minutes',), ('max_turns',),
+                                     ('config_sha256', *timing.LIMIT_KEYS)])
+def test_pack_names_a_scored_entry_that_cannot_count_for_the_cap_shift_bound(pack, sub, tmp_path, capsys, lacking):
+    # The submission passes by its projection either way. A complete entry gives it a bound of 10 + 1 = 11 h and no
+    # warning. An entry that lacks a key the bound compares gives none, and the output and the gate record name it
+    # with what it lacks.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    out = tmp_path / 'out' / 'submission.zip'
+    scored = shift_scored(tmp_path, sub, **dict.fromkeys(lacking))
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(scored), '--timing', str(meta)])
+    expected = [f'entry r1 cannot count for the cap-shift figure (no {", ".join(lacking)})'] if lacking else []
+    text = capsys.readouterr().out
+    assert [line for line in text.splitlines() if 'cannot count' in line] == [f'warning: {w}' for w in expected]
+    record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
+    assert [w for w in record['warnings'] if 'cannot count' in w] == expected
+    assert (record['cap_shift_bound_h'], record['cap_shift_reference']) == ((None, None) if lacking else (11.0, 'r1'))
+    assert record['eligible_by'] == 'projection'
+
+
+def real_scored_runs_with_a_config_hash(pack) -> list[dict]:
+    return [entry for entry in pack.load_scored_runs(pack.SCORED_RUNS) if 'config_sha256' in entry]
+
+
+def test_every_real_scored_run_carries_what_the_cap_shift_bound_compares(pack):
+    # The longest interval at the cap that counts gives the figure, so an entry without its config hash, its cap or a
+    # limit may leave the slower night out. Every scored run has a zip to read them from.
+    entries = pack.load_scored_runs(pack.SCORED_RUNS)
+    assert {'58218140', '58288400'} <= {entry['ref'] for entry in entries}
+    assert [(entry['ref'], key) for entry in entries for key in timing.SHIFT_KEYS if key not in entry] == []
+    assert timing.shift_warnings(entries) == []
+
+
+def test_every_real_scored_run_gives_a_reference(pack):
+    # An entry the code refuses stops every pack with --timing: a malformed value, or a config hash or limit that its
+    # dev timing file contradicts. A dev timing file that is not in the checkout is only a reason for no paired bound.
+    entries = pack.load_scored_runs(pack.SCORED_RUNS)
+    assert [reference.ref for reference in pack.load_references(entries)] == [entry['ref'] for entry in entries]
+
+
+def test_every_real_scored_run_with_a_config_hash_agrees_with_its_dev_run(pack):
+    on_file = [entry for entry in real_scored_runs_with_a_config_hash(pack)
+               if entry.get('dev_timing_meta') is not None and (ROOT / entry['dev_timing_meta']).exists()]
+    if not on_file:
+        pytest.skip('no dev timing file of these entries is in this checkout')
+    for entry in on_file:
+        run, _ = pack.read_run(ROOT / entry['dev_timing_meta'])
+        typed = {key: entry.get(key) for key in ('config_sha256', *timing.LIMIT_KEYS)}
+        recorded = {'config_sha256': run['config_sha256'], **{key: run['budgets'][key] for key in timing.LIMIT_KEYS}}
+        assert (entry['ref'], typed) == (entry['ref'], recorded)
+
+
+@pytest.mark.parametrize('ref, cap, limits', [('58218140', 4.5, (120, 30, 60)), ('58288400', 4.0, (120, 40, 60))])
+def test_the_real_scored_runs_carry_the_cap_and_the_limits_of_the_zips_that_were_sent(pack, ref, cap, limits):
+    # Read on 2026-11-13 from eval_config.yaml inside results/submissions/2026-11-10-31b-v0/submission.zip and
+    # results/candidates/31b-v3-cap40/submission.zip, whose files give the config hashes of the two entries.
+    entry = real_scored_run(pack, ref)
+    assert (entry['cap_minutes'], *(entry[key] for key in timing.LIMIT_KEYS)) == (cap, *limits)
+
+
+def keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, *further: dict) -> None:
+    """A later scored run of the v3 config would give bounds of its own, so only the two runs on file that day count,
+    and after them the entries a test holds in memory. The file read stays the default one."""
+    load = pack.load_scored_runs
+    monkeypatch.setattr(pack, 'load_scored_runs',
+                        lambda path: [e for e in load(path) if e['ref'] in ('58218140', '58288400')] + list(further))
+
+
+def further_v3_run(pack, ref: str, cap: float, hours: float, without: tuple[str, ...] = ()) -> dict:
+    """One more scored run of the v3 config and limits: the entry of 58288400 with another ref, cap and interval, less
+    the keys in `without`."""
+    entry = dict(real_scored_run(pack, '58288400'), ref=ref, cap_minutes=cap)
+    entry['scored_by_utc'] = (datetime.fromisoformat(entry['sent_utc']) + timedelta(hours=hours)).isoformat()
+    return {key: value for key, value in entry.items() if key not in without}
+
+
+def v3_at(tmp_path: Path, minutes: float) -> Path:
+    """A copy of the scored v3 folder with another cap, which leaves its config hash and its limits as they are."""
+    sub = tmp_path / 'v3'
+    shutil.copytree(ROOT / 'candidates' / 'v3-cap40', sub)
+    set_budget(sub, max_time_minutes=minutes)
+    return sub
+
+
+def collect_measured(pack, monkeypatch) -> list:
+    """What pack.measure returns during the test, so the rows behind the printed table can be read."""
+    measure, measured = pack.measure, []
+    monkeypatch.setattr(pack, 'measure', lambda *args: measured.append(measure(*args)) or measured[-1])
+    return measured
+
+
+def shift_figures(result: timing.Result) -> list[tuple]:
+    return [(row.cap, row.shift_ref, row.shift_h, row.eligible_by) for row in result.rows]
+
+
+def test_regression_on_the_real_v3_run_a_copy_with_higher_limits_gets_no_cap_shift_bound(pack, tmp_path, capsys,
+                                                                                         monkeypatch):
+    timing_meta = ROOT / 'results/kaggle/31b-v3-dev40/output/timing_meta.json'
+    if not timing_meta.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch)
+    # The demonstration of the review: the scored folder with 60 calls, 100 turns, a 300 s command timeout and a
+    # 4.5-minute cap, and the v3 dev file with those limits in its budgets as a stand-in for the dev run it would need.
+    higher = {'timeout_seconds': 300, 'max_tool_calls': 60, 'max_turns': 100}
+    sub = tmp_path / 'v3-higher'
+    shutil.copytree(ROOT / 'candidates' / 'v3-cap40', sub)
+    set_budget(sub, max_time_minutes=4.5, **higher)
+    run = json.loads(timing_meta.read_text(encoding='utf-8'))
+    run['budgets'].update(higher)
+    meta = tmp_path / 'dev.json'
+    meta.write_text(json.dumps(run))
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--timing', str(meta), '--caps', '4,4.5,5'])
+    out = capsys.readouterr().out
+    assert exc.value.code == 1 and 'PROBLEM: max_time_minutes 4.5 is not eligible' in out
+    assert 'cap-shift bound' not in out and 'not the default' not in out
+
+
+def test_regression_on_the_real_v3_run_the_cap_shift_bound_makes_4_5_min_eligible(pack, capsys, monkeypatch):
+    timing_meta = ROOT / 'results/kaggle/31b-v3-dev40/output/timing_meta.json'
+    if not timing_meta.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch)
+    measured = collect_measured(pack, monkeypatch)
+    pack.main([str(ROOT / 'candidates' / 'v3-cap40'), '--no-zip', '--timing', str(timing_meta), '--caps', '4,4.5,5'])
+    [(result, _, _)] = measured
+    low, mid, high = result.rows
+    assert (low.cap, mid.cap, high.cap) == (4.0, 4.5, 5.0)
+    assert mid.shift_h == pytest.approx(11.3825, abs=1e-3) and mid.shift_ref == '58288400'
+    assert mid.failed == ['projection'] and not mid.paired_ok and mid.eligible_by == 'cap-shift bound'
+    assert high.shift_h == pytest.approx(12.3825, abs=1e-3) and high.shift_ref == '58288400'
+    assert not high.shift_ok and not high.eligible
+    assert low.eligible_by == 'paired bound' and low.paired_ref == '58288400'
+    assert result.chosen == 4.5
+    out = capsys.readouterr().out
+    assert 'eligible (cap-shift bound 11.38 h from 58288400)' in out
+    assert 'cap-shift bound 12.38 h from 58288400 is over 11.5 h' in out and 'not the default' not in out
+
+
+V3_TIMING = ROOT / 'results/kaggle/31b-v3-dev40/output/timing_meta.json'
+# The scored interval of 58288400 is 37377 s.
+V3_NIGHT_H = 10.3825
+
+
+def hours(value: float):
+    return pytest.approx(value, abs=1e-6)
+
+
+def test_regression_on_the_real_v3_run_its_one_scored_run_gives_the_figure_at_every_cap(pack, capsys, monkeypatch):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # One scored run has the v3 config and limits, at 4 min. Under 4 min it is the nearest above and adds nothing; from
+    # 4 min on every tenth of a minute adds 0.2 h on 120 tasks.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch)
+    measured = collect_measured(pack, monkeypatch)
+    pack.main([str(ROOT / 'candidates' / 'v3-cap40'), '--no-zip', '--timing', str(V3_TIMING),
+               '--caps', '3.75,4,4.4,4.5,5'])
+    [(result, _, _)] = measured
+    assert shift_figures(result) == [(3.75, '58288400', hours(V3_NIGHT_H), 'projection'),
+                                     (4.0, '58288400', hours(V3_NIGHT_H), 'paired bound'),
+                                     (4.4, '58288400', hours(V3_NIGHT_H + 0.8), 'cap-shift bound'),
+                                     (4.5, '58288400', hours(V3_NIGHT_H + 1.0), 'cap-shift bound'),
+                                     (5.0, '58288400', hours(V3_NIGHT_H + 2.0), None)]
+    assert result.chosen == 4.5 and 'cannot count' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('slower', [11.6, 11.8, 11.95])
+def test_regression_on_the_real_v3_run_a_slower_scored_run_at_4_5_min_sets_the_figure_there(pack, tmp_path, capsys,
+                                                                                            monkeypatch, slower):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # The demonstration of the re-review: next to the two entries of the default file, one more scored run of the v3
+    # config and limits at 4.5 min that took longer than the 11.3825 h the run at 4 min gives for that cap. The folder
+    # is the scored one with the cap at 4.5 min. Under 4.5 min the run at 4 min stays the nearest at or under the cap.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'NIGHT2', 4.5, slower))
+    measured = collect_measured(pack, monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.4,4.5,4.55,5'])
+    [(result, _, _)] = measured
+    assert shift_figures(result) == [(4.0, '58288400', hours(V3_NIGHT_H), 'paired bound'),
+                                     (4.4, '58288400', hours(V3_NIGHT_H + 0.8), 'cap-shift bound'),
+                                     (4.5, 'NIGHT2', hours(slower), None),
+                                     (4.55, 'NIGHT2', hours(slower + 0.1), None),
+                                     (5.0, 'NIGHT2', hours(slower + 1.0), None)]
+    assert result.chosen == 4.4
+    out = capsys.readouterr().out
+    assert exc.value.code == 1 and 'not the default' not in out
+    [problem] = [line for line in out.splitlines() if line.startswith('PROBLEM: ')]
+    assert problem.startswith('PROBLEM: max_time_minutes 4.5 is not eligible')
+    assert problem.endswith(f'; cap-shift bound {slower:.2f} h from NIGHT2 is over 11.5 h')
+
+
+def test_regression_on_the_real_v3_run_a_slower_second_draw_at_4_min_sets_the_figure(pack, tmp_path, capsys,
+                                                                                     monkeypatch):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # The demonstration of the re-review: a second draw of the v3-cap40 zip (cap 4 min) that took 10.8 h, next to the
+    # two entries of the default file. The longer of the two nights at 4 min counts: 10.8 + 1 = 11.8 h at 4.5 min.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'DRAW2', 4.0, 10.8))
+    measured = collect_measured(pack, monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.5,5'])
+    [(result, _, _)] = measured
+    assert shift_figures(result) == [(4.0, 'DRAW2', hours(10.8), 'paired bound'), (4.5, 'DRAW2', hours(11.8), None),
+                                     (5.0, 'DRAW2', hours(12.8), None)]
+    out = capsys.readouterr().out
+    assert exc.value.code == 1 and 'cannot count' not in out and 'not the default' not in out
+    assert 'cap-shift bound 11.80 h from DRAW2 is over 11.5 h' in out
+
+
+@pytest.mark.parametrize('lacking', [('config_sha256',), ('max_turns',), ('config_sha256', *timing.LIMIT_KEYS)])
+def test_regression_on_the_real_v3_run_a_second_draw_that_cannot_count_is_named_in_a_warning(pack, tmp_path, capsys,
+                                                                                             monkeypatch, lacking):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # The same second draw with an entry that lacks its config hash or a limit: it is left out, the first night alone
+    # gives 11.3825 h at 4.5 min and the cap passes. The warning is what tells the reader that a run was left out.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'DRAW2', 4.0, 10.8, lacking))
+    measured = collect_measured(pack, monkeypatch)
+    pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.5,5'])
+    [(result, warnings, _)] = measured
+    assert shift_figures(result) == [(4.0, '58288400', hours(V3_NIGHT_H), 'paired bound'),
+                                     (4.5, '58288400', hours(V3_NIGHT_H + 1.0), 'cap-shift bound'),
+                                     (5.0, '58288400', hours(V3_NIGHT_H + 2.0), None)]
+    warning = f'entry DRAW2 cannot count for the cap-shift figure (no {", ".join(lacking)})'
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if 'cannot count' in line] == [f'warning: {warning}']
+    assert warning in warnings and 'PROBLEM' not in out and 'not the default' not in out

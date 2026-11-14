@@ -2,6 +2,7 @@
   {
     "ref": "58218140",
     "config": "31B v0 (submission/), 30 calls, 4.5 min cap",
+    "config_sha256": "aa2fad3cd0ca7f1b3cf6b0e03eeff430ca78c1062b1dae6887a276497fe80370",
     "sent_utc": "2026-11-11T00:04:12Z",
     "scored_by_utc": "2026-11-11T11:01:21Z",
     "dev_mean_task_s": 226.4,
@@ -9,15 +10,19 @@
     "dev_timing_meta": "results/kaggle/31b-v0-base1/output/timing_meta.json",
     "dev_timing_sha256": "fa572643e27047d760c3b2ec2bafbdd368c1e1fbf450102382fca705d6234c5b",
     "cap_minutes": 4.5,
+    "timeout_seconds": 120,
+    "max_tool_calls": 30,
+    "max_turns": 60,
     "startup_s": 450.0,
     "hidden_tasks": 120,
     "public_resolved": 7,
     "public_tasks": 58,
-    "note": "The interval is an upper bound on the run: it includes any wait in the queue, and scored_by_utc is the first time the score was seen."
+    "note": "The interval is an upper bound on the run: it includes any wait in the queue, and scored_by_utc is the first time the score was seen. timeout_seconds, max_tool_calls and max_turns are those of eval_config.yaml in the zip that was sent (results/submissions/2026-11-10-31b-v0/submission.zip)."
   },
   {
     "ref": "58288400",
     "config": "v3-cap40 (candidates/v3-cap40/), 40 calls, 4.0 min cap",
+    "config_sha256": "622b7d3cbb423c8a22944c0e2e11407456a337b6d8abeacf41aa4a7da47becbf",
     "sent_utc": "2026-11-13T00:03:38Z",
     "scored_by_utc": "2026-11-13T10:26:35Z",
     "dev_mean_task_s": 215.55,
@@ -25,10 +30,13 @@
     "dev_timing_meta": "results/kaggle/31b-v3-dev40/output/timing_meta.json",
     "dev_timing_sha256": "dd91fa7246a5e37d3aa2c180ca9cbe6ed7abda7a52c13d65066c7d15a60d2543",
     "cap_minutes": 4.0,
+    "timeout_seconds": 120,
+    "max_tool_calls": 40,
+    "max_turns": 60,
     "startup_s": 467.8,
     "hidden_tasks": 120,
     "public_resolved": 9,
     "public_tasks": 58,
-    "note": "The interval is an upper bound on the run: it includes any wait in the queue. sent_utc is the watcher log's submit line (results/submissions/watch-v3-cap40.log: \"2026-11-13T00:03:38Z submitted\"). scored_by_utc is the first poll line that shows the score (results/submissions/poll-2026-11-13.log: \"2026-11-13T10:26:35Z ... SubmissionStatus.COMPLETE,0.15\"); the last PENDING poll line before it is \"2026-11-13T10:21:34Z ... SubmissionStatus.PENDING\". dev_mean_task_s is the mean task time of the dev run at this cap by tools/timing.py (project, cap 4.0). public_resolved 9 is read from the displayed 0.15, which is 9 of 58 cut to two decimals."
+    "note": "The interval is an upper bound on the run: it includes any wait in the queue. sent_utc is the watcher log's submit line (results/submissions/watch-v3-cap40.log: \"2026-11-13T00:03:38Z submitted\"). scored_by_utc is the first poll line that shows the score (results/submissions/poll-2026-11-13.log: \"2026-11-13T10:26:35Z ... SubmissionStatus.COMPLETE,0.15\"); the last PENDING poll line before it is \"2026-11-13T10:21:34Z ... SubmissionStatus.PENDING\". dev_mean_task_s is the mean task time of the dev run at this cap by tools/timing.py (project, cap 4.0). public_resolved 9 is read from the displayed 0.15, which is 9 of 58 cut to two decimals. timeout_seconds, max_tool_calls and max_turns are those of eval_config.yaml in the zip that was sent (results/candidates/31b-v3-cap40/submission.zip)."
   }
 ]

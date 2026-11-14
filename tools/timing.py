@@ -19,8 +19,9 @@ The hidden factor, scorer to dev per-task time, has a floor from the scored runs
 scales the time outside the agent loop by it; the three-sigma term uses dev spread unscaled.
 
 A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, or when its paired
-bound (below) is at most 11 h, and the chosen cap is the largest eligible one the runs can measure. The share of
-dev tasks that hit C is printed for every candidate and warned about at 10% or more, but it does not block a cap.
+bound (below) is at most 11 h, or when its cap-shift bound (below) is at most 11.5 h, and the chosen cap is the largest
+eligible one the runs can measure. The share of dev tasks that hit C is printed for every candidate and warned about at
+10% or more, but it does not block a cap.
 This departs from ADR-009 as written, which also asked for a share under 10%: the share falls as C rises while the
 projection rises, so as a condition it could only veto, and a veto on every cap makes no submission safer
 (.docs/adr/ADR-011-hit-share-is-a-warning.md).
@@ -39,6 +40,28 @@ Sessions that do not solve their task run longer, and the hidden set has far mor
 solves more dev tasks than the reference looks faster than it will be. The bound is therefore also taken with both
 configs weighted to the reference's public solve rate (the entry's public_resolved and public_tasks; the candidate's
 share is capped at its own dev share), and the gate uses the larger of the two bounds.
+
+The cap-shift bound is T_ref + N * max(0, C - C_ref) / 60 hours against a scored run of the candidate's own config and
+limits: the entry's config_sha256 is the submission's, and so are its timeout_seconds, max_tool_calls and max_turns.
+config_sha256 leaves those out with the rest of eval_config.yaml, and under one cap a higher limit lets a session run
+longer (the first message of a session names all three, harness/agent_runner.py:347-358). The harness enforces
+max_time_minutes per task in real time, so the same config under a higher cap takes at most the added cap time longer
+on every task. With several scored runs of the config, those at one cap count: the largest scored cap that is at most
+C, or the smallest scored cap when every one is above C. The run nearest to C is the evidence for it, so a run at
+another cap is not consulted: when a later run at a higher cap took longer than an older figure said, the older figure
+was the luckier night. Runs at one cap differ only by the night, so among them the longest interval is T_ref (ADR-012,
+amendment of 2026-11-13). The bound uses no dev run and no factor. An entry whose dev timing file is on file and
+records another config hash or another limit is refused, because the bound rests on what the entry types. An entry
+that lacks its config hash, its cap or a limit cannot count, and tools/pack.py names it in a warning: the run it leaves
+out may be the slower night.
+The figure is one night's interval plus a worst-case shift, not an upper bound. It assumes that the scored night
+repeats: the scorer is as fast, a session that ended under the old cap ends there again, and a cut session runs as far
+past its deadline as it did then (the paired bound adds the 5 s of a command in flight on every task, this one does
+not). No session repeats in fact: the configs set no seed, and under another cap the first message differs, because it
+names the cap (harness/agent_runner.py:343). At a cap at or under C_ref the figure is T_ref itself, which another night
+can exceed. The limit is 11.5 h and not 11 because T_ref already counts queue wait and patch validation, which the
+12 hours leave out by the organizers' documentation as the forum quotes it. What covers a slower night is the 0.5 h up
+to 12 h and that uncounted part: a margin that no run has measured.
 
 Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
 site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
@@ -82,6 +105,7 @@ site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from collections import Counter
 from collections.abc import Sequence
@@ -95,6 +119,9 @@ HIDDEN_FACTOR_FLOOR = 1.10
 EXCLUDED_CAP_MINUTES = 8.0
 PROJECTION_LIMIT_H = 11.0
 PAIRED_LIMIT_H = 11.0
+# Above the other routes' 11 h because the scored interval already counts queue wait and validation. The bound is one
+# night plus a worst-case shift, so the 0.5 h left to 12 h is a margin for a slower night, not a measured spread.
+CAP_SHIFT_LIMIT_H = 11.5
 MAX_INTERVAL_H = 12.0
 OVERRUN_S = 5.0
 # Every session that started is at its ceiling.
@@ -107,6 +134,7 @@ DEFAULT_CAPS = (4.5, 5.0, 5.5, 6.0, 6.5, 7.0)
 UNCERTAIN_SOURCES = ('trace_upper_bound', 'time_cap')
 KNOWN_SOURCES = (None, 'harness', 'trace', *UNCERTAIN_SOURCES)
 LIMIT_KEYS = ('timeout_seconds', 'max_tool_calls', 'max_turns')
+SHIFT_KEYS = ('config_sha256', 'cap_minutes', *LIMIT_KEYS)
 SETUP_SOURCES = (
     'duration_s - agent_s (setup and verification)',
     'duration_s (agent loop never started)',
@@ -128,7 +156,7 @@ class Floor:
 
 @dataclass
 class Reference:
-    """A scored run and, when it is on file, its dev run; unavailable says why the run cannot be used."""
+    """A scored run and, when it is on file, its dev run; unavailable says why the paired bound cannot use it."""
     ref: str
     cap_minutes: float | None
     interval_h: float
@@ -141,6 +169,8 @@ class Reference:
     pinned_sha256: object = None
     public_resolved: int | None = None
     public_tasks: int | None = None
+    config_sha256: str | None = None
+    limits: dict[str, float] | None = None
 
 
 class _NotAvailable(Exception):
@@ -180,6 +210,8 @@ class Row:
     paired_ref: str | None = None
     paired: Paired | None = None
     paired_unavailable: list[tuple[str, str]] = field(default_factory=list)
+    shift_h: float | None = None
+    shift_ref: str | None = None
 
     @property
     def paired_plain_h(self) -> float | None:
@@ -206,14 +238,20 @@ class Row:
         return self.paired_h is not None and self.paired_h <= PAIRED_LIMIT_H
 
     @property
+    def shift_ok(self) -> bool:
+        return self.shift_h is not None and self.shift_h <= CAP_SHIFT_LIMIT_H
+
+    @property
     def eligible(self) -> bool:
-        return self.measurable and (not self.failed or self.paired_ok)
+        return self.measurable and (not self.failed or self.paired_ok or self.shift_ok)
 
     @property
     def eligible_by(self) -> str | None:
         if not self.eligible:
             return None
-        return 'projection' if not self.failed else 'paired bound'
+        if not self.failed:
+            return 'projection'
+        return 'paired bound' if self.paired_ok else 'cap-shift bound'
 
     @property
     def hit_warning(self) -> str | None:
@@ -258,6 +296,8 @@ class Result:
     chosen: float | None
     floor: 'Floor | None' = None
     references: list[Reference] = field(default_factory=list)
+    config_sha256: str | None = None
+    limits: dict[str, float] | None = None
 
     @property
     def uncertain_rows(self) -> int:
@@ -371,6 +411,7 @@ def _row(result: Result, cap: float) -> Row:
         failed.append('worst case')
     row = Row(cap, True, mean_t, sd_t, projection, hits / n, worst, failed, hits, n)
     _pair(row, result)
+    _shift(row, result)
     return row
 
 
@@ -519,6 +560,48 @@ def _pair(row: Row, result: Result) -> None:
             row.paired_h, row.paired_ref, row.paired = value.value, ref.ref, value
 
 
+def _same_limits(ours: dict[str, float] | None, theirs: dict[str, float] | None) -> bool:
+    """Whether both sides name all three limits and agree on them; a limit that is missing agrees with nothing."""
+    if ours is None or theirs is None:
+        return False
+    return all(ours.get(key) is not None and ours.get(key) == theirs.get(key) for key in LIMIT_KEYS)
+
+
+def _shift_bound(result: Result, cap: float, ref: Reference) -> float | None:
+    """T_ref + N * max(0, C - C_ref) / 60 in hours against a scored run of the candidate's own config and limits,
+    else None.
+
+    The reference's dev run plays no part, so ref.unavailable is not asked."""
+    if result.config_sha256 is None or ref.config_sha256 != result.config_sha256:
+        return None
+    # config_sha256 leaves eval_config.yaml out, and under one cap a higher call, turn or command limit lets a
+    # session run longer than it did in the scored run.
+    if not _same_limits(result.limits, ref.limits):
+        return None
+    if ref.cap_minutes is None or ref.hidden_tasks != result.hidden_tasks:
+        return None
+    # max(0, nan) is 0, so a cap that is not a number would count as one that adds no time.
+    if not math.isfinite(cap):
+        return None
+    return ref.interval_h + result.hidden_tasks * max(0.0, cap - ref.cap_minutes) / 60
+
+
+def _shift(row: Row, result: Result) -> None:
+    """The cap-shift bound from the scored runs of the candidate's config at one cap: the largest scored cap that is at
+    most the row's, else the smallest above it.
+
+    The runs at that cap are the evidence nearest to the row's cap, so a run at another cap is not consulted: when a
+    later run at a higher cap took longer than an older figure said, the older figure was the luckier night. Runs at
+    one cap differ only by the night, so among them the longest interval counts (ADR-012, amendment of 2026-11-13)."""
+    runs = [ref for ref in result.references if _shift_bound(result, row.cap, ref) is not None]
+    if not runs:
+        return
+    at_most = [ref.cap_minutes for ref in runs if ref.cap_minutes <= row.cap]
+    scored_cap = max(at_most) if at_most else min(ref.cap_minutes for ref in runs)
+    longest = max((ref for ref in runs if ref.cap_minutes == scored_cap), key=lambda ref: ref.interval_h)
+    row.shift_h, row.shift_ref = _shift_bound(result, row.cap, longest), longest.ref
+
+
 def _scored_time(entry: dict, key: str, name: str) -> datetime:
     value = entry[key]
     try:
@@ -557,6 +640,39 @@ def _public_counts(entry: dict, name: str) -> tuple[int | None, int | None]:
     return resolved, tasks
 
 
+def _config_hash(entry: dict, name: str) -> str | None:
+    """The config hash of the scored submission, None when the entry gives none; one that is given must be sound."""
+    value = entry.get('config_sha256')
+    if 'config_sha256' in entry and (not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value)):
+        raise TimingError(f'{name}: config_sha256 is not 64 lowercase hex characters: {value!r}')
+    return value
+
+
+def _scored_limits(entry: dict, name: str) -> dict[str, float] | None:
+    """The call, turn and command limits of the scored submission, None unless the entry gives all three; one that
+    is given must be sound."""
+    given = {key: _scored_number(entry, key, name) for key in LIMIT_KEYS if key in entry}
+    return given if len(given) == len(LIMIT_KEYS) else None
+
+
+def _check_dev_file(name: str, run: dict, config: str | None, limits: dict[str, float] | None) -> None:
+    """Refuse an entry whose config hash or limits are not the ones its dev timing file records.
+
+    The cap-shift bound rests on what the entry types, and the dev timing file is the one record the entry names that
+    can show a hash or a limit left over from another entry."""
+    label, recorded = run.get('label'), run.get('config_sha256')
+    if config is not None and recorded is not None and recorded != config:
+        raise TimingError(f'{name}: config_sha256 is {config}, but its dev timing file (run {label!r}) records '
+                          f'{recorded}')
+    budgets = run.get('budgets')
+    if limits is None or not isinstance(budgets, dict):
+        return
+    for key in LIMIT_KEYS:
+        if budgets.get(key) is not None and budgets[key] != limits[key]:
+            raise TimingError(f'{name}: {key} is {limits[key]:g}, but its dev timing file (run {label!r}) records '
+                              f'{budgets[key]!r}')
+
+
 def _implied_factor(entry: object, number: int) -> tuple[str, float]:
     if not isinstance(entry, dict):
         raise TimingError(f'scored run #{number} is not an object')
@@ -586,7 +702,8 @@ def _implied_factor(entry: object, number: int) -> tuple[str, float]:
 
 def scored_reference(entry: dict, number: int, run: dict | None, unavailable: str | None,
                      sha256: str | None = None) -> Reference:
-    """A scored run as a reference for the paired bound; run is its dev timing file, None when it is not on file."""
+    """A scored run as a reference for the two bounds; run is its dev timing file, None when it is not on file. An
+    entry whose config hash or limits that file contradicts is refused."""
     ref, _ = _implied_factor(entry, number)
     name = f'scored run {ref}'
     interval = _scored_time(entry, 'scored_by_utc', name) - _scored_time(entry, 'sent_utc', name)
@@ -616,13 +733,27 @@ def scored_reference(entry: dict, number: int, run: dict | None, unavailable: st
     if unavailable is None and not 0 < interval_h <= MAX_INTERVAL_H:
         unavailable = f'the interval of {interval_h:.2f} h is not above 0 h and at most {MAX_INTERVAL_H:g} h'
     cap = _scored_number(entry, 'cap_minutes', name) if 'cap_minutes' in entry else None
+    config, limits = _config_hash(entry, name), _scored_limits(entry, name)
+    if run is not None:
+        _check_dev_file(name, run, config, limits)
     return Reference(ref, cap, interval_h, hidden, startup, run, unavailable, entry.get('dev_timing_meta'), sha256,
-                     pinned, entry.get('public_resolved'), entry.get('public_tasks'))
+                     pinned, entry.get('public_resolved'), entry.get('public_tasks'), config, limits)
 
 
 def reference_warnings(references: Sequence[Reference]) -> list[str]:
     return [f'entry {r.ref} does not pin its dev timing file (no dev_timing_sha256)'
             for r in references if r.dev_timing_path is not None and r.pinned_sha256 is None]
+
+
+def shift_warnings(entries: list) -> list[str]:
+    """Name each scored run that no cap-shift bound can use, with the keys its entry lacks.
+
+    The longest interval at the cap that counts gives the figure, so the run that is left out may be the slower
+    night: an entry without these keys is not the safe side. The entries are ones that hidden_factor_floor and
+    scored_reference accepted, so each has its ref and a key that is present is sound."""
+    lacking = [(entry['ref'], [key for key in SHIFT_KEYS if key not in entry]) for entry in entries]
+    return [f'entry {ref} cannot count for the cap-shift figure (no {", ".join(keys)})'
+            for ref, keys in lacking if keys]
 
 
 def implied_factors(entries: list) -> list[tuple[str, float]]:
@@ -647,7 +778,8 @@ def hidden_factor_floor(entries: list) -> Floor:
 
 def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks: int = HIDDEN_TASKS,
             hidden_factor: float = HIDDEN_FACTOR_FLOOR, startup_minutes: float | None = None,
-            measured_cap_minutes: float | None = None, references: Sequence[Reference] = ()) -> Result:
+            measured_cap_minutes: float | None = None, references: Sequence[Reference] = (),
+            config_sha256: str | None = None, limits: dict[str, float] | None = None) -> Result:
     if hidden_factor < HIDDEN_FACTOR_FLOOR:
         raise TimingError(f'hidden factor {hidden_factor} is below the {HIDDEN_FACTOR_FLOOR:.2f} floor (ADR-009)')
     if any(c >= EXCLUDED_CAP_MINUTES for c in caps):
@@ -695,6 +827,8 @@ def project(runs: list[dict], caps: Sequence[float] = DEFAULT_CAPS, hidden_tasks
         rows=[],
         chosen=None,
         references=list(references),
+        config_sha256=config_sha256,
+        limits=limits,
     )
     result.rows = [_row(result, cap) for cap in caps]
     eligible = [r.cap for r in result.rows if r.eligible]
@@ -789,7 +923,7 @@ def judge_cap(result: Result, cap: float) -> list[str]:
         return [f'max_time_minutes {cap:g} is not measurable: the runs were taken at {result.measured_cap_minutes:g} min']
     if not row.eligible:
         return [f'max_time_minutes {cap:g} is not eligible under ADR-009 and ADR-011: failed {", ".join(row.failed)}'
-                + _paired_failure(row)]
+                + _paired_failure(row) + _shift_failure(row)]
     return []
 
 
@@ -811,6 +945,16 @@ def _paired_text(row: Row) -> str:
             f'({_both(row)}; {row.paired_by} sets it)')
 
 
+def _shift_text(row: Row) -> str:
+    return f'cap-shift bound {row.shift_h:.2f} h from {row.shift_ref}'
+
+
+def _shift_failure(row: Row) -> str:
+    if row.shift_h is None:
+        return ''
+    return f'; {_shift_text(row)} is over {CAP_SHIFT_LIMIT_H:g} h'
+
+
 def cap_warning(result: Result, cap: float) -> str | None:
     if cap >= EXCLUDED_CAP_MINUTES:
         return None
@@ -822,9 +966,10 @@ def format_cap(result: Result, cap: float) -> str:
     row = result.row(cap)
     if not row.measurable:
         return f'submission cap {cap:g} min: not measurable, the runs were taken at {result.measured_cap_minutes:g} min'
+    shift = '' if row.shift_h is None else f', {_shift_text(row)}'
     return (f'submission cap {cap:g} min: projection {row.projection_h:.2f} h, hit share {row.hit_share:.2f}, '
             f'worst case {row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s), '
-            f'{_paired_text(row)}, {"eligible by " + row.eligible_by if row.eligible else "not eligible"}')
+            f'{_paired_text(row)}{shift}, {"eligible by " + row.eligible_by if row.eligible else "not eligible"}')
 
 
 def _counts(counts: dict[str, int]) -> str:
@@ -836,8 +981,12 @@ def _verdict(row: Row) -> str:
         rules = [] if row.failed else ['projection']
         if row.paired_ok:
             rules.append(f'paired bound against {row.paired_ref}, {row.paired_by} sets it: {_both(row)}')
-        return f'eligible ({", ".join(rules)})'
-    return 'failed: ' + ', '.join(row.failed) + _paired_failure(row)
+        passed = ', '.join(rules)
+        if row.shift_ok:
+            # The paired rule holds commas of its own, so a semicolon sets the next rule off from its figures.
+            passed += ('; ' if row.paired_ok else ', ' if passed else '') + _shift_text(row)
+        return f'eligible ({passed})'
+    return 'failed: ' + ', '.join(row.failed) + _paired_failure(row) + _shift_failure(row)
 
 
 def _unavailable_lines(rows: list[Row]) -> list[str]:

@@ -9,8 +9,9 @@ time cap instead from the timing_meta.json files that tools/report.py writes
 for measured dev runs (see timing.py, ADR-009 and ADR-011), after checking
 that the runs belong together and to this submission's model, config and call, turn and command limits, and takes
 the hidden factor's floor from the scored runs in data/scored_runs.json and, for the scored runs that name their dev
-timing file, a paired bound that can make a cap eligible (timing.py). A zip
-written after a passing check with --timing gets a .gate.json record next to it.
+timing file, a paired bound that can make a cap eligible, as can the cap-shift bound from a scored run of the
+submission's own config and limits (timing.py). A zip written after a passing check with --timing gets a .gate.json
+record next to it.
 """
 
 from __future__ import annotations
@@ -258,7 +259,7 @@ def load_scored_runs(path: Path) -> list:
 
 
 def load_references(entries: list) -> list[timing.Reference]:
-    """The scored runs as references for the paired bound; a dev timing file that cannot be read is a reason."""
+    """The scored runs as references for the two bounds; a dev timing file that cannot be read is a reason."""
     references = []
     for number, entry in enumerate(entries, start=1):
         run, why, sha = None, None, None
@@ -316,22 +317,26 @@ def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, 
     floor = timing.hidden_factor_floor(entries)
     factor = resolve_hidden_factor(args.hidden_factor, floor)
     runs = load_runs(args.timing)
+    full, config = report.submission_hashes(submission)
+    limits = submission_limits(submission)
     result = timing.project(runs, caps=parse_caps(args.caps), hidden_tasks=args.hidden_tasks,
                             hidden_factor=factor, startup_minutes=args.startup_minutes,
-                            measured_cap_minutes=args.measured_cap_minutes, references=load_references(entries))
+                            measured_cap_minutes=args.measured_cap_minutes, references=load_references(entries),
+                            config_sha256=config, limits=limits)
     result.floor = floor
     models = discover_declared_models(submission)
-    full, config = report.submission_hashes(submission)
     # A submission that does not declare exactly one model gets its PROBLEM line from check().
     warnings = timing.gate(runs, next(iter(models)) if len(models) == 1 else None, config, args.allow_small_run,
-                           submission_limits(submission))
+                           limits)
     print(timing.format_table(result))
     print(floor_line(floor))
     print(f'packing {submission.name}: submission {full[:8]}, config {config[:8]}')
     warnings.extend(timing.reference_warnings(result.references))
+    warnings.extend(timing.shift_warnings(entries))
     if not is_default_scored_runs(args.scored_runs):
         warnings.append(f'scored runs file {args.scored_runs} is not the default data/scored_runs.json, so the '
-                        'hidden-factor floor and the paired reference may not be the repository\'s')
+                        'hidden-factor floor and the paired reference, and the cap-shift one, may not be the '
+                        'repository\'s')
     for warning in warnings:
         print(f'warning: {warning}')
     return result, warnings, (full, config)
@@ -364,6 +369,8 @@ def write_gate_record(submission: Path, out: Path, measured: timing.Result, warn
         'paired_resolved_share_ref': row.paired_share_ref,
         'paired_resolved_share_cand': row.paired_share_cand,
         'paired_reference': row.paired_ref,
+        'cap_shift_bound_h': row.shift_h,
+        'cap_shift_reference': row.shift_ref,
         'eligible_by': row.eligible_by,
         'paired_reference_dev_timing': paired.dev_timing_path if paired else None,
         'paired_reference_dev_timing_sha256': paired.dev_timing_sha256 if paired else None,
