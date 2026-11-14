@@ -1,0 +1,36 @@
+{
+  "upstream_revision": "17038e42a5a92252531a7fa4be271cb97c6a936d",
+  "upstream_sha256": {
+    "test.parquet": "0a39c5a97536e6bec28ade7e7005db32cb66d62fc9b36cf0d17e09a3fa572a32",
+    "train.parquet": "9618ab7715a795a1db937e1a095919f36f26905875a557db18ffc85b88b63d28"
+  },
+  "rows": 4337,
+  "kept": 1673,
+  "repositories": 297,
+  "dropped": {
+    "licence": 1033,
+    "patch-package": 1,
+    "patch-size": 914,
+    "project": 49,
+    "repo": 667
+  },
+  "block_sizes": {
+    "repos": 49,
+    "projects": 40,
+    "commits": 287,
+    "pulls": 294,
+    "gold": 292,
+    "packages": 43
+  },
+  "licences": [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unlicense"
+  ],
+  "max_files": 4,
+  "max_chars": 8000
+}
