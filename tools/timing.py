@@ -19,7 +19,7 @@ The hidden factor, scorer to dev per-task time, has a floor from the scored runs
 scales the time outside the agent loop by it; the three-sigma term uses dev spread unscaled.
 
 A cap is eligible when the projection stays under 11 h and the plain worst case under 16 h, or when its paired
-bound (below) is at most 11 h, or when its cap-shift bound (below) is at most 11.5 h, and the chosen cap is the largest
+bound (below) is at most 11 h, or when its cap-shift bound (below) is at most 12.0 h, and the chosen cap is the largest
 eligible one the runs can measure. The share of dev tasks that hit C is printed for every candidate and warned about at
 10% or more, but it does not block a cap.
 This departs from ADR-009 as written, which also asked for a share under 10%: the share falls as C rises while the
@@ -61,9 +61,9 @@ repeats: the scorer is as fast, a session that ended under the old cap ends ther
 past its deadline as it did then (the paired bound adds the 5 s of a command in flight on every task, this one does
 not). No session repeats in fact: the configs set no seed, and under another cap the first message differs, because it
 names the cap (harness/agent_runner.py:343). At a cap at or under C_ref the figure is T_ref itself, which another night
-can exceed. The limit is 11.5 h and not 11 because T_ref already counts queue wait and patch validation, which the
-12 hours leave out by the organizers' documentation as the forum quotes it. What covers a slower night is the 0.5 h up
-to 12 h and that uncounted part: a margin that no run has measured.
+can exceed. The limit is 12.0 h because T_ref is a whole interval from sending to score, and the scorer does not count
+patch validation or queue wait in its 12 hours by the organizers' documentation as the forum quotes it (ADR-012,
+amendment of 2026-11-14). What covers a slower night is that uncounted part: a margin that no run has measured.
 
 Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
 site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
@@ -121,9 +121,9 @@ HIDDEN_FACTOR_FLOOR = 1.10
 EXCLUDED_CAP_MINUTES = 8.0
 PROJECTION_LIMIT_H = 11.0
 PAIRED_LIMIT_H = 11.0
-# Above the other routes' 11 h because the scored interval already counts queue wait and validation. The bound is one
-# night plus a worst-case shift, so the 0.5 h left to 12 h is a margin for a slower night, not a measured spread.
-CAP_SHIFT_LIMIT_H = 11.5
+# The scorer's 12 h, because the figure is a whole interval from sending to score and the scorer does not count
+# validation or queue wait (ADR-012, amendment of 2026-11-14).
+CAP_SHIFT_LIMIT_H = 12.0
 MAX_INTERVAL_H = 12.0
 OVERRUN_S = 5.0
 # Every session that started is at its ceiling.

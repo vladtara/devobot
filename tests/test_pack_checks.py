@@ -641,15 +641,15 @@ def test_a_cap_that_fails_the_projection_packs_by_the_cap_shift_bound(pack, sub,
 
 
 def test_a_cap_shift_bound_over_its_limit_is_refused_with_its_figure(pack, sub, tmp_path, capsys):
-    # 36 s more than 10.5 h: 11.51 h.
+    # 36 s more than 11 h: 12.01 h.
     meta = write_timing_meta(tmp_path / 'a.json', sub)
-    scored = shift_scored(tmp_path, sub, done='2026-11-11T10:30:36Z')
+    scored = shift_scored(tmp_path, sub, done='2026-11-11T11:00:36Z')
     with pytest.raises(SystemExit) as exc:
         pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '2.5'])
     assert exc.value.code == 1
     out = capsys.readouterr().out
     assert ('PROBLEM: max_time_minutes 4.5 is not eligible under ADR-009 and ADR-011: failed projection; '
-            'cap-shift bound 11.51 h from r1 is over 11.5 h') in out
+            'cap-shift bound 12.01 h from r1 is over 12 h') in out
 
 
 def test_a_scored_run_of_another_config_gives_no_cap_shift_bound(pack, sub, tmp_path, capsys):
@@ -880,7 +880,7 @@ def test_regression_on_the_real_v3_run_the_cap_shift_bound_makes_4_5_min_eligibl
     assert result.chosen == 4.5
     out = capsys.readouterr().out
     assert 'eligible (cap-shift bound 11.38 h from 58288400)' in out
-    assert 'cap-shift bound 12.38 h from 58288400 is over 11.5 h' in out and 'not the default' not in out
+    assert 'cap-shift bound 12.38 h from 58288400 is over 12 h' in out and 'not the default' not in out
 
 
 V3_TIMING = ROOT / 'results/kaggle/31b-v3-dev40/output/timing_meta.json'
@@ -910,7 +910,7 @@ def test_regression_on_the_real_v3_run_its_one_scored_run_gives_the_figure_at_ev
     assert result.chosen == 4.5 and 'cannot count' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('slower', [11.6, 11.8, 11.95])
+@pytest.mark.parametrize('slower', [12.1, 12.3, 12.45])
 def test_regression_on_the_real_v3_run_a_slower_scored_run_at_4_5_min_sets_the_figure_there(pack, tmp_path, capsys,
                                                                                             monkeypatch, slower):
     if not V3_TIMING.exists():
@@ -924,7 +924,7 @@ def test_regression_on_the_real_v3_run_a_slower_scored_run_at_4_5_min_sets_the_f
     with pytest.raises(SystemExit) as exc:
         pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.4,4.5,4.55,5'])
     [(result, _, _)] = measured
-    at_4_4 = 'cap-shift bound' if slower - 0.2 <= 11.5 else None
+    at_4_4 = 'cap-shift bound' if slower - 0.2 <= 12.0 else None
     assert shift_figures(result) == [(4.0, 'NIGHT2', hours(slower - 1.0), 'paired bound'),
                                      (4.4, 'NIGHT2', hours(slower - 0.2), at_4_4),
                                      (4.5, 'NIGHT2', hours(slower), None),
@@ -935,7 +935,7 @@ def test_regression_on_the_real_v3_run_a_slower_scored_run_at_4_5_min_sets_the_f
     assert exc.value.code == 1 and 'not the default' not in out
     [problem] = [line for line in out.splitlines() if line.startswith('PROBLEM: ')]
     assert problem.startswith('PROBLEM: max_time_minutes 4.5 is not eligible')
-    assert problem.endswith(f'; cap-shift bound {slower:.2f} h from NIGHT2 is over 11.5 h')
+    assert problem.endswith(f'; cap-shift bound {slower:.2f} h from NIGHT2 is over 12 h')
 
 
 def test_regression_on_the_real_v3_run_a_slower_second_draw_at_4_min_sets_the_figure(pack, tmp_path, capsys,
@@ -943,17 +943,17 @@ def test_regression_on_the_real_v3_run_a_slower_second_draw_at_4_min_sets_the_fi
     if not V3_TIMING.exists():
         pytest.skip('the dev timing file is not in this checkout')
     # The demonstration of the re-review: a second draw of the v3-cap40 zip (cap 4 min) that took 10.8 h, next to the
-    # two entries of the default file. The longer of the two nights at 4 min counts: 10.8 + 1 = 11.8 h at 4.5 min.
-    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'DRAW2', 4.0, 10.8))
+    # two entries of the default file. The longer of the two nights at 4 min counts: 11.3 + 1 = 12.3 h at 4.5 min.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'DRAW2', 4.0, 11.3))
     measured = collect_measured(pack, monkeypatch)
     with pytest.raises(SystemExit) as exc:
         pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.5,5'])
     [(result, _, _)] = measured
-    assert shift_figures(result) == [(4.0, 'DRAW2', hours(10.8), 'paired bound'), (4.5, 'DRAW2', hours(11.8), None),
-                                     (5.0, 'DRAW2', hours(12.8), None)]
+    assert shift_figures(result) == [(4.0, 'DRAW2', hours(11.3), 'paired bound'), (4.5, 'DRAW2', hours(12.3), None),
+                                     (5.0, 'DRAW2', hours(13.3), None)]
     out = capsys.readouterr().out
     assert exc.value.code == 1 and 'cannot count' not in out and 'not the default' not in out
-    assert 'cap-shift bound 11.80 h from DRAW2 is over 11.5 h' in out
+    assert 'cap-shift bound 12.30 h from DRAW2 is over 12 h' in out
 
 
 @pytest.mark.parametrize('lacking', [('config_sha256',), ('max_turns',), ('config_sha256', *timing.LIMIT_KEYS)])
@@ -983,13 +983,13 @@ def test_regression_on_the_real_v3_run_a_second_draw_that_cannot_count_closes_th
 
 
 @pytest.mark.parametrize('tonight, folder, rows', [
-    # Case a: 11.7 h at 4.4 min says at least 11.7 - 0.8 = 10.9 h at 4 min, slower than 58288400.
-    (11.7, 4.39, [(4.0, 'TONIGHT', 10.9, 'paired bound'), (4.39, 'TONIGHT', 11.68, None),
-                  (4.4, 'TONIGHT', 11.7, None)]),
+    # Case a: 12.2 h at 4.4 min says at least 12.2 - 0.8 = 11.4 h at 4 min, slower than 58288400.
+    (12.2, 4.39, [(4.0, 'TONIGHT', 11.4, 'paired bound'), (4.39, 'TONIGHT', 12.18, None),
+                  (4.4, 'TONIGHT', 12.2, None)]),
     # Case b: 10.2 h at 4.4 min is quicker than 58288400 took at 4 min, so from 4.4 min on 58288400 counts. 4.4 and
     # 4.5 min pass by the paired bound against TONIGHT, which this round does not touch.
-    (10.2, 5.0, [(4.4, '58288400', V3_NIGHT_H, 'paired bound'), (4.5, '58288400', 10.5825, 'paired bound'),
-                 (5.0, '58288400', 11.5825, None)]),
+    (10.2, 5.25, [(4.4, '58288400', V3_NIGHT_H, 'paired bound'), (4.5, '58288400', 10.5825, 'paired bound'),
+                  (5.25, '58288400', 12.0825, None)]),
     # Between the two, the runs agree, and the figures are those of the rule before this one.
     (10.9, 5.0, [(4.39, '58288400', 11.1625, 'cap-shift bound'), (4.4, 'TONIGHT', 10.9, 'cap-shift bound'),
                  (4.5, 'TONIGHT', 11.1, 'cap-shift bound'), (5.0, 'TONIGHT', 12.1, None)]),
@@ -1012,7 +1012,7 @@ def test_regression_on_the_real_v3_run_every_scored_run_of_the_config_is_read(pa
     assert exc.value.code == 1 and 'not the default' not in out
     [problem] = [line for line in out.splitlines() if line.startswith('PROBLEM: ')]
     assert problem.startswith(f'PROBLEM: max_time_minutes {folder:g} is not eligible')
-    assert problem.endswith(f'; cap-shift bound {figure:.2f} h from {ref} is over 11.5 h')
+    assert problem.endswith(f'; cap-shift bound {figure:.2f} h from {ref} is over 12 h')
 
 
 def test_regression_on_the_real_v3_run_a_cap_just_under_a_scored_cap_counts_from_the_cap_under_it(pack, capsys,
@@ -1027,6 +1027,43 @@ def test_regression_on_the_real_v3_run_a_cap_just_under_a_scored_cap_counts_from
     [(result, _, _)] = measured
     assert shift_figures(result) == [(4.49, '58288400', hours(11.3625), 'cap-shift bound'),
                                      (4.5, 'NIGHT2', hours(11.0), 'cap-shift bound')]
+
+
+# The scored interval of 58324823, v3 with 40 calls at 4.4 min: 00:03:37 to 11:11:49.
+V3_CAP44_NIGHT_H = 40092 / 3600
+
+
+@pytest.mark.parametrize('minutes, figure, eligible', [(4.8, V3_CAP44_NIGHT_H + 0.8, True),
+                                                       (4.85, V3_CAP44_NIGHT_H + 0.9, False)])
+def test_regression_on_the_real_scored_runs_the_v3_k40_folder_is_eligible_up_to_12_h(pack, tmp_path, capsys,
+                                                                                     monkeypatch, minutes, figure,
+                                                                                     eligible):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # All three entries of the default file count. 58324823 at 4.4 min is the cap that counts and its night the
+    # slowest: 11.9367 h at 4.8 min is under the limit of 12 h (ADR-012, amendment of 2026-11-14), 12.0367 h at
+    # 4.85 min is over it.
+    sub = tmp_path / 'v3-k40'
+    shutil.copytree(ROOT / 'candidates' / 'v3-k40-cap45', sub)
+    set_budget(sub, max_time_minutes=minutes)
+    measured = collect_measured(pack, monkeypatch)
+    args = [str(sub), '--no-zip', '--timing', str(V3_TIMING), '--caps', f'{minutes:g}']
+    if eligible:
+        pack.main(args)
+    else:
+        with pytest.raises(SystemExit) as exc:
+            pack.main(args)
+        assert exc.value.code == 1
+    [(result, _, _)] = measured
+    assert shift_figures(result) == [(minutes, '58324823', hours(figure), 'cap-shift bound' if eligible else None)]
+    assert result.chosen == (minutes if eligible else None)
+    problems = [line for line in capsys.readouterr().out.splitlines() if line.startswith('PROBLEM: ')]
+    if eligible:
+        assert problems == []
+    else:
+        [problem] = problems
+        assert problem.startswith(f'PROBLEM: max_time_minutes {minutes:g} is not eligible')
+        assert problem.endswith(f'; cap-shift bound {figure:.2f} h from 58324823 is over 12 h')
 
 
 def test_a_cap_that_only_the_cap_shift_route_passes_is_refused_while_a_scored_entry_is_incomplete(pack, sub, tmp_path,

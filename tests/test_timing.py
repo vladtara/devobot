@@ -1438,8 +1438,8 @@ def test_the_scored_run_at_the_largest_cap_not_above_the_candidate_cap_gives_the
         assert (row.shift_h, row.shift_ref) == (pytest.approx(expected, abs=1e-12), ref)
 
 
-@pytest.mark.parametrize('done, hours', [('2026-11-11T11:36:00Z', 11.6), ('2026-11-11T11:48:00Z', 11.8),
-                                         ('2026-11-11T11:57:00Z', 11.95)])
+@pytest.mark.parametrize('done, hours', [('2026-11-11T12:06:00Z', 12.1), ('2026-11-11T12:18:00Z', 12.3),
+                                         ('2026-11-11T12:27:00Z', 12.45)])
 def test_a_slower_scored_run_at_the_candidate_cap_is_not_overruled_by_a_quicker_night_at_a_lower_cap(done, hours):
     # 'first' took 10 h at cap 4, which alone gives 11 h at cap 4.5 and passes. Then 'own' took longer at cap 4.5 than
     # the first night plus the whole shift, so the nights differ and the 11 h was the luckier one.
@@ -1525,12 +1525,12 @@ def test_among_scored_runs_at_one_cap_the_longest_interval_sets_the_cap_shift_bo
 
 
 def test_a_slow_night_at_the_cap_of_a_quick_one_refuses_the_cap_the_quick_one_would_pass():
-    # 10 h and 10.6 h at cap 4: at cap 4.5 the 10 h night alone gives 11 h, the two together 11.6 h, over 11.5 h.
+    # 10 h and 11.1 h at cap 4: at cap 4.5 the 10 h night alone gives 11 h, the two together 12.1 h, over 12 h.
     quick = shift_reference(ref='quick')
-    slow = shift_reference(ref='slow', done='2026-11-11T10:36:00Z')
+    slow = shift_reference(ref='slow', done='2026-11-11T11:06:00Z')
     assert shift_row(4.5, [quick]).eligible_by == 'cap-shift bound'
     row = shift_row(4.5, [quick, slow])
-    assert (row.shift_h, row.shift_ref) == (pytest.approx(11.6, abs=1e-12), 'slow')
+    assert (row.shift_h, row.shift_ref) == (pytest.approx(12.1, abs=1e-12), 'slow')
     assert not row.shift_ok and not row.eligible
 
 
@@ -1555,11 +1555,11 @@ def test_a_slower_run_above_the_cap_that_counts_raises_the_figure_under_its_own_
         assert (row.shift_h, row.shift_ref) == (pytest.approx(expected, abs=1e-9), ref)
 
 
-@pytest.mark.parametrize('cap, expected, eligible', [(4.4, 10.4, True), (4.5, 10.6, True), (5.0, 11.6, False)])
+@pytest.mark.parametrize('cap, expected, eligible', [(4.4, 10.4, True), (4.5, 10.6, True), (5.25, 12.1, False)])
 def test_a_slower_run_under_the_cap_that_counts_sets_the_figure_over_a_quicker_one_at_it(cap, expected, eligible):
     # 'low' took 10.4 h at cap 4 and 'high' 9 h at cap 4.4. A night at a higher cap takes no less time, so the night of
     # 'high' was the quicker one: from 4.4 min on the 10.4 h of 'low' counts with the cap time from 4.4 min on. 'high'
-    # alone would give 10.2 h at 5 min and pass.
+    # alone would give 10.7 h at 5.25 min and pass.
     low = shift_reference(ref='low', done='2026-11-11T10:24:00Z')
     high = shift_reference(ref='high', cap=4.4, done='2026-11-11T09:00:00Z')
     for refs in ([low, high], [high, low]):
@@ -1665,16 +1665,16 @@ def test_a_scored_entry_is_warned_about_with_everything_it_lacks_in_one_order():
                                      ('max_turns',), ('config_sha256', 'max_turns'),
                                      ('config_sha256', *timing.LIMIT_KEYS)])
 def test_a_slower_second_draw_counts_only_with_a_complete_entry_and_closes_the_route_when_it_cannot(lacking):
-    # 'first' took 10 h and 'draw2' 10.8 h, both at cap 4: at cap 4.5 the longer one gives 11.8 h, over the limit. An
+    # 'first' took 10 h and 'draw2' 11.3 h, both at cap 4: at cap 4.5 the longer one gives 12.3 h, over the limit. An
     # entry of 'draw2' that lacks a key the bound compares would leave the first night alone to pass with 11 h, the
     # luckier night, so it closes the route: no figure, and the row is not eligible. The entry is named with what it
     # lacks, and no other entry is.
     def row_at_4_5(entries):
         return shift_row(4.5, [timing.scored_reference(entry, k, None, None) for k, entry in enumerate(entries, 1)])
 
-    first, draw2 = shift_entry(ref='first'), shift_entry(ref='draw2', done='2026-11-11T10:48:00Z')
+    first, draw2 = shift_entry(ref='first'), shift_entry(ref='draw2', done='2026-11-11T11:18:00Z')
     row = row_at_4_5([first, draw2])
-    assert (row.shift_h, row.shift_ref) == (pytest.approx(11.8, abs=1e-12), 'draw2') and not row.eligible
+    assert (row.shift_h, row.shift_ref) == (pytest.approx(12.3, abs=1e-12), 'draw2') and not row.eligible
     assert timing.shift_warnings([first, draw2]) == []
     short = {key: value for key, value in draw2.items() if key not in lacking}
     for entries in ([first, short], [short, first]):
@@ -1763,7 +1763,7 @@ def test_a_cap_that_is_not_a_number_gets_no_cap_shift_bound():
 def test_a_cap_that_fails_the_projection_and_the_paired_bound_is_eligible_by_the_cap_shift_bound():
     # The reference's dev run is the candidate's own tasks at cap 3 and T_ref is 11.25 h: the paired bound is
     # 11.25 + 120 * 5 / 3600 = 11.42 h for the overrun, over its 11 h. The cap-shift bound at the same cap adds
-    # nothing: 11.25 h, under its 11.5 h.
+    # nothing: 11.25 h, under its 12 h.
     tasks = ids([task(100, setup_s=10)] * 3)
     ref = reference(tasks, cap=3.0, done='2026-11-11T11:15:00Z', **ENTRY)
     result = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0, references=[ref],
@@ -1776,11 +1776,11 @@ def test_a_cap_that_fails_the_projection_and_the_paired_bound_is_eligible_by_the
     assert result.chosen == 3.0 and timing.judge_cap(result, 3.0) == []
 
 
-@pytest.mark.parametrize('done, eligible', [('2026-11-11T10:30:00Z', True), ('2026-11-11T10:30:36Z', False)])
+@pytest.mark.parametrize('done, eligible', [('2026-11-11T11:00:00Z', True), ('2026-11-11T11:00:36Z', False)])
 def test_a_cap_shift_bound_of_exactly_the_limit_is_eligible(done, eligible):
-    # T_ref 10.5 h at cap 4 and 1 h for the half minute more: exactly 11.5. The second case is 36 s (0.01 h) later.
+    # T_ref 11 h at cap 4 and 1 h for the half minute more: exactly 12. The second case is 36 s (0.01 h) later.
     row = shift_row(4.5, [shift_reference(done=done)])
-    assert row.shift_h == (11.5 if eligible else pytest.approx(11.51, abs=1e-12))
+    assert row.shift_h == (12.0 if eligible else pytest.approx(12.01, abs=1e-12))
     assert row.failed == ['projection'] and row.paired_h is None
     assert row.shift_ok is eligible and row.eligible is eligible
     assert row.eligible_by == ('cap-shift bound' if eligible else None)
@@ -1798,40 +1798,40 @@ def test_a_cap_eligible_by_another_route_keeps_that_label_when_the_cap_shift_bou
 
 
 def test_the_largest_cap_eligible_by_the_cap_shift_bound_is_chosen():
-    # T_ref 10 h at cap 4: 10, 11 and 12 h at 4, 4.5 and 5 min, and every projection fails.
+    # T_ref 10.5 h at cap 4: 10.5, 11.5 and 12.5 h at 4, 4.5 and 5 min, and every projection fails.
     tasks = ids([task(100, setup_s=10)] * 3)
     result = run_model([make_run(tasks, cap=7.0)], caps=[4.0, 4.5, 5.0], hidden_factor=3.0,
-                       references=[shift_reference()], startup_minutes=10.0, **SUBMISSION)
+                       references=[shift_reference(done='2026-11-11T10:30:00Z')], startup_minutes=10.0, **SUBMISSION)
     assert [r.eligible_by for r in result.rows] == ['cap-shift bound', 'cap-shift bound', None]
     assert result.chosen == 4.5
 
 
 def test_the_cap_line_the_verdict_and_the_failure_name_the_cap_shift_bound_and_its_reference():
     tasks = ids([task(100, setup_s=10)] * 3)
-    result = run_model([make_run(tasks, cap=7.0)], caps=[4.5, 5.0], hidden_factor=3.0,
+    result = run_model([make_run(tasks, cap=7.0)], caps=[4.5, 5.5], hidden_factor=3.0,
                        references=[shift_reference(ref='58288400')], startup_minutes=10.0, **SUBMISSION)
     assert timing.format_cap(result, 4.5).endswith(
         ', paired bound not available, cap-shift bound 11.00 h from 58288400, eligible by cap-shift bound')
-    assert timing.format_cap(result, 5.0).endswith(
-        ', paired bound not available, cap-shift bound 12.00 h from 58288400, not eligible')
+    assert timing.format_cap(result, 5.5).endswith(
+        ', paired bound not available, cap-shift bound 13.00 h from 58288400, not eligible')
     table = timing.format_table(result)
     assert '  eligible (cap-shift bound 11.00 h from 58288400)\n' in table
-    assert '  failed: projection; cap-shift bound 12.00 h from 58288400 is over 11.5 h\n' in table
+    assert '  failed: projection; cap-shift bound 13.00 h from 58288400 is over 12 h\n' in table
     assert timing.judge_cap(result, 4.5) == []
-    assert timing.judge_cap(result, 5.0) == [
-        'max_time_minutes 5 is not eligible under ADR-009 and ADR-011: failed projection; '
-        'cap-shift bound 12.00 h from 58288400 is over 11.5 h']
+    assert timing.judge_cap(result, 5.5) == [
+        'max_time_minutes 5.5 is not eligible under ADR-009 and ADR-011: failed projection; '
+        'cap-shift bound 13.00 h from 58288400 is over 12 h']
 
 
 def test_a_cap_that_fails_every_route_lists_the_paired_bound_and_then_the_cap_shift_bound():
-    # T_ref 11.75 h with the candidate's own tasks as the reference dev run: paired 11.75 + 120 * 5 / 3600 = 11.92 h,
-    # cap-shift 11.75 h.
+    # T_ref 11.25 h at cap 2.5 with the candidate's own tasks as the reference dev run: paired
+    # 11.25 + 120 * (185 - 150) / 3600 = 12.42 h, cap-shift 11.25 + 120 * 0.5 / 60 = 12.25 h.
     tasks = ids([task(100, setup_s=10)] * 3)
-    ref = reference(tasks, cap=3.0, done='2026-11-11T11:45:00Z', **ENTRY)
+    ref = reference(tasks, cap=2.5, done='2026-11-11T11:15:00Z', **ENTRY)
     result = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0, references=[ref],
                        startup_minutes=10.0, **SUBMISSION)
-    failure = ('failed projection; paired bound 11.92 h against r1 is over 11 h (plain 11.92 h, reweighted 11.92 h; '
-               'plain sets it); cap-shift bound 11.75 h from r1 is over 11.5 h')
+    failure = ('failed projection; paired bound 12.42 h against r1 is over 11 h (plain 12.42 h, reweighted 12.42 h; '
+               'plain sets it); cap-shift bound 12.25 h from r1 is over 12 h')
     assert timing.judge_cap(result, 3.0) == [f'max_time_minutes 3 is not eligible under ADR-009 and ADR-011: {failure}']
     assert failure.replace('failed projection', 'failed: projection') in timing.format_table(result)
 
