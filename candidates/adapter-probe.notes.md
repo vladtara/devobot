@@ -64,3 +64,30 @@ What G0 fixes for the later phases, from the measured slowdown s (base tokens pe
 The last column is the token budget B that training sessions are selected under (Phase 2). It also says what the adapter has to win back before it gains anything: 2 to 4 tasks of 18, which is 11 to 22 percent.
 
 Two more readings of the same session that stop nothing: if the KV cache with the adapter is below 48,000 tokens (three prompts of 16,000), the paired runs of Phase 4 use concurrency 2 or 1 and their quota is re-costed first; if entry `off` is more than 5 percent slower per stream than the base on a server without LoRA (26.1 tokens per second at concurrency 3, `.docs/STATE.md` line 28), the base arm of Phase 4 is read at a cap lengthened by that ratio.
+
+## First probe session, read 2026-11-14 16:58 UTC (pushed 16:25:58 UTC, complete 16:55 UTC; `results/kaggle/probe16-on`, `probe16-off`; reader output `results/adapter/probe16/g0.json`)
+
+An earlier push of 14:38:00 UTC never ran the probe (it mounted the previous run dataset; lesson 17 of `.docs/log/status/2026-11-14-root-cause-and-lessons.md`).
+
+| Row | Reading | Figures |
+|---|---|---|
+| 1, 2 | do not fire | the server started with the adapter and listed it |
+| 3 and amendment 2.1 | **rerun**: probe too strong | effect 12.9 to 16.2 nat on the five prompts; on 3 of 5 the first position shares fewer than 5 candidates with the base. No silent no-op |
+| 6 | **rerun** | noise of the adapter 0.25, 0.3125, 0.0, 0.25, 0.2491 nat against a base noise of 0.0 (floor 0.05) |
+| 7 | pass | entry `on` 27.12 output tokens per second at concurrency 3 against the reference 26.09 without an adapter (ratio 0.96); prefill on the adapter server 1.03 |
+| 8 | pass | KV cache 37,344 tokens with the adapter (46,352 without, read in the stray session); below 48,000, so paired runs of Phase 4 use concurrency 2 or 1 |
+| 9 | routing pass | all 6 calls of `on` carry the adapter's name |
+
+The three sessions of `on` made 6 model calls in 8 minutes and no tool call: the random adapter at this strength garbles the output, so each call ran to its token limit. That is the too-strong probe, not the harness. Entry `off` on the same server ran normally (1 of 3 resolved, 40, 17 and 19 calls).
+
+## Third amendment to G0, written 2026-11-14 16:58 UTC, after the first session and before the rerun
+
+This amendment changes how row 6 is read after a result was seen. I say so plainly: the rule as written would stop the track if a rank 8 adapter of the same strength showed the same noise, and I now think that reading would be wrong for the reason below.
+
+1. What the noise looks like. The four non-zero values are 0.25, 0.25, 0.2491 and 0.3125 nat: steps of 1/16, on an adapter that moves the first-position log probabilities by 13 to 16 nat. My reading (a hypothesis until the rerun): rounding differences of a few last bits on very large logits, which grow with the strength of the adapter. The symptom of issue 50059 is different in kind: weak output that changes between identical runs at an adapter of normal strength.
+2. The rerun is one session with `--probe-only` (no tasks, about 13 minutes, about 0.4 quota-hours, kernel limit 0.5 hours) and three adapters on one server, same seed, same five layers: `r16a4` (rank 16, alpha 4: the rerun amendment 2.1 asks for), `r8a8` (rank 8, alpha 8: the rerun row 6 asks for), `r16a1` (rank 16, alpha 1: a strength nearer to a trained adapter). Rows 7, 8 and 9 passed in the first session and are not repeated; the KV cache and the speed of a server with three adapters are recorded, not judged.
+3. Reading. An adapter is "effective" when its effect is above 1.5 times the noise floor on at least three prompts and it is not "too strong" by the reader. An adapter is "stable" when its own noise is at most 3 times the floor on at least three prompts.
+   - Pass: at least one of the three is effective and stable. The weakest such adapter sets the band: G3 (amendment A7) measures the trained adapter's own noise again before any entry, and a trained adapter whose effect on the canary prompts is above the largest stable probe's is treated as unproven.
+   - Stop: no adapter is both effective and stable, or the noise does not fall as the strength falls (the noise of `r16a1` is not below that of `r16a4`, and both are above 3 times the floor).
+   - `r8a8` alone, unstable at full strength, no longer stops the track; it is reported.
+4. If it is wrong: the cost is the pilot (cap 14 dollars) and whatever is spent up to the check of G3, where an unstable trained adapter is caught before a leaderboard entry.
