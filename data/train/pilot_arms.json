@@ -3,29 +3,35 @@
   {
    "name": "gemma",
    "model": "openrouter/google/gemma-4-31b-it",
-   "price_in": 0.14,
-   "price_out": 0.40,
-   "provider": "novita/bf16",
-   "quantization": "bf16",
-   "reasoning": {"enabled": true}
+   "price_in": 0.15,
+   "price_out": 0.4,
+   "provider": "parasail/fp8",
+   "quantization": "fp8",
+   "reasoning": {
+    "enabled": true
+   }
   },
   {
    "name": "dsv41f1017",
    "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
-   "price_in": 0.20,
-   "price_out": 0.60,
+   "price_in": 0.2,
+   "price_out": 0.6,
    "provider": "deepinfra/fp8",
    "quantization": "fp8",
-   "reasoning": {"effort": "low"}
+   "reasoning": {
+    "effort": "low"
+   }
   },
   {
    "name": "qwen27",
    "model": "openrouter/qwen/qwen3.8-27b",
-   "price_in": 0.20,
-   "price_out": 2.50,
+   "price_in": 0.2,
+   "price_out": 2.5,
    "provider": "deepinfra/bf16",
    "quantization": "bf16",
-   "reasoning": {"effort": "low"}
+   "reasoning": {
+    "effort": "low"
+   }
   }
  ]
 }

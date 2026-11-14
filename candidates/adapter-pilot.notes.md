@@ -6,7 +6,7 @@ Written 2026-11-14 19:36 UTC, before the smoke and before the pilot. Plan: `.doc
 
 | Arm | Model | Provider pin | Reasoning sent | Prices in the file (dollars per million tokens, in / out) |
 |---|---|---|---|---|
-| `gemma` (reference) | `google/gemma-4-31b-it` | `novita/bf16` | enabled | 0.14 / 0.40 |
+| `gemma` (reference) | `google/gemma-4-31b-it` | `parasail/fp8` (changed after the smoke, see below; it was `novita/bf16`) | enabled | 0.15 / 0.40 |
 | `dsv41f1017` | `deepseek/deepseek-v4.1-flash-1017` (MIT) | `deepinfra/fp8` | effort low | 0.20 / 0.60 |
 | `qwen27` | `qwen/qwen3.8-27b` (Apache 2.0) | `deepinfra/bf16` | effort low | 0.20 / 2.50 |
 
@@ -35,3 +35,24 @@ A stop at G1 ends the adapter track for the large model at the dollars spent so 
 ## What is not decided here
 
 Whether training imitates teacher sessions or contrasts resolved with unresolved sessions of the served model (amendment A5) is written down after the pilot is read and before any GPU is rented.
+
+## Smoke, read 2026-11-14 20:14 UTC (three sessions of the kernel, one task `tefra__xsdata-499`; outputs under `results/teacher/teacher-smoke`, `-smoke2`, `-smoke3`)
+
+| Arm and provider | Session | Agent calls | With thought text | Largest prompt (tokens) | Output tokens per second | Dollars |
+|---|---|---|---|---|---|---|
+| `dsv41f1017` on `deepinfra/fp8` | resolved in 273 s | 38, and 3 compactions | 35 | 15,676 | 85.1 | 0.0079 |
+| `qwen27` on `deepinfra/bf16` | time cap of 4.5 minutes | 20 | 20 | 14,013 | 46.1 | 0.0301 |
+| `gemma` on `novita/bf16` | stopped at call 10: "The input is longer than the model's context length" | 9 | 9 | 11,421 | 27.1 | 0.0097 |
+| `gemma` on `parasail/fp8` | time cap | 37 | 37 | 16,702 | 33.2 | 0.0271 |
+| `gemma` on `deepinfra/fp8` | time cap | 14 | 14 | 12,018 | 19.9 | 0.0222 |
+
+Conditions of the notes: tool calls parsed in every arm; thought text present; every call priced from the router's cost field and recorded from the request as sent (LiteLLM 1.82.4 behaves as 1.108.1 did in the tests); no provider rejected the sampling fields; the harness sends `enable_thinking: true` in `chat_template_kwargs`, so no thinking-off switch travels; the first smoke's 39 output files and its archive hold neither the key nor its prefix (searched with the key read from the shell profile, never printed). The key was read from the private dataset; a Kaggle secret cannot be read from a pushed kernel.
+
+Findings and rulings:
+
+1. Novita's endpoint of the reference lists a context of 262,144 tokens and refused a request of 11,421 prompt tokens plus 5,120 allowed output tokens; a request of 11,057 plus 5,120 had passed. It behaves like a limit of 16,384 in all. Our sessions reach 17,000 prompt tokens, so that endpoint is out. A listing is not a measurement.
+2. The reference runs on `parasail/fp8`: its rate (33.2 tokens per second) is the rate of our own served model at one stream (33.7), so its 4.5-minute cap means what it means on the leaderboard. On DeepInfra the same model wrote 19.9 tokens per second and made 14 calls in the cap, which would have handicapped the reference and inflated every teacher's margin. Parasail's terms (section 2.2(m), read today) forbid using content from its platform for machine learning training, and item (h) forbids publishing performance information: the reference's sessions are used for the internal comparison of G1 only, are never training data, and its figures are not published with the provider's name. The contrast design of amendment A5, if chosen, takes its rollouts from our own served model.
+3. `qwen27` at effort low wrote one thought of 19,856 characters and one call ran to the output limit of 5,120 tokens. Sessions with a thought above 2,048 tokens are dropped by the filter; the pilot counts how many.
+4. Spend: the kernel counted 0.0969 dollars over the three sessions; the router's key page says 0.1057. The kernel reads about 9 percent low on this sample (calls that failed before a response are not priced). The running total uses the router's figure, and the budget guard of the pilot is read with that margin.
+5. Before the pilot: the rule of the plan for a slow arm (below 34 tokens per second: one rerun of that arm with the cap scaled by 34 over its rate) applies to the reference too.
+
