@@ -10,8 +10,10 @@ for measured dev runs (see timing.py, ADR-009 and ADR-011), after checking
 that the runs belong together and to this submission's model, config and call, turn and command limits, and takes
 the hidden factor's floor from the scored runs in data/scored_runs.json and, for the scored runs that name their dev
 timing file, a paired bound that can make a cap eligible, as can the cap-shift bound from a scored run of the
-submission's own config and limits (timing.py). A zip written after a passing check with --timing gets a .gate.json
-record next to it.
+submission's own config and limits (timing.py). With --variant-of REFERENCE instead it checks that the submission
+is the reference with other prompt text and another time cap, and takes the all-at-cap bound against the scored runs
+of the reference's config (timing.all_at_cap, ADR-012). A zip written after a passing check with --timing or
+--variant-of gets a .gate.json record next to it, which names the one route that passed.
 """
 
 from __future__ import annotations
@@ -53,6 +55,9 @@ GLOBAL_BUDGET_HOURS = 12.0
 SAFE_BUDGET_HOURS = 10.5
 DEFAULT_SETUP_SECONDS = 45.0
 DEFAULT_STARTUP_MINUTES = 20.0
+# !include reads these as plain strings; a .yaml file under prompts/ is read as YAML and can carry tools or sampling.
+PROMPT_TEXT_SUFFIXES = ('.md', '.txt')
+CAP_LINE = re.compile(rb'(?m)^([ \t]*max_time_minutes:)[^\n]*')
 # Same pattern ADK uses to find placeholders in an instruction.
 PLACEHOLDER = re.compile(r'{+[^{}]*}+')
 # Session state the harness sets for every task. 'hints' is set only when a task has hints.
@@ -186,8 +191,15 @@ def check(submission: Path, hidden_tasks: int, setup_seconds: float, startup_min
         extra = set(section) - EVAL_KEYS
         if extra:
             problems.append(f'eval_config.yaml has keys the scorer ignores: {sorted(extra)}')
-        minutes = float(section.get('max_time_minutes', 60))
+        value = section.get('max_time_minutes', 60)
+        try:
+            minutes = float(value)
+        except (TypeError, ValueError):
+            minutes = math.nan
         print(f'eval_config: {section}')
+        if math.isnan(minutes):
+            problems.append(f'max_time_minutes {value!r} in eval_config.yaml is not a number')
+            return problems
         if measured is not None:
             print(timing.format_cap(measured, minutes))
             problems += timing.judge_cap(measured, minutes)
@@ -343,6 +355,106 @@ def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, 
     return result, warnings, (full, config)
 
 
+def _files(folder: Path) -> dict[str, Path]:
+    return {p.relative_to(folder).as_posix(): p for p in folder.rglob('*') if p.is_file()}
+
+
+def _eval_without_cap(path: Path) -> tuple[bytes, object]:
+    """eval_config.yaml with the value of max_time_minutes cut from its line, and parsed without that key."""
+    data = path.read_bytes()
+    parsed = yaml.safe_load(data)
+    if isinstance(parsed, dict) and isinstance(parsed.get('evaluation'), dict):
+        parsed['evaluation'].pop('max_time_minutes', None)
+    return CAP_LINE.sub(rb'\1', data), parsed
+
+
+def prompt_only_problems(submission: Path, reference: Path) -> list[str]:
+    """Why the submission is not the reference with other prompt text and another max_time_minutes; empty when it is.
+
+    Every file outside prompts/ must be byte for byte the reference's, eval_config.yaml apart from the value of
+    max_time_minutes, and a file under prompts/ may differ only when !include reads it as text."""
+    if not reference.is_dir():
+        return [f'reference {reference} is not a folder']
+    ours, theirs = _files(submission), _files(reference)
+    reasons = [f'{rel} is not in the reference' for rel in sorted(set(ours) - set(theirs))]
+    reasons += [f'{rel} of the reference is missing' for rel in sorted(set(theirs) - set(ours))]
+    for rel in sorted(set(ours) & set(theirs)):
+        if rel == 'eval_config.yaml':
+            if _eval_without_cap(ours[rel]) != _eval_without_cap(theirs[rel]):
+                reasons.append(f'{rel} differs from the reference in more than the value of max_time_minutes')
+        elif ours[rel].read_bytes() == theirs[rel].read_bytes():
+            continue
+        elif not rel.startswith('prompts/'):
+            reasons.append(f'{rel} differs from the reference')
+        elif Path(rel).suffix.lower() not in PROMPT_TEXT_SUFFIXES:
+            reasons.append(f'{rel} differs from the reference and is not prompt text '
+                           f'({", ".join(PROMPT_TEXT_SUFFIXES)})')
+    return [f'{submission.name} is not a prompt-only variant of reference {reference}: {why}' for why in reasons]
+
+
+def variant_gate(args: argparse.Namespace, submission: Path, warnings: list[str]) -> tuple[list[str], dict | None]:
+    """The all-at-cap route for a prompt-only variant of args.variant_of; its problems, and when it passes the fields
+    of the gate record that describe it. Refusals of the scored runs file raise TimingError."""
+    reference = Path(args.variant_of).resolve()
+    entries = load_scored_runs(args.scored_runs)
+    references = load_references(entries)
+    problems = prompt_only_problems(submission, reference)
+    if problems:
+        return problems, None
+    value = (eval_section(submission) or {}).get('max_time_minutes', 60)
+    # The other checks accept a quoted cap, but how the scorer reads one is not known, so this route does not vouch
+    # for it.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return [f'the all-at-cap bound takes max_time_minutes only as a positive number, not {value!r}'], None
+    minutes = float(value)
+    full, config = report.submission_hashes(submission)
+    ref_config = report.submission_hashes(reference)[1]
+    route = timing.all_at_cap(references, ref_config, submission_limits(submission), minutes, args.hidden_tasks)
+    print(f'packing {submission.name}: submission {full[:8]}, config {config[:8]}, a prompt-only variant of '
+          f'{reference.name} (config {ref_config[:8]})')
+    for line in timing.format_all_at_cap(route):
+        print(line)
+    found = timing.all_at_cap_warnings(route)
+    if not is_default_scored_runs(args.scored_runs):
+        found.append(f'scored runs file {args.scored_runs} is not the default data/scored_runs.json, so the '
+                     'all-at-cap bound may not be the repository\'s')
+    for warning in found:
+        warn(warnings, warning)
+    if not route.eligible:
+        return timing.judge_all_at_cap(route), None
+    return [], {
+        'submission_sha256': full,
+        'config_sha256': config,
+        'max_time_minutes': minutes,
+        'eligible_by': timing.ALL_AT_CAP_ROUTE,
+        'all_at_cap_bound_h': route.figure_h,
+        'all_at_cap_limit_h': timing.ALL_AT_CAP_LIMIT_H,
+        'all_at_cap_h_min': timing.H_MIN,
+        'all_at_cap_reference': route.ref,
+        'all_at_cap_runs': [{'ref': run.ref, 'cap_minutes': run.cap_minutes, 'interval_h': run.interval_h,
+                             'bound_h': run.bound_h} for run in route.runs],
+        'variant_of': str(reference),
+        'variant_of_config_sha256': ref_config,
+        'hidden_tasks': args.hidden_tasks,
+    }
+
+
+def write_variant_record(submission: Path, out: Path, fields: dict, warnings: list[str], scored_runs: Path) -> Path:
+    """Vouch for the zip just written: its cap passed the all-at-cap route alone."""
+    record = {
+        'zip_sha256': hashlib.sha256(out.read_bytes()).hexdigest(),
+        'submission': submission.name,
+        **fields,
+        'scored_runs_path': str(scored_runs),
+        'scored_runs_sha256': hashlib.sha256(scored_runs.read_bytes()).hexdigest(),
+        'scored_runs_default': is_default_scored_runs(scored_runs),
+        'warnings': warnings,
+        'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'verdict': 'pass',
+    }
+    return _write_record(out, record)
+
+
 def write_gate_record(submission: Path, out: Path, measured: timing.Result, warnings: list[str],
                       hashes: tuple[str, str], scored_runs: Path) -> Path:
     """Vouch for the zip just written: the scorer's cap passed the timing gate against exactly these runs.
@@ -387,6 +499,10 @@ def write_gate_record(submission: Path, out: Path, measured: timing.Result, warn
         'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'verdict': 'pass',
     }
+    return _write_record(out, record)
+
+
+def _write_record(out: Path, record: dict) -> Path:
     path = gate_record_path(out)
     # A reader must never find half a record, so it appears under its name in one step.
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
@@ -427,7 +543,12 @@ def main(argv: list[str] | None = None) -> None:
                     help='cap the runs were taken at, when timing_meta.json does not record it')
     ap.add_argument('--allow-small-run', action='store_true',
                     help=f'with --timing, accept runs of fewer than {timing.MIN_RUN_TASKS} tasks')
+    ap.add_argument('--variant-of', type=Path, metavar='REFERENCE_DIR',
+                    help='gate the submission as a prompt-only variant of this scored config folder by the all-at-cap '
+                         'bound alone (ADR-012); not with --timing')
     args = ap.parse_args(argv)
+    if args.variant_of is not None and args.timing:
+        ap.error('--variant-of and --timing are two routes, and a gate record names one; give one of them')
     submission = Path(args.submission).resolve()
     measured = None
     warnings: list[str] = []
@@ -444,6 +565,13 @@ def main(argv: list[str] | None = None) -> None:
     setup_seconds = DEFAULT_SETUP_SECONDS if args.setup_seconds is None else args.setup_seconds
     startup_minutes = DEFAULT_STARTUP_MINUTES if args.startup_minutes is None else args.startup_minutes
     problems = check(submission, args.hidden_tasks, setup_seconds, startup_minutes, measured, warnings)
+    variant = None
+    if args.variant_of is not None:
+        try:
+            refused, variant = variant_gate(args, submission, warnings)
+        except timing.TimingError as exc:
+            raise SystemExit(f'timing: {exc}')
+        problems += refused
     for p in problems:
         print(f'PROBLEM: {p}')
     if problems:
@@ -459,6 +587,16 @@ def main(argv: list[str] | None = None) -> None:
                 print('PROBLEM: the submission changed while packing, so the zip is not what the timing gate passed')
                 sys.exit(1)
             print(f'gate record written to {write_gate_record(submission, out, measured, warnings, gated, args.scored_runs)}')
+        if variant is not None:
+            gated = (variant['submission_sha256'], variant['config_sha256'])
+            if (report.submission_hashes(submission) != gated
+                    or report.submission_hashes(args.variant_of.resolve())[1] != variant['variant_of_config_sha256']
+                    or prompt_only_problems(submission, args.variant_of.resolve())):
+                out.unlink()
+                print('PROBLEM: the submission or its reference changed while packing, so the zip is not what the '
+                      'all-at-cap route passed')
+                sys.exit(1)
+            print(f'gate record written to {write_variant_record(submission, out, variant, warnings, args.scored_runs)}')
 
 
 if __name__ == '__main__':

@@ -1172,3 +1172,54 @@ def test_a_real_run_still_retries_a_failed_listing(tmp_path):
     code, _, clock = run(tmp_path, [None, READY])
     assert code == 0
     assert len(clock.slept) == 1
+
+
+AT_CAP = {'eligible_by': 'all-at-cap bound', 'all_at_cap_h_min': 0.838}
+
+
+def test_gate_passes_a_record_of_the_all_at_cap_route_under_its_limit(tmp_path):
+    zp = write_gate(tmp_path, {**AT_CAP, 'all_at_cap_bound_h': 11.93})
+    assert swc.check_gate(zp) is None
+    assert swc.check_gate(write_gate(tmp_path, {**AT_CAP, 'all_at_cap_bound_h': 12.0})) is None
+
+
+def test_gate_fails_a_record_of_the_all_at_cap_route_over_its_limit(tmp_path):
+    reason = swc.check_gate(write_gate(tmp_path, {**AT_CAP, 'all_at_cap_bound_h': 12.13}))
+    assert reason == 'gate record figure 12.13 h of the all-at-cap bound is over the 12 h limit'
+
+
+@pytest.mark.parametrize('figure', [None, '11.9', True, float('nan')])
+def test_gate_fails_a_record_of_the_all_at_cap_route_without_a_figure(tmp_path, figure):
+    data = dict(AT_CAP)
+    if figure is not None:
+        data['all_at_cap_bound_h'] = figure
+    reason = swc.check_gate(write_gate(tmp_path, data))
+    assert reason.startswith('gate record of the all-at-cap bound has no figure')
+
+
+@pytest.mark.parametrize('h_min', [0.838, 0.83, 0.5])
+def test_gate_passes_a_record_of_the_all_at_cap_route_with_an_h_min_no_higher_than_the_gates(tmp_path, h_min):
+    data = {**AT_CAP, 'all_at_cap_bound_h': 11.93, 'all_at_cap_h_min': h_min}
+    assert swc.check_gate(write_gate(tmp_path, data)) is None
+
+
+def test_gate_fails_a_record_of_the_all_at_cap_route_with_a_higher_h_min_than_the_gates(tmp_path):
+    # A record packed under the H_MIN of 0.84 gave figures 0.016 h lower than the logs allow.
+    data = {**AT_CAP, 'all_at_cap_bound_h': 11.91, 'all_at_cap_h_min': 0.84}
+    reason = swc.check_gate(write_gate(tmp_path, data))
+    assert reason == 'gate record H_MIN 0.84 of the all-at-cap bound is above the 0.838 the gate uses now'
+
+
+@pytest.mark.parametrize('h_min', [None, '0.838', True, float('nan')])
+def test_gate_fails_a_record_of_the_all_at_cap_route_without_an_h_min(tmp_path, h_min):
+    data = {'eligible_by': 'all-at-cap bound', 'all_at_cap_bound_h': 11.93}
+    if h_min is not None:
+        data['all_at_cap_h_min'] = h_min
+    reason = swc.check_gate(write_gate(tmp_path, data))
+    assert reason.startswith('gate record of the all-at-cap bound has no H_MIN')
+
+
+@pytest.mark.parametrize('route', ['projection', 'paired bound', 'cap-shift bound'])
+def test_gate_passes_the_records_of_the_other_routes_as_before(tmp_path, route):
+    data = {'eligible_by': route, 'all_at_cap_bound_h': 99.0, 'all_at_cap_h_min': 0.99}
+    assert swc.check_gate(write_gate(tmp_path, data)) is None

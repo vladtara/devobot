@@ -65,6 +65,20 @@ can exceed. The limit is 12.0 h because T_ref is a whole interval from sending t
 patch validation or queue wait in its 12 hours by the organizers' documentation as the forum quotes it (ADR-012,
 amendment of 2026-11-14). What covers a slower night is that uncounted part: a margin that no run has measured.
 
+The all-at-cap bound (all_at_cap) is a route of its own, taken by tools/pack.py --variant-of and never with the three
+above. It is for a candidate that is a scored config with other prompt text and another cap: against each scored run R
+of that config and limits it is T_R + N * (C + 5 s - H_MIN * C_R) / 60 hours, the figure is the largest, and the
+limit is 12.0 h. T_R holds start-up, every session and every task's remainder; a session of the candidate cannot run
+past its cap by more than a command in flight, and a prompt changes neither start-up nor remainder, so only the
+session time of R, at least H_MIN * N * C_R, is taken out and the candidate's ceiling put in. H_MIN is a constant read
+from two scored runs of one config and its limits, not from the file, and the route serves that family only.
+Like the cap-shift figure it is an estimate, not an upper bound: T_R holds the start-up and remainder of R's night,
+and the candidate's come from its own. A night 10 percent slower outside the sessions (about 2 h of the 11) costs
+about 0.2 h. H_MIN comes from one pair of nights, and a figure moves 8.8 h per unit of H_MIN against the run at 4.4
+minutes. What covers both is the part of the interval the scorer does not count (at least 0.81 h on the one night
+observed) and the 0 s that the bound gives the sessions that end before the cap (about 0.8 h on the dev shares)
+(ADR-012, amendment of 2026-11-14 on this route).
+
 Why the model separates agent seconds from the rest (swegemma is the installed harness; paths are relative to
 site-packages/swegemma, except google/..., adk_eval_core/... (site-packages) and asyncio/... (stdlib)):
 - per_task duration_s is the whole task: evaluate.py:233 starts the clock before container setup, evaluate.py:363
@@ -124,6 +138,20 @@ PAIRED_LIMIT_H = 11.0
 # The scorer's 12 h, because the figure is a whole interval from sending to score and the scorer does not count
 # validation or queue wait (ADR-012, amendment of 2026-11-14).
 CAP_SHIFT_LIMIT_H = 12.0
+# The all-at-cap figure is a whole interval from sending to score as well (ADR-012, amendment of 2026-11-14 on this
+# route).
+ALL_AT_CAP_LIMIT_H = 12.0
+ALL_AT_CAP_ROUTE = 'all-at-cap bound'
+# The least share of hidden sessions that run to the cap, from the two scored runs of v3 with 40 calls: the run at 4.4
+# minutes was last seen PENDING 11.053056 h after it was sent (2026-11-14T00:03:37Z to 11:06:48Z) and the run at 4.0
+# minutes first seen COMPLETE after 10.382500 h, so the 0.4 minutes more cap added at least 0.670556 h, of the 0.80 h it
+# adds when every session runs to the cap: 0.838194, cut to three places and never rounded up, because a larger H_MIN
+# gives a smaller figure. Not computed from data/scored_runs.json, which holds only the upper edge of each interval.
+H_MIN = 0.838
+# The config hash and limits of those two runs (58288400, 58324823). Another family ends a different share of its
+# sessions before the cap (fewer calls end more of them early), so H_MIN says nothing about it.
+H_MIN_CONFIG_SHA256 = '622b7d3cbb423c8a22944c0e2e11407456a337b6d8abeacf41aa4a7da47becbf'
+H_MIN_LIMITS = {'timeout_seconds': 120, 'max_tool_calls': 40, 'max_turns': 60}
 MAX_INTERVAL_H = 12.0
 OVERRUN_S = 5.0
 # Every session that started is at its ceiling.
@@ -589,15 +617,20 @@ def _shift_bound(result: Result, cap: float, ref: Reference) -> float | None:
     return ref.interval_h + result.hidden_tasks * max(0.0, cap - ref.cap_minutes) / 60
 
 
-def _closed_by(result: Result) -> list[str]:
-    """The scored runs whose entries lack a key of SHIFT_KEYS, in file order; any one of them closes the route.
+def _incomplete(references: Sequence[Reference]) -> list[str]:
+    """The scored runs whose entries lack a key of SHIFT_KEYS, in file order.
 
-    scored_reference refuses such a key when it is present and null, so a field left empty is a key the entry lacks.
+    scored_reference refuses such a key when it is present and null, so a field left empty is a key the entry lacks."""
+    return [ref.ref for ref in references if ref.config_sha256 is None or ref.cap_minutes is None or ref.limits is None]
+
+
+def _closed_by(result: Result) -> list[str]:
+    """The scored runs whose entries lack a key of SHIFT_KEYS; any one of them closes the route.
+
     A candidate without a config hash gets no figure anyway, so nothing is closed for it."""
     if result.config_sha256 is None:
         return []
-    return [ref.ref for ref in result.references
-            if ref.config_sha256 is None or ref.cap_minutes is None or ref.limits is None]
+    return _incomplete(result.references)
 
 
 def _shift(row: Row, result: Result) -> None:
@@ -627,6 +660,145 @@ def _shift(row: Row, result: Result) -> None:
     slowest = max(runs, key=lambda ref: (at_scored_cap(ref), ref.cap_minutes == scored_cap))
     row.shift_h = at_scored_cap(slowest) + result.hidden_tasks * max(0.0, row.cap - scored_cap) / 60
     row.shift_ref = slowest.ref
+
+
+@dataclass
+class AllAtCapRun:
+    ref: str
+    cap_minutes: float
+    interval_h: float
+    bound_h: float
+
+
+@dataclass
+class AllAtCap:
+    """The all-at-cap route for one candidate cap: the bound against each matching scored run, in file order, the
+    entries that close the route, and whether H_MIN was measured on the candidate's config and limits."""
+    cap: float
+    config_sha256: str
+    limits: dict[str, float] | None
+    hidden_tasks: int
+    runs: list[AllAtCapRun]
+    closed: list[str]
+    measured: bool = True
+
+    @property
+    def slowest(self) -> AllAtCapRun | None:
+        if not self.measured or self.closed or not self.runs:
+            return None
+        return max(self.runs, key=lambda run: run.bound_h)
+
+    @property
+    def figure_h(self) -> float | None:
+        return None if self.slowest is None else self.slowest.bound_h
+
+    @property
+    def ref(self) -> str | None:
+        return None if self.slowest is None else self.slowest.ref
+
+    @property
+    def eligible(self) -> bool:
+        return self.figure_h is not None and self.figure_h <= ALL_AT_CAP_LIMIT_H
+
+
+def all_at_cap(references: Sequence[Reference], config_sha256: str, limits: dict[str, float] | None, cap: float,
+               hidden_tasks: int) -> AllAtCap:
+    """The all-at-cap bound of a candidate whose files are those of the scored config config_sha256 except for prompt
+    text and max_time_minutes; the caller has checked that, and limits are the candidate's.
+
+    Against a scored run R of that config and limits, with cap C_R and interval T_R:
+
+        bound_R = T_R + N * (C + 5 s - H_MIN * C_R) / 60 hours
+
+    and the figure is the largest bound_R. T_R is start-up, plus over the N tasks the session times and the remainder
+    of each task (set-up and the checks the scorer counts), plus any queue wait. A session of the candidate runs at
+    most to its cap and a command in flight past it (OVERRUN_S, as in the paired bound), and the prompt changes
+    neither the start-up nor the remainder. In R at least a share H_MIN of the sessions ran to C_R and the others took
+    at least nothing, so its session times sum to at least H_MIN * N * C_R. The candidate's run therefore takes at most
+    T_R - H_MIN * N * C_R + N * (C + 5 s). It does not cover another tool list, limit, sampling or model.
+
+    What it assumes, with sizes (ADR-012, amendment of 2026-11-14 on this route):
+    - The candidate's night is as fast as R's outside the sessions. T_R holds R's start-up and per-task remainder
+      only; the candidate's come from its own night. They are about 2 h of the 11, so a night 10 percent slower there
+      costs about 0.2 h, more than the 0.07 h between v19's figure at 4.0 minutes and the limit.
+    - H_MIN holds for R. It comes from one pair of nights of one config and its limits (H_MIN_CONFIG_SHA256,
+      H_MIN_LIMITS), read as alike in everything but the cap; any other family gets no figure. A figure moves
+      N * C_R / 60 hours per unit of H_MIN, 8.8 h against the run at 4.4 minutes, so a difference outside the
+      sessions between those two nights counts about 11 times: 24 s of it would put v19 at 4.0 minutes at 12.0 h.
+    - A prompt does not change the time outside the session, nor lets a session run past its deadline by more than
+      OVERRUN_S.
+    The limit of 12.0 h rests on two reserves the figure leaves in: the part of the interval the scorer does not count
+    (validation and queue wait, at least 0.81 h on the one night observed) and the 0 s it gives the sessions that end
+    before the cap (about 150 s each when replayed at 240 s on the dev runs, about 0.8 h when 16 percent of 120
+    sessions end early).
+
+    An entry that lacks a key of SHIFT_KEYS could be a run of this config and the slower night, so it closes the
+    route, as it closes the cap-shift route."""
+    if not math.isfinite(cap) or cap <= 0:
+        raise TimingError(f'max_time_minutes {cap!r} is not a positive number of minutes')
+    measured = config_sha256 == H_MIN_CONFIG_SHA256 and _same_limits(limits, H_MIN_LIMITS)
+    runs = [AllAtCapRun(ref.ref, ref.cap_minutes, ref.interval_h,
+                        ref.interval_h + hidden_tasks * (cap + OVERRUN_S / 60 - H_MIN * ref.cap_minutes) / 60)
+            for ref in references
+            if measured and ref.config_sha256 == config_sha256 and _same_limits(limits, ref.limits)
+            and ref.cap_minutes is not None and ref.hidden_tasks == hidden_tasks]
+    return AllAtCap(cap, config_sha256, limits, hidden_tasks, runs, _incomplete(references), measured)
+
+
+def _all_at_cap_closed_text(refs: list[str]) -> str:
+    one = len(refs) == 1
+    return (f'all-at-cap route closed: scored {"entry" if one else "entries"} {", ".join(refs)} '
+            f'{"lacks a key" if one else "lack keys"} the route compares')
+
+
+def all_at_cap_warnings(route: AllAtCap) -> list[str]:
+    return [_all_at_cap_closed_text(route.closed)] if route.closed else []
+
+
+def _limits_text(limits: dict[str, float] | None) -> str:
+    given = limits or {}
+    return ', '.join(f'{key} {given[key]:g}' if key in given else f'{key} unknown' for key in LIMIT_KEYS)
+
+
+def _no_run_text(route: AllAtCap) -> str:
+    return (f'no scored run of config {route.config_sha256[:8]} with {_limits_text(route.limits)} and '
+            f'{route.hidden_tasks} hidden tasks')
+
+
+def _unmeasured_text(route: AllAtCap) -> str:
+    return (f'the share of sessions at the cap, H_MIN, has not been measured for config {route.config_sha256[:8]} with '
+            f'{_limits_text(route.limits)}, only for config {H_MIN_CONFIG_SHA256[:8]} with {_limits_text(H_MIN_LIMITS)}')
+
+
+def format_all_at_cap(route: AllAtCap) -> list[str]:
+    lines = [f'{ALL_AT_CAP_ROUTE} at {route.cap:g} min, H_MIN {H_MIN:g}, {route.hidden_tasks} hidden tasks, '
+             f'limit {ALL_AT_CAP_LIMIT_H:g} h:']
+    lines += [f'  against {run.ref} (cap {run.cap_minutes:g} min, interval {run.interval_h:.4f} h): {run.bound_h:.2f} h'
+              for run in route.runs]
+    if not route.measured:
+        lines.append(_unmeasured_text(route))
+    elif route.closed:
+        lines.append(_all_at_cap_closed_text(route.closed))
+    elif route.figure_h is None:
+        lines.append(_no_run_text(route))
+    else:
+        verdict = 'eligible' if route.eligible else f'over {ALL_AT_CAP_LIMIT_H:g} h'
+        lines.append(f'all-at-cap figure {route.figure_h:.2f} h from {route.ref}: {verdict}')
+    return lines
+
+
+def judge_all_at_cap(route: AllAtCap) -> list[str]:
+    if route.eligible:
+        return []
+    if not route.measured:
+        why = _unmeasured_text(route)
+    elif route.closed:
+        why = _all_at_cap_closed_text(route.closed)
+    elif route.figure_h is None:
+        why = _no_run_text(route)
+    else:
+        why = f'figure {route.figure_h:.2f} h from {route.ref} is over {ALL_AT_CAP_LIMIT_H:g} h'
+    return [f'max_time_minutes {route.cap:g} is not eligible by the {ALL_AT_CAP_ROUTE}: {why}']
 
 
 def _scored_time(entry: dict, key: str, name: str) -> datetime:

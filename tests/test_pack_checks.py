@@ -1098,3 +1098,316 @@ def test_a_gate_record_says_why_the_cap_shift_route_is_closed(pack, sub, tmp_pat
     assert (record['cap_shift_bound_h'], record['cap_shift_reference'], record['eligible_by']) == (None, None,
                                                                                                     'projection')
     assert closed in record['warnings']
+
+
+# The all-at-cap route: a candidate that differs from a scored config only in prompt text and in its time cap.
+
+V3_CAP40 = ROOT / 'candidates' / 'v3-cap40'
+
+
+def variant_pair(tmp_path: Path, source: Path = V3_CAP40) -> tuple[Path, Path]:
+    """A reference folder, a copy of `source` (by default v3 at 4 min, the config H_MIN was measured on), and a
+    candidate that is it with one more prompt line and a cap of 4.5 min."""
+    reference, candidate = tmp_path / 'reference', tmp_path / 'candidate'
+    shutil.copytree(source, reference)
+    shutil.copytree(source, candidate)
+    append_prompt(candidate, 'Be brief.')
+    set_cap_line(candidate, '4.5')
+    return reference, candidate
+
+
+def variant_scored(tmp_path: Path, reference: Path, done='2026-11-11T10:00:00Z', **entry) -> Path:
+    """A scored run of the reference's config and limits at cap 4.5 min that names no dev timing file: for the
+    candidate at 4.5 min the bound is 10 + 120 * (4.5 + 5 / 60 - 0.838 * 4.5) / 60 = 11.6247 h. A key given as None is
+    left out."""
+    row = {**SCORED, 'scored_by_utc': done, 'cap_minutes': 4.5, 'config_sha256': report.submission_hashes(reference)[1],
+           **limits_of(reference), **entry}
+    return scored_file(tmp_path, [{key: value for key, value in row.items() if value is not None}])
+
+
+def variant_args(candidate: Path, reference: Path, scored: Path, *more: str) -> list[str]:
+    return [str(candidate), '--variant-of', str(reference), '--scored-runs', str(scored), *more]
+
+
+def refused_variant(pack, args: list[str], capsys) -> list[str]:
+    """The PROBLEM lines of a pack that exits 1."""
+    with pytest.raises(SystemExit) as exc:
+        pack.main(args)
+    assert exc.value.code == 1
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith('PROBLEM: ')]
+
+
+def set_cap_line(submission: Path, minutes: str) -> None:
+    """Change the value of max_time_minutes in its own line and nothing else of eval_config.yaml."""
+    path = submission / 'eval_config.yaml'
+    text, count = re.subn(r'(?m)^(  max_time_minutes: ).*$', rf'\g<1>{minutes}', path.read_text())
+    assert count == 1
+    path.write_text(text)
+
+
+VARIANT_FIGURE_H = 10 + 120 * (4.5 + 5 / 60 - 0.838 * 4.5) / 60
+
+
+def test_a_prompt_only_variant_packs_by_the_all_at_cap_bound_and_its_record_passes_the_watcher(pack, tmp_path, capsys):
+    import submit_when_clear
+    reference, candidate = variant_pair(tmp_path)
+    scored = variant_scored(tmp_path, reference)
+    out = tmp_path / 'out' / 'candidate.zip'
+    pack.main(variant_args(candidate, reference, scored, '--out', str(out)))
+    text = capsys.readouterr().out
+    assert 'PROBLEM' not in text
+    assert '  against r1 (cap 4.5 min, interval 10.0000 h): 11.62 h' in text.splitlines()
+    assert 'all-at-cap figure 11.62 h from r1: eligible' in text.splitlines()
+    record_path = out.parent / 'candidate.gate.json'
+    record = json.loads(record_path.read_text(encoding='utf-8'))
+    full, config = report.submission_hashes(candidate)
+    assert record['eligible_by'] == 'all-at-cap bound' and record['verdict'] == 'pass'
+    assert record['zip_sha256'] == hashlib.sha256(out.read_bytes()).hexdigest()
+    assert (record['submission'], record['submission_sha256'], record['config_sha256']) == ('candidate', full, config)
+    assert record['max_time_minutes'] == 4.5 and record['hidden_tasks'] == 120
+    assert record['all_at_cap_bound_h'] == pytest.approx(VARIANT_FIGURE_H, abs=1e-9)
+    assert (record['all_at_cap_limit_h'], record['all_at_cap_h_min'], record['all_at_cap_reference']) == (12.0, 0.838,
+                                                                                                          'r1')
+    assert record['all_at_cap_runs'] == [{'ref': 'r1', 'cap_minutes': 4.5, 'interval_h': 10.0,
+                                          'bound_h': pytest.approx(VARIANT_FIGURE_H, abs=1e-9)}]
+    assert record['variant_of'] == str(reference)
+    assert record['variant_of_config_sha256'] == report.submission_hashes(reference)[1] != config
+    assert record['scored_runs_path'] == str(scored) and record['scored_runs_default'] is False
+    assert record['scored_runs_sha256'] == hashlib.sha256(scored.read_bytes()).hexdigest()
+    assert any('not the default' in w for w in record['warnings'])
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', record['created'])
+    # The record of this test names a scored-runs file of its own, which the watcher refuses; with the default file
+    # the same record passes, and a figure over the limit does not.
+    assert 'non-default scored-runs file' in submit_when_clear.check_gate(str(out))
+    record_path.write_text(json.dumps(dict(record, scored_runs_default=True)))
+    assert submit_when_clear.check_gate(str(out)) is None
+    record_path.write_text(json.dumps(dict(record, scored_runs_default=True, all_at_cap_bound_h=12.01)))
+    assert 'over the 12 h limit' in submit_when_clear.check_gate(str(out))
+
+
+def test_an_all_at_cap_figure_over_the_limit_is_refused_with_its_figure_and_no_zip(pack, tmp_path, capsys):
+    # 10.5 h at 4.5 min: 12.1247 h.
+    reference, candidate = variant_pair(tmp_path)
+    out = tmp_path / 'candidate.zip'
+    scored = variant_scored(tmp_path, reference, done='2026-11-11T10:30:00Z')
+    problems = refused_variant(pack, variant_args(candidate, reference, scored, '--out', str(out)), capsys)
+    assert problems == ['PROBLEM: max_time_minutes 4.5 is not eligible by the all-at-cap bound: figure 12.12 h from r1 '
+                        'is over 12 h']
+    assert not out.exists() and not (tmp_path / 'candidate.gate.json').exists()
+
+
+def test_variant_of_with_timing_is_refused(pack, tmp_path, capsys):
+    reference, candidate = variant_pair(tmp_path)
+    meta = write_timing_meta(tmp_path / 'a.json', candidate)
+    with pytest.raises(SystemExit) as exc:
+        pack.main(variant_args(candidate, reference, variant_scored(tmp_path, reference), '--no-zip',
+                               '--timing', str(meta)))
+    assert exc.value.code == 2
+    assert '--variant-of and --timing are two routes' in capsys.readouterr().err
+
+
+def edit(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new))
+
+
+@pytest.mark.parametrize('change, problem', [
+    (lambda c: edit(c / 'agent.yaml', '  - write_file\n', ''), 'agent.yaml differs from the reference'),
+    (lambda c: edit(c / 'configs' / 'sampling.yaml', 'temperature: ', 'temperature: 0.1\n# was '),
+     'configs/sampling.yaml differs from the reference'),
+    (lambda c: (c / 'notes.md').write_text('x\n'), 'notes.md is not in the reference'),
+    (lambda c: (c / 'prompts' / 'extra.md').write_text('x\n'), 'prompts/extra.md is not in the reference'),
+    (lambda c: set_budget(c, max_tool_calls=50), 'eval_config.yaml differs from the reference in more than'),
+    (lambda c: edit(c / 'eval_config.yaml', 'max_turns: 60', 'max_turns: 100'),
+     'eval_config.yaml differs from the reference in more than'),
+    (lambda c: edit(c / 'eval_config.yaml', '# Per-task', '# per-task'),
+     'eval_config.yaml differs from the reference in more than'),
+])
+def test_a_candidate_that_is_not_a_prompt_only_variant_is_refused(pack, tmp_path, capsys, change, problem):
+    reference, candidate = variant_pair(tmp_path)
+    change(candidate)
+    out = tmp_path / 'candidate.zip'
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference),
+                                                  '--out', str(out)), capsys)
+    assert any(problem in line and 'not a prompt-only variant of reference' in line for line in problems), problems
+    assert not any('all-at-cap figure' in line for line in problems)
+    assert not out.exists() and not (tmp_path / 'candidate.gate.json').exists()
+
+
+def test_a_candidate_without_a_file_of_the_reference_is_refused(pack, tmp_path, capsys):
+    reference, candidate = variant_pair(tmp_path)
+    (reference / 'prompts' / 'unused.md').write_text('x\n')
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference),
+                                                  '--no-zip'), capsys)
+    assert problems == [f'PROBLEM: candidate is not a prompt-only variant of reference {reference}: prompts/unused.md '
+                        'of the reference is missing']
+
+
+def test_a_prompt_file_that_is_yaml_may_not_differ(pack, tmp_path, capsys):
+    # A .yaml file that agent.yaml includes is read as YAML: it can carry tools, sampling or a sub-agent.
+    reference, candidate = variant_pair(tmp_path)
+    for folder in (reference, candidate):
+        (folder / 'prompts' / 'part.yaml').write_text('a: 1\n')
+    (candidate / 'prompts' / 'part.yaml').write_text('a: 2\n')
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference),
+                                                  '--no-zip'), capsys)
+    assert any('prompts/part.yaml differs from the reference and is not prompt text (.md, .txt)' in line
+               for line in problems)
+
+
+def test_a_candidate_at_another_cap_is_a_variant(pack, tmp_path, capsys):
+    # 4.2 min against 4.5 min scored: 10 + 2 * (4.2833 - 3.771) = 11.02 h.
+    reference, candidate = variant_pair(tmp_path)
+    set_cap_line(candidate, '4.2')
+    pack.main(variant_args(candidate, reference, variant_scored(tmp_path, reference), '--no-zip'))
+    assert 'all-at-cap figure 11.02 h from r1: eligible' in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize('why, entry', [
+    ('another max_tool_calls in the scored run', {'max_tool_calls': 30}),
+    ('a reference whose hash is not a scored entry', {'config_sha256': 'd' * 64}),
+])
+def test_a_scored_run_that_does_not_match_gives_no_all_at_cap_figure(pack, tmp_path, capsys, why, entry):
+    reference, candidate = variant_pair(tmp_path)
+    config = report.submission_hashes(reference)[1]
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference, **entry),
+                                                  '--no-zip'), capsys)
+    assert problems == [f'PROBLEM: max_time_minutes 4.5 is not eligible by the all-at-cap bound: no scored run of '
+                        f'config {config[:8]} with timeout_seconds 120, max_tool_calls 40, max_turns 60 and 120 hidden '
+                        'tasks']
+
+
+@pytest.mark.parametrize('lacking', timing.SHIFT_KEYS)
+def test_an_incomplete_scored_entry_closes_the_all_at_cap_route_in_pack(pack, tmp_path, capsys, lacking):
+    reference, candidate = variant_pair(tmp_path)
+    complete = json.loads(variant_scored(tmp_path, reference).read_text())
+    other = {key: value for key, value in dict(complete[0], ref='r2', config_sha256='d' * 64).items() if key != lacking}
+    scored = scored_file(tmp_path, complete + [other])
+    problems = refused_variant(pack, variant_args(candidate, reference, scored, '--no-zip'), capsys)
+    assert problems == ['PROBLEM: max_time_minutes 4.5 is not eligible by the all-at-cap bound: all-at-cap route '
+                        'closed: scored entry r2 lacks a key the route compares']
+
+
+def keep_the_scored_runs_of_2026_11_14(pack, monkeypatch) -> None:
+    """The three entries on file on 2026-11-14 from the default file; a later scored run would give bounds of its
+    own."""
+    load = pack.load_scored_runs
+    monkeypatch.setattr(pack, 'load_scored_runs',
+                        lambda path: [e for e in load(path) if e['ref'] in ('58218140', '58288400', '58324823')])
+
+
+# The intervals of 58288400 (00:03:38 to 10:26:35) and 58324823 (00:03:37 to 11:11:49).
+V3_CAP40_NIGHT_H = 37377 / 3600
+
+
+@pytest.mark.parametrize('minutes, figure, eligible', [('4.0', 11.93, True), ('4.1', 12.13, False)])
+def test_regression_on_the_real_scored_runs_v19_is_eligible_by_the_all_at_cap_bound_at_4_min_only(
+        pack, tmp_path, capsys, monkeypatch, minutes, figure, eligible):
+    keep_the_scored_runs_of_2026_11_14(pack, monkeypatch)
+    cap = float(minutes)
+    expected = {'58288400': V3_CAP40_NIGHT_H + 120 * (cap + 5 / 60 - 0.838 * 4.0) / 60,
+                '58324823': V3_CAP44_NIGHT_H + 120 * (cap + 5 / 60 - 0.838 * 4.4) / 60}
+    candidate = ROOT / 'candidates' / 'v19-k40-cap40'
+    if minutes != '4.0':
+        candidate = tmp_path / 'v19'
+        shutil.copytree(ROOT / 'candidates' / 'v19-k40-cap40', candidate)
+        set_cap_line(candidate, minutes)
+    args = [str(candidate), '--no-zip', '--variant-of', str(ROOT / 'candidates' / 'v3-cap40')]
+    if eligible:
+        pack.main(args)
+        problems = [line for line in capsys.readouterr().out.splitlines() if line.startswith('PROBLEM: ')]
+        assert problems == []
+    else:
+        problems = refused_variant(pack, args, capsys)
+        assert problems == [f'PROBLEM: max_time_minutes {minutes.rstrip("0").rstrip(".")} is not eligible by the '
+                            f'all-at-cap bound: figure {figure:.2f} h from 58324823 is over 12 h']
+    assert expected['58288400'] == pytest.approx(11.85 if eligible else 12.05, abs=0.005)
+    assert max(expected.values()) == pytest.approx(figure, abs=0.005)
+
+
+def test_regression_on_the_real_scored_runs_v19_prints_each_bound_and_the_figure(pack, capsys, monkeypatch):
+    keep_the_scored_runs_of_2026_11_14(pack, monkeypatch)
+    pack.main([str(ROOT / 'candidates' / 'v19-k40-cap40'), '--no-zip', '--variant-of',
+               str(ROOT / 'candidates' / 'v3-cap40')])
+    lines = capsys.readouterr().out.splitlines()
+    assert ['  against 58288400 (cap 4 min, interval 10.3825 h): 11.85 h',
+            '  against 58324823 (cap 4.4 min, interval 11.1367 h): 11.93 h',
+            'all-at-cap figure 11.93 h from 58324823: eligible'] == [
+        line for line in lines if line.startswith('  against ') or line.startswith('all-at-cap figure')]
+    assert not any('not the default' in line or line.startswith('PROBLEM') for line in lines)
+
+
+def test_a_variant_changed_while_packing_is_refused(pack, tmp_path, capsys, monkeypatch):
+    reference, candidate = variant_pair(tmp_path)
+    out = tmp_path / 'candidate.zip'
+    zip_submission = pack.zip_submission
+
+    def edit_then_zip(submission, target):
+        edit(submission / 'agent.yaml', '  - write_file\n', '')
+        zip_submission(submission, target)
+
+    monkeypatch.setattr(pack, 'zip_submission', edit_then_zip)
+    with pytest.raises(SystemExit) as exc:
+        pack.main(variant_args(candidate, reference, variant_scored(tmp_path, reference), '--out', str(out)))
+    assert exc.value.code == 1
+    assert 'PROBLEM: the submission or its reference changed while packing' in capsys.readouterr().out
+    assert not out.exists() and not (tmp_path / 'candidate.gate.json').exists()
+
+
+FAMILY_TEXT = 'config 622b7d3c with timeout_seconds 120, max_tool_calls 40, max_turns 60'
+
+
+def test_a_prompt_variant_of_v0_is_refused_because_h_min_was_not_measured_for_its_family(pack, tmp_path, capsys):
+    # v0 has 30 calls and one scored run, so nothing measures its share at the cap; here a scored run of its own
+    # config and limits gives 11.62 h by the formula and is still refused.
+    reference, candidate = variant_pair(tmp_path, ROOT / 'submission')
+    config = report.submission_hashes(reference)[1]
+    out = tmp_path / 'candidate.zip'
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference),
+                                                  '--out', str(out)), capsys)
+    assert problems == [f'PROBLEM: max_time_minutes 4.5 is not eligible by the all-at-cap bound: the share of sessions '
+                        f'at the cap, H_MIN, has not been measured for config {config[:8]} with timeout_seconds 120, '
+                        f'max_tool_calls 30, max_turns 60, only for {FAMILY_TEXT}']
+    assert not out.exists() and not (tmp_path / 'candidate.gate.json').exists()
+
+
+def test_a_variant_of_the_v3_config_with_other_limits_is_refused_because_h_min_was_not_measured_for_them(
+        pack, tmp_path, capsys):
+    # config_sha256 leaves eval_config.yaml out, so these folders keep the v3 hash with 100 turns.
+    reference, candidate = variant_pair(tmp_path)
+    for folder in (reference, candidate):
+        set_budget(folder, max_turns=100)
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference),
+                                                  '--no-zip'), capsys)
+    assert report.submission_hashes(reference)[1].startswith('622b7d3c')
+    assert problems == ['PROBLEM: max_time_minutes 4.5 is not eligible by the all-at-cap bound: the share of sessions '
+                        'at the cap, H_MIN, has not been measured for config 622b7d3c with timeout_seconds 120, '
+                        f'max_tool_calls 40, max_turns 100, only for {FAMILY_TEXT}']
+
+
+@pytest.mark.parametrize('value', ['', 'abc', '[4.0]', '.nan'])
+@pytest.mark.parametrize('route', [[], ['--variant-of']])
+def test_a_cap_that_is_not_a_number_is_a_problem_line_not_a_traceback(pack, tmp_path, capsys, value, route):
+    reference, candidate = variant_pair(tmp_path)
+    set_cap_line(candidate, value)
+    args = [str(candidate), '--no-zip']
+    if route:
+        args += ['--variant-of', str(reference), '--scored-runs', str(variant_scored(tmp_path, reference))]
+    problems = refused_variant(pack, args, capsys)
+    assert any(line.startswith('PROBLEM: max_time_minutes') and 'in eval_config.yaml is not a number' in line
+               for line in problems), problems
+    assert not any('all-at-cap figure' in line for line in problems)
+
+
+@pytest.mark.parametrize('value', ['"4.5"', "'4.5'", '.nan', '.inf', '0', '-4.5', 'true'])
+def test_the_all_at_cap_route_refuses_a_cap_that_is_not_a_plain_positive_number(pack, tmp_path, capsys, value):
+    # How the scorer reads a quoted cap is not known, so this route does not vouch for one.
+    reference, candidate = variant_pair(tmp_path)
+    set_cap_line(candidate, value)
+    out = tmp_path / 'candidate.zip'
+    problems = refused_variant(pack, variant_args(candidate, reference, variant_scored(tmp_path, reference),
+                                                  '--out', str(out)), capsys)
+    assert any(line.startswith('PROBLEM: the all-at-cap bound takes max_time_minutes only as a positive number')
+               for line in problems), problems
+    assert not out.exists() and not (tmp_path / 'candidate.gate.json').exists()

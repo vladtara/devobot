@@ -33,6 +33,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+import timing
+
 COMPETITION = 'gemma-4-developer-agent'
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATE_DIRS = ('results/submissions', 'results/candidates')
@@ -208,6 +210,22 @@ def check_gate(zip_path: str) -> str | None:
     if data.get('scored_runs_default') is False:
         return ('the zip was packed with a non-default scored-runs file, so its hidden-factor floor '
                 'is not the repository\'s')
+    if data.get('eligible_by') == timing.ALL_AT_CAP_ROUTE:
+        # The other routes are judged by tools/pack.py alone; this one names its figure, so a record written by hand or
+        # under an older limit is caught here too.
+        figure = data.get('all_at_cap_bound_h')
+        if isinstance(figure, bool) or not isinstance(figure, (int, float)) or not math.isfinite(figure):
+            return f'gate record of the {timing.ALL_AT_CAP_ROUTE} has no figure: {figure!r}'
+        if figure > timing.ALL_AT_CAP_LIMIT_H:
+            return (f'gate record figure {figure:.2f} h of the {timing.ALL_AT_CAP_ROUTE} is over the '
+                    f'{timing.ALL_AT_CAP_LIMIT_H:g} h limit')
+        # A larger H_MIN gives a smaller figure, so a record packed before H_MIN was lowered understates its run.
+        h_min = data.get('all_at_cap_h_min')
+        if isinstance(h_min, bool) or not isinstance(h_min, (int, float)) or not math.isfinite(h_min):
+            return f'gate record of the {timing.ALL_AT_CAP_ROUTE} has no H_MIN: {h_min!r}'
+        if h_min > timing.H_MIN:
+            return (f'gate record H_MIN {h_min:g} of the {timing.ALL_AT_CAP_ROUTE} is above the {timing.H_MIN:g} the '
+                    'gate uses now')
     return None
 
 

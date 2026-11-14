@@ -2,6 +2,7 @@ import dataclasses
 import itertools
 import math
 import statistics
+from datetime import datetime
 
 import pytest
 
@@ -1849,3 +1850,172 @@ def test_the_verdict_lists_every_rule_a_cap_passes():
     alone = run_model([make_run(tasks, cap=7.0)], caps=[3.0], references=[shift_reference()], startup_minutes=10.0,
                       **SUBMISSION)
     assert 'eligible (projection, cap-shift bound 10.00 h from r1)' in timing.format_table(alone)
+
+
+
+# The all-at-cap bound: T_R + N * (C + 5 s - H_MIN * C_R) / 60 hours against each scored run of the reference config
+# and limits, and the largest of these is the figure. H_MIN was measured on one config and its limits only, the family
+# of these tests unless a test says otherwise.
+FAMILY = '622b7d3cbb423c8a22944c0e2e11407456a337b6d8abeacf41aa4a7da47becbf'
+FAMILY_LIMITS = {'timeout_seconds': 120, 'max_tool_calls': 40, 'max_turns': 60}
+FAMILY_TEXT = 'config 622b7d3c with timeout_seconds 120, max_tool_calls 40, max_turns 60'
+
+
+def family_reference(**kwargs):
+    return shift_reference(**{'config': FAMILY, **FAMILY_LIMITS, **kwargs})
+
+
+def at_cap(refs, cap=4.0, config=FAMILY, limits=FAMILY_LIMITS, hidden=120):
+    return timing.all_at_cap(refs, config, limits, cap, hidden)
+
+
+def all_at_cap_h(interval_h, cap, ref_cap, hidden=120):
+    return interval_h + hidden * (cap + 5 / 60 - 0.838 * ref_cap) / 60
+
+
+def test_the_constants_of_the_all_at_cap_route():
+    assert (timing.H_MIN, timing.ALL_AT_CAP_LIMIT_H, timing.ALL_AT_CAP_ROUTE) == (0.838, 12.0, 'all-at-cap bound')
+    # The config and limits of 58288400 and 58324823, the two scored runs H_MIN comes from.
+    assert (timing.H_MIN_CONFIG_SHA256, timing.H_MIN_LIMITS) == (FAMILY, FAMILY_LIMITS)
+
+
+def test_h_min_is_the_share_the_two_scored_runs_allow_cut_to_three_places():
+    # The run at 4.4 min was last seen PENDING at 11:06:48 after 00:03:37, the run at 4.0 min first seen COMPLETE at
+    # 10:26:35 after 00:03:38: the 0.4 min more cap added at least that difference of the 0.8 h of 120 x 0.4 min.
+    pending = (datetime.fromisoformat('2026-11-14T11:06:48+00:00')
+               - datetime.fromisoformat('2026-11-14T00:03:37+00:00')).total_seconds() / 3600
+    complete = (datetime.fromisoformat('2026-11-13T10:26:35+00:00')
+                - datetime.fromisoformat('2026-11-13T00:03:38+00:00')).total_seconds() / 3600
+    share = (pending - complete) / (120 * 0.4 / 60)
+    assert share == pytest.approx(0.838194, abs=1e-6)
+    assert timing.H_MIN == math.floor(share * 1000) / 1000
+
+
+@pytest.mark.parametrize('cap, ref_cap', [(4.0, 4.0), (4.5, 4.0), (3.5, 4.0), (4.0, 4.4)])
+def test_the_all_at_cap_bound_is_the_interval_plus_the_candidate_ceiling_less_the_session_time_of_the_run(cap, ref_cap):
+    # At cap 4 against 10 h at cap 4: 10 + 120 * (4 + 5 / 60 - 3.352) / 60 = 11.4627 h.
+    route = at_cap([family_reference(cap=ref_cap)], cap=cap)
+    expected = all_at_cap_h(10.0, cap, ref_cap)
+    assert [(run.ref, run.cap_minutes, run.interval_h) for run in route.runs] == [('r1', ref_cap, 10.0)]
+    assert route.runs[0].bound_h == pytest.approx(expected, abs=1e-12)
+    assert (route.figure_h, route.ref) == (pytest.approx(expected, abs=1e-12), 'r1')
+    assert route.eligible == (expected <= 12.0)
+    assert all_at_cap_h(10.0, 4.0, 4.0) == pytest.approx(11.462667, abs=1e-6)
+
+
+def test_the_all_at_cap_bound_counts_the_hidden_tasks_of_the_entry():
+    route = at_cap([family_reference(hidden_tasks=100)], hidden=100)
+    assert route.figure_h == pytest.approx(all_at_cap_h(10.0, 4.0, 4.0, hidden=100), abs=1e-12)
+
+
+def test_the_largest_bound_over_the_matching_scored_runs_is_the_figure():
+    # 10 h at 4 min gives 11.4627 h, 11 h at 4.4 min gives 11 + 2 * (4.0833 - 3.6872) = 11.7923 h; the slower wins in
+    # either order, and every run is listed in the order of the file.
+    low = family_reference(ref='low')
+    high = family_reference(ref='high', cap=4.4, done='2026-11-11T11:00:00Z')
+    for refs in ([low, high], [high, low]):
+        route = at_cap(refs)
+        assert [run.ref for run in route.runs] == [ref.ref for ref in refs]
+        assert (route.figure_h, route.ref) == (pytest.approx(all_at_cap_h(11.0, 4.0, 4.4), abs=1e-12), 'high')
+    # A run at a lower cap that took much longer sets it instead.
+    slow_low = family_reference(ref='low', done='2026-11-11T10:30:00Z')
+    route = at_cap([slow_low, family_reference(ref='high', cap=4.4, done='2026-11-11T10:20:00Z')])
+    assert (route.figure_h, route.ref) == (pytest.approx(all_at_cap_h(10.5, 4.0, 4.0), abs=1e-12), 'low')
+
+
+@pytest.mark.parametrize('why, ref_kwargs', [
+    ('another config', {'config': 'd' * 64}),
+    ('another call limit in the entry', {'max_tool_calls': 30}),
+    ('another turn limit', {'max_turns': 100}),
+    ('another command timeout', {'timeout_seconds': 300}),
+    ('another number of hidden tasks', {'hidden_tasks': 100}),
+])
+def test_a_scored_run_that_does_not_match_gives_no_all_at_cap_bound(why, ref_kwargs):
+    route = at_cap([family_reference(**ref_kwargs)])
+    assert (route.runs, route.figure_h, route.ref, route.eligible, route.closed) == ([], None, None, False, [])
+    assert route.measured
+
+
+def test_a_run_that_does_not_match_is_left_out_and_the_others_still_count():
+    route = at_cap([family_reference(ref='other', max_tool_calls=30, done='2026-11-11T11:50:00Z'), family_reference()])
+    assert [run.ref for run in route.runs] == ['r1'] and route.ref == 'r1'
+
+
+@pytest.mark.parametrize('why, config, limits', [
+    ('another config', CONFIG, FAMILY_LIMITS),
+    ('another call limit', FAMILY, {**FAMILY_LIMITS, 'max_tool_calls': 30}),
+    ('another turn limit', FAMILY, {**FAMILY_LIMITS, 'max_turns': 100}),
+    ('another command timeout', FAMILY, {**FAMILY_LIMITS, 'timeout_seconds': 300}),
+    ('no limits', FAMILY, None),
+])
+def test_a_config_family_where_h_min_was_not_measured_gets_no_all_at_cap_bound(why, config, limits):
+    # Even a scored run of the candidate's own config and limits gives no figure: its share at the cap is not known.
+    entry = {'config': config, **(limits or FAMILY_LIMITS)}
+    route = timing.all_at_cap([shift_reference(**entry)], config, limits, 4.0, 120)
+    assert (route.measured, route.runs, route.figure_h, route.ref, route.eligible) == (False, [], None, None, False)
+
+
+def test_the_all_at_cap_lines_and_problems_say_that_h_min_was_not_measured_for_the_family():
+    route = timing.all_at_cap([shift_reference()], CONFIG, LIMITS, 4.5, 120)
+    text = (f'the share of sessions at the cap, H_MIN, has not been measured for config {CONFIG[:8]} with '
+            f'timeout_seconds 120, max_tool_calls 30, max_turns 60, only for {FAMILY_TEXT}')
+    assert timing.format_all_at_cap(route) == [
+        'all-at-cap bound at 4.5 min, H_MIN 0.838, 120 hidden tasks, limit 12 h:', text]
+    assert timing.judge_all_at_cap(route) == [f'max_time_minutes 4.5 is not eligible by the all-at-cap bound: {text}']
+    # An incomplete entry on file does not hide why.
+    closed = timing.all_at_cap([shift_reference(), shift_reference(ref='r2', max_turns=None)], CONFIG, LIMITS, 4.5, 120)
+    assert timing.judge_all_at_cap(closed) == timing.judge_all_at_cap(route)
+
+
+@pytest.mark.parametrize('lacking', timing.SHIFT_KEYS)
+def test_an_incomplete_scored_entry_closes_the_all_at_cap_route(lacking):
+    # 'other' could be a run of the reference config that the file cannot tell, and the slower night.
+    mine = family_reference(ref='mine')
+    other = family_reference(ref='other', config='d' * 64, **{'cap' if lacking == 'cap_minutes' else lacking: None})
+    for refs in ([mine, other], [other, mine]):
+        route = at_cap(refs)
+        assert (route.figure_h, route.ref, route.eligible, route.closed) == (None, None, False, ['other'])
+    assert at_cap([mine]).closed == []
+
+
+@pytest.mark.parametrize('done, eligible', [('2026-11-11T10:32:14Z', True), ('2026-11-11T10:32:15Z', False)])
+def test_an_all_at_cap_figure_a_second_under_the_limit_is_eligible_and_a_second_over_is_not(done, eligible):
+    # 10.5373 h (10:32:14.4) at cap 4 gives 10.5373 + 1.4627 = 12.0 h at 4 min, so a second either side decides.
+    route = at_cap([family_reference(done=done)])
+    assert route.eligible == eligible
+    assert route.figure_h == pytest.approx(12.0, abs=1e-3)
+
+
+@pytest.mark.parametrize('cap', [float('nan'), float('inf'), 0.0, -1.0])
+def test_a_cap_that_is_not_a_positive_number_is_refused_by_the_all_at_cap_route(cap):
+    with pytest.raises(timing.TimingError, match='max_time_minutes'):
+        at_cap([family_reference()], cap=cap)
+
+
+def test_the_all_at_cap_lines_and_problems_name_each_run_and_the_figure():
+    refs = [family_reference(ref='58288400'), family_reference(ref='58324823', cap=4.4, done='2026-11-11T11:00:00Z')]
+    route = at_cap(refs)
+    assert timing.format_all_at_cap(route) == [
+        'all-at-cap bound at 4 min, H_MIN 0.838, 120 hidden tasks, limit 12 h:',
+        '  against 58288400 (cap 4 min, interval 10.0000 h): 11.46 h',
+        '  against 58324823 (cap 4.4 min, interval 11.0000 h): 11.79 h',
+        'all-at-cap figure 11.79 h from 58324823: eligible',
+    ]
+    assert timing.judge_all_at_cap(route) == []
+    over = at_cap(refs, cap=4.2)
+    assert timing.format_all_at_cap(over)[-1] == 'all-at-cap figure 12.19 h from 58324823: over 12 h'
+    assert timing.judge_all_at_cap(over) == [
+        'max_time_minutes 4.2 is not eligible by the all-at-cap bound: figure 12.19 h from 58324823 is over 12 h']
+
+
+def test_the_all_at_cap_lines_and_problems_say_why_there_is_no_figure():
+    none = at_cap([family_reference(config='d' * 64)])
+    assert timing.format_all_at_cap(none)[-1] == (f'no scored run of config {FAMILY[:8]} with timeout_seconds 120, '
+                                                  'max_tool_calls 40, max_turns 60 and 120 hidden tasks')
+    assert timing.judge_all_at_cap(none) == [
+        f'max_time_minutes 4 is not eligible by the all-at-cap bound: no scored run of config {FAMILY[:8]} with '
+        'timeout_seconds 120, max_tool_calls 40, max_turns 60 and 120 hidden tasks']
+    closed = at_cap([family_reference(), family_reference(ref='r2', max_turns=None)])
+    text = 'all-at-cap route closed: scored entry r2 lacks a key the route compares'
+    assert timing.format_all_at_cap(closed)[-1] == text
+    assert timing.judge_all_at_cap(closed) == [f'max_time_minutes 4 is not eligible by the all-at-cap bound: {text}']
