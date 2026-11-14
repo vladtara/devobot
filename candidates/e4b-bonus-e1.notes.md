@@ -31,3 +31,7 @@ The Prizes page ends with a sentence that submissions must be made by 2026-11-12
 ## Amendment to the push condition (2026-11-14 15:45 UTC, before any run)
 
 The owner agreed that the bonus track comes first. The condition "at least 3.2 quota-hours" came from the plan's estimate for sessions with thinking on. With thinking off a small-model call takes a second or two, and sessions end at their call limit: my estimate is about 20 minutes per arm at concurrency 3 and about 1.5 quota-hours for both arms with the start-up (the entered config averaged 106 s of agent time per task in a rival's screen with thinking on). New condition: the session is pushed with a kernel limit of 1.25 hours (at most 2.5 quota-hours) when the quota left, less what the run in flight still needs, is at least 2.5. If the kernel reaches its limit, the run is read as "too slow for one session", not as a result, and is repeated after the refresh with one arm per session. The third arm (the entered zip) is dropped from this session.
+
+## Note on the date risk (2026-11-14 16:30 UTC)
+
+A web search of today returns, as text of the competition's own page on the bonus prize, "Same submission deadlines apply as the main track prizes", and ties 12 November only to the paper track (a third-party article). I did not open the page itself, so this is a search result, not a reading of the rules. It lowers the risk named above; it does not remove it.
