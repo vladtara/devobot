@@ -91,3 +91,21 @@ This amendment changes how row 6 is read after a result was seen. I say so plain
    - Stop: no adapter is both effective and stable, or the noise does not fall as the strength falls (the noise of `r16a1` is not below that of `r16a4`, and both are above 3 times the floor).
    - `r8a8` alone, unstable at full strength, no longer stops the track; it is reported.
 4. If it is wrong: the cost is the pilot (cap 14 dollars) and whatever is spent up to the check of G3, where an unstable trained adapter is caught before a leaderboard entry.
+
+## Rerun read 2026-11-14 17:16 UTC (`probe3-rerun`, pushed 16:59:51 UTC, complete 17:15 UTC, probe only; figures in `results/adapter/probe-rerun/g0-rerun.json`)
+
+| Adapter | Effect on the five prompts (nat) | Own noise (nat) | Effective | Stable |
+|---|---|---|---|---|
+| `r16a1` (rank 16, alpha 1) | 0.94 to 1.50 | 0, 0, 0, 0, 0.25 | yes, 18 or 19 of 20 first candidates shared | yes, 4 of 5 prompts |
+| `r16a4` (rank 16, alpha 4) | 3.47 to 6.12 | 0.06, 0.13, 0.25, 0.37, 0.31 | yes | no, 2 of 5 |
+| `r8a8` (rank 8, alpha 8) | 9.12 to 14.55 | 0.38, 0.13, 0.19, 0.25, 0.31 | yes | no, 1 of 5 |
+
+**G0: pass by the third amendment.** `r16a1` is effective and stable, and the noise falls with the strength between alpha 4 and alpha 1 (mean 0.23 to 0.05). It does not fall between `r8a8` and `r16a4` (0.25 and 0.23), so the noise is not simply proportional to the strength; my rounding hypothesis explains its size, not its whole shape. Rank 8 at the first run's strength is as noisy as rank 16 was, so rank is not what drives it.
+
+What this fixes for the later phases:
+
+- Band: a trained adapter whose effect on these canary prompts is above 1.5 nat is unproven for stability; G3 (amendment A7) measures its own noise before any entry.
+- Slowdown s. One stream at a time, three rounds of 400 tokens: base 39.59 tokens per second, each adapter 35.0 to 35.15, so decode is 1.13 times slower; prefill 1.02. The entry at three streams in the first session read 0.96, from 6 garbled calls. The scorer runs one session at a time, so s = 1.13 is used: a cap of 4.5 minutes reads as about 3.98, about 16 of the base's 18 dev tasks are kept, and the token budget of a training session is B = (270 - 4.3) x 33.7 / 1.13 = 7,920.
+- KV cache: 37,344 tokens with one adapter, 36,400 with three. Below 48,000, so the paired runs of Phase 4 use concurrency 2 or 1.
+
+Not shown by this gate: a session of the agent that works through an adapter of normal strength (the only adapter sessions ran with the garbling one). The first trained adapter's canary shows that.
