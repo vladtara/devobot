@@ -28,7 +28,7 @@ A teacher passes when all of these hold; the reader exits 0 when one passes and 
 2. Margin: over the tasks that both the teacher and the reference ran, the tasks only the teacher verified minus the tasks only the reference verified is at least 6 (two teachers against one reference; 5 with one teacher). False-pass rate of that margin for one teacher of the reference's strength: 5.5 to 15 percent (amendment A4).
 3. Thought text: at least 90 percent of the calls of verified sessions carry thought text, in the teacher and in the reference.
 4. Yield: the teacher's sessions that pass every filter of G2 (resolved and verified, no network command, the exclusion rule, no thought above 2,048 tokens, generated tokens within B = 7,920 from gate G0, at most 2 per task and 16 per repository), projected to the sound tasks and to 53 dollars (56 less the purchase fee), number at least 400.
-5. If both teachers pass, the one with the larger projected yield is chosen; within 10 percent, the cheaper per kept session.
+5. If both teachers pass, the reader names the one with the larger margin, and on a tie the cheaper per session.
 
 A stop at G1 ends the adapter track for the large model at the dollars spent so far. The 40 sessions of the chosen arm and of the reference are kept either way.
 
