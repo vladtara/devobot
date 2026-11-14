@@ -1,7 +1,9 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -81,6 +83,45 @@ def test_unpack_does_not_extract_the_same_bundle_twice(tmp_path):
     assert dk.unpack_snapshots(ds, tmp_path / 'w', wanted=['a__b-1']) == 1
 
 
+def test_unpack_refuses_a_member_outside_the_manifest(tmp_path):
+    ds = make_fresh(tmp_path / 'ds', {'a__b-1.tgz': b'one', 'zz__y-9.tgz': b'nine'})
+    manifest = json.loads((ds / 'manifest.json').read_text())
+    del manifest['tasks']['zz__y-9']
+    (ds / 'manifest.json').write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match='zz__y-9.tgz'):
+        dk.unpack_snapshots(ds, tmp_path / 'w')
+
+
+def unpack_bundle_in_place(ds):
+    """The dataset as Kaggle leaves it when it unpacks the upload: snapshots.bundle is a directory."""
+    bundle = ds / 'snapshots.bundle'
+    data = bundle.read_bytes()
+    bundle.unlink()
+    bundle.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(bundle, filter='data')
+    return bundle
+
+
+def test_unpack_accepts_a_bundle_unpacked_into_a_directory(tmp_path):
+    ds = make_fresh(tmp_path / 'ds', {'a__b-1.tgz': b'one', 'c__d-2.tgz': b'two'})
+    unpack_bundle_in_place(ds)
+    assert dk.unpack_snapshots(ds, tmp_path / 'w', wanted=['a__b-1']) == 2
+    assert (tmp_path / 'w' / 'snapshots' / 'c__d-2.tgz').read_bytes() == b'two'
+
+
+def test_unpack_checks_every_file_of_a_bundle_directory(tmp_path):
+    ds = make_fresh(tmp_path / 'ds', {'a__b-1.tgz': b'one'})
+    bundle = unpack_bundle_in_place(ds)
+    (bundle / 'a__b-1.tgz').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='a__b-1'):
+        dk.unpack_snapshots(ds, tmp_path / 'w')
+    (bundle / 'a__b-1.tgz').write_bytes(b'one')
+    (bundle / 'README.txt').write_text('stray')
+    with pytest.raises(ValueError, match='README.txt'):
+        dk.unpack_snapshots(ds, tmp_path / 'w2')
+
+
 def test_unpack_refuses_a_changed_snapshot(tmp_path):
     ds = make_fresh(tmp_path / 'ds', {'a__b-1.tgz': b'one'})
     dk.unpack_snapshots(ds, tmp_path / 'w')
@@ -95,6 +136,55 @@ def test_wrapper_refuses_another_class_name():
             return 'x'
     with pytest.raises(RuntimeError, match='SubprocessManager'):
         dk.add_workspace_paths(Renamed())
+
+
+def test_wrapper_refuses_a_subclass_under_another_name():
+    from swegemma.sandbox import SubprocessManager
+
+    class WorkspaceManager(SubprocessManager):
+        pass
+    with pytest.raises(RuntimeError, match='WorkspaceManager'):
+        dk.add_workspace_paths(WorkspaceManager())
+
+
+def test_wrapper_raises_when_the_venv_has_no_site_packages(tmp_path):
+    class SubprocessManager:
+        def __init__(self):
+            self.sandboxes = {'s1': {'workspace': tmp_path / 'ws', 'venv': tmp_path / 'venv'}}
+            self.stopped = []
+
+        def start(self):
+            return 's1'
+
+        def stop(self, sandbox_id):
+            self.stopped.append(sandbox_id)
+    (tmp_path / 'venv' / 'lib' / 'python3.12').mkdir(parents=True)
+    manager = SubprocessManager()
+    dk.add_workspace_paths(manager)
+    with pytest.raises(RuntimeError, match='site-packages'):
+        manager.start()
+    assert manager.stopped == ['s1']
+
+
+def test_workspace_pth_sorts_before_the_host_paths():
+    from swegemma.sandbox import SubprocessManager
+
+    manager = SubprocessManager(timeout_seconds=120)
+    dk.add_workspace_paths(manager)
+    sid = manager.start()
+    try:
+        paths = manager.sandboxes[sid]
+        pkg = paths['workspace'] / 'src' / 'idna'      # idna is installed on the host as well
+        pkg.mkdir(parents=True)
+        (pkg / '__init__.py').write_text('')
+        where = 'python3 -c "import idna; print(idna.__file__)"'
+        assert manager.exec(sid, where).stdout.strip() == str(pkg / '__init__.py')
+        site_dir = next(paths['venv'].glob('lib/python*/site-packages'))
+        (site_dir / dk.WORKSPACE_PTH).rename(site_dir / 'workspace_paths.pth')
+        host_copy = manager.exec(sid, where).stdout.strip()
+        assert host_copy.endswith('idna/__init__.py') and str(paths['workspace']) not in host_copy
+    finally:
+        manager.cleanup_all()
 
 
 def test_sweep_plan_runs_paths_only_where_src_exists():
@@ -134,7 +224,8 @@ def test_sync_rewrites_only_the_carried_blocks_and_check_sees_the_difference(tmp
     eval_py.parent.mkdir(parents=True)
     soundness_py.parent.mkdir(parents=True)
     eval_py.write_text('before\n# >>> devset:shared\nold\n# <<< devset:shared\nafter\n')
-    soundness_py.write_text('no blocks here\n')
+    soundness_py.write_text(
+        '# >>> devset:shared\nold\n# <<< devset:shared\n# >>> devset:sweep\nold\n# <<< devset:sweep\n')
     assert dk.main(['check', '--root', str(tmp_path)]) == 1
     assert dk.main(['sync', '--root', str(tmp_path)]) == 0
     assert dk.main(['check', '--root', str(tmp_path)]) == 0
@@ -143,17 +234,39 @@ def test_sync_rewrites_only_the_carried_blocks_and_check_sees_the_difference(tmp
     assert text.startswith('before\n') and text.endswith('after\n')
     assert dk.block_of(text, 'shared') == dk.block_of(canonical, 'shared')
     assert dk.block_of(text, 'sweep') is None
-    assert soundness_py.read_text() == 'no blocks here\n'
+    for name in ('shared', 'sweep'):
+        assert dk.block_of(soundness_py.read_text(), name) == dk.block_of(canonical, name)
+
+
+def kernel_root(tmp_path, soundness_text):
+    (tmp_path / 'notebooks' / 'eval').mkdir(parents=True)
+    (tmp_path / 'notebooks' / 'soundness').mkdir(parents=True)
+    (tmp_path / 'notebooks' / 'eval' / 'eval.py').write_text('no blocks here\n')
+    (tmp_path / 'notebooks' / 'soundness' / 'soundness.py').write_text(soundness_text)
+    return tmp_path
+
+
+@pytest.mark.parametrize('soundness_text', [
+    '# >>> devset:shared\n# <<< devset:shared\n',
+    '# >>> devset:shared\n# <<< devset:shared\n# >>> devset:sweep\n# <<< devset:sweep\n'
+    '# >>> devset:sweep\n# <<< devset:sweep\n',
+], ids=['sweep-missing', 'sweep-twice'])
+def test_check_and_sync_refuse_a_block_carried_zero_or_two_times(tmp_path, capsys, soundness_text):
+    root = kernel_root(tmp_path, soundness_text)
+    assert dk.main(['check', '--root', str(root)]) == 1
+    assert dk.main(['sync', '--root', str(root)]) == 1
+    assert 'notebooks/soundness/soundness.py: block sweep' in capsys.readouterr().out
+    assert (root / 'notebooks' / 'soundness' / 'soundness.py').read_text() == soundness_text
 
 
 def git(cwd, *args):
     return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
-def make_synthetic_src_task(tmp_path):
-    """A src-layout task whose gold patch makes answer() return 42 and whose test patch asserts it."""
-    repo = tmp_path / 'repo'
-    pkg = repo / 'src' / 'devset_synth_pkg'
+def make_synthetic_task(repo, snapshot, instance_id, package, src_layout):
+    """Write the snapshot of a task whose gold patch makes answer() return 42 and whose test patch asserts it;
+    return its task record with the gold patch."""
+    pkg = (repo / 'src' if src_layout else repo) / package
     pkg.mkdir(parents=True)
     (repo / 'tests').mkdir()
     (pkg / '__init__.py').write_text('def answer():\n    return 41\n')
@@ -165,21 +278,27 @@ def make_synthetic_src_task(tmp_path):
     git(repo, 'commit', '-q', '-m', 'base')
     base = git(repo, 'rev-parse', 'HEAD').strip()
 
-    data = tmp_path / 'data'
-    (data / 'snapshots').mkdir(parents=True)
-    subprocess.run(['tar', '-czf', str(data / 'snapshots' / 'synth__src-1.tgz'), '-C', str(repo), '.'], check=True)
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['tar', '-czf', str(snapshot), '-C', str(repo), '.'], check=True)
 
     (pkg / '__init__.py').write_text('def answer():\n    return 42\n')
     gold = git(repo, 'diff')
     git(repo, 'checkout', '-q', '--', '.')
     (repo / 'tests' / 'test_answer.py').write_text(
-        'from devset_synth_pkg import answer\n\n\ndef test_answer():\n    assert answer() == 42\n')
+        f'from {package} import answer\n\n\ndef test_answer():\n    assert answer() == 42\n')
     git(repo, 'add', '-N', 'tests/test_answer.py')
     test_patch = git(repo, 'diff')
+    return {'instance_id': instance_id, 'repo': 'synth/' + instance_id.split('__')[1].split('-')[0],
+            'base_commit': base, 'problem_statement': 'answer() should return 42', 'patch': gold,
+            'test_patch': test_patch}
 
-    (data / 'tasks.jsonl').write_text(json.dumps({
-        'instance_id': 'synth__src-1', 'repo': 'synth/src', 'base_commit': base,
-        'problem_statement': 'answer() should return 42', 'patch': gold, 'test_patch': test_patch}) + '\n')
+
+def make_synthetic_src_task(tmp_path):
+    """A src-layout task whose gold patch makes answer() return 42 and whose test patch asserts it."""
+    data = tmp_path / 'data'
+    record = make_synthetic_task(tmp_path / 'repo', data / 'snapshots' / 'synth__src-1.tgz', 'synth__src-1',
+                                 'devset_synth_pkg', src_layout=True)
+    (data / 'tasks.jsonl').write_text(json.dumps(record) + '\n')
     return data
 
 
@@ -214,3 +333,251 @@ def test_src_layout_task_is_sound_only_with_workspace_paths(tmp_path):
     finally:
         wrapped.cleanup_all()
         plain.cleanup_all()
+
+
+def make_synthetic_input(tmp_path):
+    """A Kaggle input root with the fresh dataset (a flat and a src-layout task) and its gold dataset."""
+    root = tmp_path / 'input'
+    snaps = tmp_path / 'snaps'
+    tasks = [make_synthetic_task(tmp_path / 'repos' / 'flat', snaps / 'synth__flat-1.tgz', 'synth__flat-1',
+                                 'devset_synth_flat', src_layout=False),
+             make_synthetic_task(tmp_path / 'repos' / 'src', snaps / 'synth__src-1.tgz', 'synth__src-1',
+                                 'devset_synth_pkg', src_layout=True)]
+    fresh = make_fresh(root / 'datasets' / 'own' / 'devobot-fresh',
+                       {p.name: p.read_bytes() for p in sorted(snaps.glob('*.tgz'))})
+    manifest = json.loads((fresh / 'manifest.json').read_text())
+    for task in tasks:
+        manifest['tasks'][task['instance_id']]['has_src_dir'] = task['instance_id'] == 'synth__src-1'
+    (fresh / 'manifest.json').write_text(json.dumps(manifest))
+    (fresh / 'tasks_pr.jsonl').write_text(''.join(json.dumps({**t, 'patch': ''}) + '\n' for t in tasks))
+    gold = root / 'datasets' / 'own' / 'devobot-fresh-gold'
+    gold.mkdir(parents=True)
+    (gold / 'gold.jsonl').write_text(
+        ''.join(json.dumps({'instance_id': t['instance_id'], 'patch': t['patch']}) + '\n' for t in tasks))
+    return root
+
+
+def test_sweep_kernel_on_a_synthetic_fresh_dataset(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    env = {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(root), 'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'),
+           'DEVOBOT_TMP': str(tmp_path / 'tmp')}
+    subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env, check=True,
+                   timeout=600)
+    rows = {(r['arm'], r['instance_id']): r
+            for r in map(json.loads, (tmp_path / 'working' / 'soundness.jsonl').read_text().splitlines())}
+    assert rows[('plain', 'synth__flat-1')]['sound'] is True
+    assert rows[('plain', 'synth__src-1')]['sound'] is False
+    assert rows[('plain', 'synth__src-1')]['missing'] == ['module:devset_synth_pkg']
+    assert rows[('paths', 'synth__src-1')]['sound'] is True
+    assert 0 < rows[('paths', 'synth__src-1')]['gold_seconds'] < 120
+    assert ('paths', 'synth__flat-1') not in rows
+    report = json.loads((tmp_path / 'working' / 'environment.json').read_text())
+    assert report['pytest'] and 'sandbox_probe' in report
+    # Amendments A1 to A3: the gold diff was collected as an agent run collects it, every arm has its probe,
+    # the run records what it read, and the logs of the two arms of a task are kept apart.
+    assert all(r['collected'] is True and r['collect_error'] == '' for r in rows.values())
+    assert set(report['sandbox_probe']) == {'plain', 'paths'}
+    assert report['sandbox_probe']['paths']['pytest_first_line'] == '#!/bin/sh'
+    assert report['git_version'].startswith('git version')
+    manifest = json.loads((root / 'datasets' / 'own' / 'devobot-fresh' / 'manifest.json').read_text())
+    assert report['bundle_sha256'] == manifest['bundle']['sha256']
+    assert report['tasks_sha256'] == hashlib.sha256(
+        (root / 'datasets' / 'own' / 'devobot-fresh' / 'tasks_pr.jsonl').read_bytes()).hexdigest()
+    logs = tmp_path / 'working' / 'logs'
+    assert (logs / 'synth__src-1.plain.gold.log').is_file() and (logs / 'synth__src-1.paths.gold.log').is_file()
+    assert sorted(p.name for p in (tmp_path / 'tmp').iterdir()) == ['fresh']
+
+
+def test_sweep_kernel_refuses_a_fresh_dataset_without_its_gold_dataset(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    (root / 'datasets' / 'own' / 'devobot-fresh-gold' / 'gold.jsonl').unlink()
+    (root / 'datasets' / 'own' / 'devobot-fresh-gold').rmdir()
+    env = {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(root), 'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'),
+           'DEVOBOT_TMP': str(tmp_path / 'tmp')}
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert run.returncode == 1 and 'devobot-fresh-gold' in run.stderr
+    assert not (tmp_path / 'working' / 'soundness.jsonl').exists()
+
+
+def test_sweep_kernel_keeps_the_competition_source_without_a_fresh_dataset(tmp_path):
+    root = tmp_path / 'input'
+    data = root / 'competitions' / 'gemma-4-developer-agent'
+    record = make_synthetic_task(tmp_path / 'repos' / 'flat', data / 'snapshots' / 'synth__flat-1.tgz',
+                                 'synth__flat-1', 'devset_synth_flat', src_layout=False)
+    (data / 'tasks.jsonl').write_text(json.dumps(record) + '\n')
+    env = {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(root), 'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'),
+           'DEVOBOT_TMP': str(tmp_path / 'tmp')}
+    subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env, check=True,
+                   timeout=600)
+    rows = [json.loads(line) for line in (tmp_path / 'working' / 'soundness.jsonl').read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]['arm'] == 'plain' and rows[0]['instance_id'] == 'synth__flat-1' and rows[0]['sound'] is True
+
+
+def test_sweep_kernel_marks_a_snapshot_without_git_as_not_collected(tmp_path):
+    root = tmp_path / 'input'
+    data = root / 'competitions' / 'gemma-4-developer-agent'
+    snapshot = data / 'snapshots' / 'synth__flat-1.tgz'
+    record = make_synthetic_task(tmp_path / 'repos' / 'flat', snapshot, 'synth__flat-1', 'devset_synth_flat',
+                                 src_layout=False)
+    # The dataset's own form, a git archive without .git: gold verification passes there, agent patches are empty.
+    subprocess.run(['tar', '-czf', str(snapshot), '-C', str(tmp_path / 'repos' / 'flat'), '--exclude=./.git', '.'],
+                   check=True)
+    (data / 'tasks.jsonl').write_text(json.dumps(record) + '\n')
+    env = {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(root), 'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'),
+           'DEVOBOT_TMP': str(tmp_path / 'tmp')}
+    subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env, check=True,
+                   timeout=600)
+    [row] = [json.loads(line) for line in (tmp_path / 'working' / 'soundness.jsonl').read_text().splitlines()]
+    assert row['collected'] is False and '_swegemma_baseline' in row['collect_error']
+    assert row['sound'] is False
+
+
+def kernel_env(tmp_path, root):
+    return {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(root), 'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'),
+            'DEVOBOT_TMP': str(tmp_path / 'tmp')}
+
+
+def run_kernel(tmp_path, root):
+    """Run the sweep kernel on an input root; return its stdout and its rows by (arm, id)."""
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')],
+                         env=kernel_env(tmp_path, root), check=True, capture_output=True, text=True, timeout=600)
+    rows = {(r['arm'], r['instance_id']): r
+            for r in map(json.loads, (tmp_path / 'working' / 'soundness.jsonl').read_text().splitlines())}
+    return run.stdout, rows
+
+
+def test_sweep_kernel_takes_a_competition_snapshot_rebuilt_under_other_commit_ids(tmp_path):
+    # The organizers rebuild their snapshots by fast-export, so HEAD never equals the upstream base_commit.
+    root = tmp_path / 'input'
+    data = root / 'competitions' / 'gemma-4-developer-agent'
+    record = make_synthetic_task(tmp_path / 'repos' / 'flat', data / 'snapshots' / 'synth__flat-1.tgz',
+                                 'synth__flat-1', 'devset_synth_flat', src_layout=False)
+    (data / 'tasks.jsonl').write_text(json.dumps({**record, 'base_commit': 'a' * 40}) + '\n')
+    _, rows = run_kernel(tmp_path, root)
+    row = rows[('plain', 'synth__flat-1')]
+    assert row['collected'] is True and row['collect_error'] == '' and row['sound'] is True
+
+
+def make_task_from_files(repo, snapshot, instance_id, base_files, gold_files, test_text):
+    """Write the snapshot of a repository holding base_files; return the task record whose gold patch writes
+    gold_files (new files included) and whose test patch adds tests/test_answer.py."""
+    repo.mkdir(parents=True)
+    for files in (base_files, {'tests/__init__.py': ''}):
+        for name, text in files.items():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text)
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 'agent@eval')
+    git(repo, 'config', 'user.name', 'Agent')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', 'base')
+    base = git(repo, 'rev-parse', 'HEAD').strip()
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['tar', '-czf', str(snapshot), '-C', str(repo), '.'], check=True)
+
+    def patch_of(files):
+        for name, text in files.items():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text)
+        git(repo, 'add', '-N', '.')
+        patch = git(repo, 'diff')
+        git(repo, 'reset', '-q', '--hard')
+        git(repo, 'clean', '-fdq')
+        return patch
+
+    return {'instance_id': instance_id, 'repo': 'synth/' + instance_id.split('__')[1].split('-')[0],
+            'base_commit': base, 'problem_statement': 'answer() should return 42', 'patch': patch_of(gold_files),
+            'test_patch': patch_of({'tests/test_answer.py': test_text})}
+
+
+@pytest.fixture(scope='module')
+def collect_sweep(tmp_path_factory):
+    """One kernel run over three fresh tasks that only the agent's way of collecting a patch tells apart:
+    the gold adds a new file, the gold needs a file in a directory the harness git-excludes, and the snapshot
+    HEAD is not the record's base commit. Returns the rows and the real HEAD of the third."""
+    tmp_path = tmp_path_factory.mktemp('collect')
+    snaps = tmp_path / 'snaps'
+    test_text = 'from {0} import answer\n\n\ndef test_answer():\n    assert answer() == 42\n'
+    new_file = make_task_from_files(
+        tmp_path / 'repos' / 'new', snaps / 'synth__new-1.tgz', 'synth__new-1',
+        {'devset_synth_new/__init__.py': ''},
+        {'devset_synth_new/extra.py': 'def answer():\n    return 42\n'},
+        test_text.format('devset_synth_new.extra'))
+    excluded = make_task_from_files(
+        tmp_path / 'repos' / 'excl', snaps / 'synth__excl-1.tgz', 'synth__excl-1',
+        {'devset_synth_excl/__init__.py': 'def answer():\n    return 41\n'},
+        {'devset_synth_excl/__init__.py': 'from .build.value import VALUE\n\n\ndef answer():\n    return VALUE\n',
+         'devset_synth_excl/build/__init__.py': '', 'devset_synth_excl/build/value.py': 'VALUE = 42\n'},
+        test_text.format('devset_synth_excl'))
+    moved = make_synthetic_task(tmp_path / 'repos' / 'moved', snaps / 'synth__moved-1.tgz', 'synth__moved-1',
+                                'devset_synth_moved', src_layout=False)
+    head = moved['base_commit']
+    tasks = [new_file, excluded, {**moved, 'base_commit': 'a' * 40}]
+    root = tmp_path / 'input'
+    fresh = make_fresh(root / 'datasets' / 'own' / 'devobot-fresh',
+                       {p.name: p.read_bytes() for p in sorted(snaps.glob('*.tgz'))})
+    manifest = json.loads((fresh / 'manifest.json').read_text())
+    for task in tasks:
+        manifest['tasks'][task['instance_id']]['has_src_dir'] = False
+    (fresh / 'manifest.json').write_text(json.dumps(manifest))
+    (fresh / 'tasks_pr.jsonl').write_text(''.join(json.dumps({**t, 'patch': ''}) + '\n' for t in tasks))
+    gold = root / 'datasets' / 'own' / 'devobot-fresh-gold'
+    gold.mkdir(parents=True)
+    (gold / 'gold.jsonl').write_text(
+        ''.join(json.dumps({'instance_id': t['instance_id'], 'patch': t['patch']}) + '\n' for t in tasks))
+    _, rows = run_kernel(tmp_path, root)
+    return rows, head
+
+
+def test_sweep_kernel_collects_a_new_file_of_the_gold(collect_sweep):
+    rows, _ = collect_sweep
+    row = rows[('plain', 'synth__new-1')]
+    assert row['collected'] is True and row['sound'] is True
+
+
+def test_sweep_kernel_verifies_the_collected_diff_not_the_gold_text(collect_sweep):
+    rows, _ = collect_sweep
+    row = rows[('plain', 'synth__excl-1')]
+    assert row['collected'] is True and row['gold_resolved'] is False and row['sound'] is False
+
+
+def test_sweep_kernel_requires_the_base_commit_for_the_fresh_source(collect_sweep):
+    rows, head = collect_sweep
+    row = rows[('plain', 'synth__moved-1')]
+    assert row['collected'] is False and head in row['collect_error'] and row['sound'] is False
+
+
+def test_sweep_kernel_runs_no_verification_for_an_uncollected_pair(collect_sweep):
+    rows, _ = collect_sweep
+    row = rows[('plain', 'synth__moved-1')]
+    assert row['collect_error'] and row['gold_resolved'] is False and row['sound'] is False
+    assert row['gold_exit'] is None and row['base_exit'] is None
+    assert row['gold_seconds'] == 0 and row['missing'] == [] and row['gold_tail'] == ''
+
+
+def test_sweep_kernel_is_never_sound_without_a_collected_diff(collect_sweep):
+    rows, _ = collect_sweep
+    assert any(r['collected'] is False for r in rows.values())
+    assert all(r['sound'] is False for r in rows.values() if r['collected'] is False)
+
+
+def test_sweep_kernel_finds_the_fresh_datasets_mounted_at_the_input_root(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    for name in ('devobot-fresh', 'devobot-fresh-gold'):
+        (root / 'datasets' / 'own' / name).rename(root / name)
+    stdout, rows = run_kernel(tmp_path, root)
+    assert rows[('paths', 'synth__src-1')]['sound'] is True
+    report = json.loads((tmp_path / 'working' / 'environment.json').read_text())
+    assert report['fresh_dir'] == str(root / 'devobot-fresh')
+    assert report['gold_file'] == str(root / 'devobot-fresh-gold' / 'gold.jsonl')
+    assert f'source fresh-pr from {root / "devobot-fresh"}' in stdout
+
+
+def test_soundness_kernel_carries_both_blocks():
+    text = (ROOT / 'notebooks' / 'soundness' / 'soundness.py').read_text()
+    assert dk.block_of(text, 'shared') and dk.block_of(text, 'sweep')
+    lines = [line.rstrip() for line in text.splitlines()]
+    for name in ('shared', 'sweep'):
+        assert lines.count(f'# >>> devset:{name}') == 1 and lines.count(f'# <<< devset:{name}') == 1
