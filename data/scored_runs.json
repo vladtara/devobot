@@ -38,5 +38,25 @@
     "public_resolved": 9,
     "public_tasks": 58,
     "note": "The interval is an upper bound on the run: it includes any wait in the queue. sent_utc is the watcher log's submit line (results/submissions/watch-v3-cap40.log: \"2026-11-13T00:03:38Z submitted\"). scored_by_utc is the first poll line that shows the score (results/submissions/poll-2026-11-13.log: \"2026-11-13T10:26:35Z ... SubmissionStatus.COMPLETE,0.15\"); the last PENDING poll line before it is \"2026-11-13T10:21:34Z ... SubmissionStatus.PENDING\". dev_mean_task_s is the mean task time of the dev run at this cap by tools/timing.py (project, cap 4.0). public_resolved 9 is read from the displayed 0.15, which is 9 of 58 cut to two decimals. timeout_seconds, max_tool_calls and max_turns are those of eval_config.yaml in the zip that was sent (results/candidates/31b-v3-cap40/submission.zip)."
+  },
+  {
+    "ref": "58324823",
+    "config": "v3-k40-cap44 (candidates/v3-k40-cap44/), 40 calls, 4.4 min cap",
+    "config_sha256": "622b7d3cbb423c8a22944c0e2e11407456a337b6d8abeacf41aa4a7da47becbf",
+    "sent_utc": "2026-11-14T00:03:37Z",
+    "scored_by_utc": "2026-11-14T11:11:49Z",
+    "dev_mean_task_s": 230.32,
+    "dev_run": "31b-v3-dev40",
+    "dev_timing_meta": "results/kaggle/31b-v3-dev40/output/timing_meta.json",
+    "dev_timing_sha256": "dd91fa7246a5e37d3aa2c180ca9cbe6ed7abda7a52c13d65066c7d15a60d2543",
+    "cap_minutes": 4.4,
+    "timeout_seconds": 120,
+    "max_tool_calls": 40,
+    "max_turns": 60,
+    "startup_s": 467.8,
+    "hidden_tasks": 120,
+    "public_resolved": 6,
+    "public_tasks": 58,
+    "note": "The interval is an upper bound on the run: it includes any wait in the queue. sent_utc is the watcher log's submit line (results/submissions/watch-v3-k40-cap44.log: \"2026-11-14T00:03:37Z submitted\"). scored_by_utc is the first poll line that shows the score (results/submissions/poll-2026-11-14.log: \"2026-11-14T11:11:49Z ... SubmissionStatus.COMPLETE,0.10\"); the last PENDING poll line before it is \"2026-11-14T11:06:48Z ... SubmissionStatus.PENDING\". dev_mean_task_s is the mean task time of the dev run at this cap by tools/timing.py (project, cap 4.4: 230.3225). public_resolved 6 is read from the displayed 0.10, which is 6 of 58 cut to two decimals. cap_minutes, timeout_seconds, max_tool_calls and max_turns are read from eval_config.yaml in the zip that was sent (results/candidates/31b-v3-k40-cap44/submission.zip, sha256 4b4fd4f7). Not yet checked by a second reader."
   }
 ]
