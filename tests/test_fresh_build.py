@@ -250,6 +250,11 @@ def add_commit(path):
     return fb.git('rev-parse', 'HEAD', cwd=path).decode().strip()
 
 
+def install_config(task_id):
+    return {'base_image_name': 'python_base_310', 'install': ['pip install -q -e .', f'pip install -q {task_id[:1]}lib'],
+            'test_cmd': 'pytest'}
+
+
 def make_pool(root, repos):
     """Origins under root/origins, a pool list with its exclusion report and pinned upstream parquet files.
 
@@ -259,8 +264,8 @@ def make_pool(root, repos):
     upstream, versioned = root / 'upstream', root / 'versioned'
     upstream.mkdir()
     versioned.mkdir()
-    up = [{**{k: r[k] for k in fb.UPSTREAM_COLUMNS if k != 'pr_description'}, 'pr_description': 'T\nbody'}
-          for r in rows]
+    up = [{**{k: r[k] for k in fb.UPSTREAM_COLUMNS if k != 'pr_description'}, 'pr_description': 'T\nbody',
+           'install_config': install_config(r['instance_id'])} for r in rows]
     pq.write_table(pa.Table.from_pylist(up), upstream / 'train.parquet')
     pq.write_table(pa.Table.from_pylist(up).slice(0, 0), upstream / 'test.parquet')
     (versioned / 'pool.jsonl').write_text(''.join(
@@ -391,3 +396,25 @@ def test_a_second_subset_run_writes_identical_files(tmp_path, monkeypatch):
     first = written(tmp_path)
     assert run_all(argv) == 0
     assert written(tmp_path) == first
+
+
+def test_subset_writes_the_install_lines_of_the_kept_tasks_and_hashes_them(tmp_path, monkeypatch):
+    argv = built_pool(tmp_path, monkeypatch)
+    pool_files = {n: (tmp_path / 'out' / n).read_bytes() for n in ('tasks_pr.jsonl', 'gold.jsonl')}
+    assert run_all(argv) == 0
+    rows = [json.loads(line) for line in (tmp_path / 'out' / 'install.jsonl').read_text().splitlines()]
+    assert rows == [{'instance_id': i, 'install': install_config(i)['install'], 'base_image_name': 'python_base_310'}
+                    for i in ('a__small-1', 'a__mid-1')]
+    manifest = json.loads((tmp_path / 'out' / 'manifest.json').read_text())
+    assert manifest['files']['install.jsonl'] == {'sha256': fb.sha256_file(tmp_path / 'out' / 'install.jsonl')}
+    assert list(manifest['files']) == ['tasks_pr.jsonl', 'tasks_issue.jsonl', 'install.jsonl']
+    assert 'install.jsonl' in (tmp_path / 'out' / 'NOTICE.md').read_text()
+    for name, data in pool_files.items():
+        kept = [l for l in data.decode().splitlines(keepends=True) if 'a__big-1' not in l]
+        assert (tmp_path / 'out' / name).read_text() == ''.join(kept)
+
+
+def test_pool_build_writes_the_install_lines_too(tmp_path, monkeypatch):
+    built_pool(tmp_path, monkeypatch)
+    rows = [json.loads(line) for line in (tmp_path / 'out' / 'install.jsonl').read_text().splitlines()]
+    assert [r['instance_id'] for r in rows] == ['a__small-1', 'a__big-1', 'a__mid-1']

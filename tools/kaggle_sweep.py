@@ -19,6 +19,12 @@ refused until `create` or `version` has listed both datasets and found the bundl
 `--set train`, before or after the subcommand, does the same for the training pool of tools/fresh_build.py
 pool: datasets devobot-train and devobot-train-gold, data folder ~/data/train, versioned folder data/train.
 `--set fresh` is the default.
+
+`run --arms deps` (train set only) sweeps the third arm: each task whose install lines pass the allow-list of
+tools/devset_kernel.py gets them installed into a venv of its own, in a kernel with internet on; the arms plain and
+paths keep internet off, so deps is never swept with them, and summarize refuses their rows from a sweep whose
+environment.json records internet on or arm deps. `--tasks FILE` limits a sweep to the ids in FILE, for a trial. summarize writes
+sound_deps.txt (sound in arm deps in every label that swept it, at least two) beside sound_plain.txt.
 """
 
 from __future__ import annotations
@@ -49,6 +55,12 @@ LISTED = {FRESH: 'snapshots.bundle', GOLD: 'gold.jsonl'}
 SETS = {'fresh': ('devobot-fresh', 'devobot-fresh-gold', 'fresh'),
         'train': ('devobot-train', 'devobot-train-gold', 'train')}
 LISTING_MARKER = 'listing.checked'
+INSTALL_FILE = 'install.jsonl'
+ARMS = ('plain', 'paths', 'deps')
+DEFAULT_ARMS = ('plain', 'paths')
+# The line of the sweep kernel that run rewrites with the options of a sweep.
+OPTIONS_LINE = "SWEEP_OPTIONS = '{}'\n"
+DEPS_MIN_LABELS = 2
 POLL_SECONDS = 20
 READY_TIMEOUT = 1800
 
@@ -75,7 +87,9 @@ def check_label(label: str) -> str:
 
 
 def upload_files(manifest: dict) -> dict[str, list[str]]:
-    return {FRESH: [manifest['bundle']['file'], 'manifest.json', *TASK_FILES, 'NOTICE.md'], GOLD: ['gold.jsonl']}
+    extra = [INSTALL_FILE] if INSTALL_FILE in manifest.get('files', {}) else []
+    return {FRESH: [manifest['bundle']['file'], 'manifest.json', *TASK_FILES, *extra, 'NOTICE.md'],
+            GOLD: ['gold.jsonl']}
 
 
 def check_staging_input(data: Path, manifest: dict) -> None:
@@ -90,7 +104,7 @@ def check_staging_input(data: Path, manifest: dict) -> None:
                 raise SystemExit(f'{name} line {number}: task {record.get("instance_id")} carries a non-empty patch; '
                                  'gold belongs in gold.jsonl only; nothing staged')
     expected = {manifest['bundle']['file']: manifest['bundle']['sha256'],
-                **{n: manifest['files'][n]['sha256'] for n in TASK_FILES}}
+                **{n: manifest['files'][n]['sha256'] for n in (*TASK_FILES, INSTALL_FILE) if n in manifest['files']}}
     for name, want in expected.items():
         got = dk.file_sha256(data / name)
         if got != want:
@@ -135,20 +149,40 @@ def sound_pairs(rows: list[dict]) -> set[tuple[str, str]]:
     return {key for key, sound in verdicts.items() if sound}
 
 
+def swept_arms(rows_by_label: dict[str, list[dict]]) -> dict[str, list[str]]:
+    """The labels that swept each arm, in the order given; a deps-only sweep leaves the other arms to earlier ones."""
+    return {arm: [label for label, rows in rows_by_label.items() if any(r.get('arm') == arm for r in rows)]
+            for arm in ARMS}
+
+
 def sound_lists(rows_by_label: dict[str, list[dict]], manifest: dict) -> dict[str, list[str]]:
+    """Per arm the tasks sound in every label that swept it; deps only when at least two labels swept it."""
     if not rows_by_label:
         raise ValueError('no sweep labels to read')
-    sets = [sound_pairs(rows) for rows in rows_by_label.values()]
+    sets = {label: sound_pairs(rows) for label, rows in rows_by_label.items()}
+    labels = swept_arms(rows_by_label)
     tasks = manifest['tasks']
 
     def everywhere(arm: str, task_id: str) -> bool:
-        return all((arm, task_id) in s for s in sets)
+        return bool(labels[arm]) and all((arm, task_id) in sets[label] for label in labels[arm])
 
     plain = [i for i in sorted(tasks) if everywhere('plain', i)]
     paths = {i for i in tasks if tasks[i].get('has_src_dir') and everywhere('paths', i)}
     # Without a src directory the paths arm adds nothing, so those tasks take their plain verdict.
     paths |= {i for i in plain if not tasks[i].get('has_src_dir')}
-    return {'plain': plain, 'paths': sorted(paths)}
+    lists = {'plain': plain, 'paths': sorted(paths)}
+    if len(labels['deps']) >= DEPS_MIN_LABELS:
+        lists['deps'] = [i for i in sorted(tasks) if everywhere('deps', i)]
+    return lists
+
+
+def installable_ids() -> set[str]:
+    """The tasks with an install plan, from install.jsonl of the data folder; empty when it is not there."""
+    path = DATA_DIR / INSTALL_FILE
+    if not path.is_file():
+        return set()
+    return {row['instance_id'] for row in map(json.loads, path.read_text().splitlines())
+            if dk.task_plan(row)[0] is not None}
 
 
 def dataset_status(name: str) -> tuple[bool, str]:
@@ -243,16 +277,32 @@ def cmd_version(args: argparse.Namespace) -> None:
     check_listing()
 
 
-def prepare_kernel(dest: Path, name: str) -> Path:
+def with_options(text: str, options: dict) -> str:
+    """The kernel text with the run options in its SWEEP_OPTIONS line."""
+    if text.count(OPTIONS_LINE) != 1:
+        raise SystemExit(f'{SOUNDNESS_DIR / "soundness.py"} must hold the line {OPTIONS_LINE.strip()!r} once')
+    return text.replace(OPTIONS_LINE, f'SWEEP_OPTIONS = {json.dumps(options)!r}\n')
+
+
+def prepare_kernel(dest: Path, name: str, options: dict | None = None) -> Path:
+    """The kernel folder of a sweep; options None pushes the kernel as it is, which sweeps plain and paths."""
     base = json.loads((SOUNDNESS_DIR / 'kernel-metadata.json').read_text())
     meta = sweep_kernel_metadata(base, ke.OWNER, name, [slug(FRESH), slug(GOLD)])
-    # The sweep runs third-party tests, which must never see the network, and it must never use GPU quota.
+    # Third-party tests must never see the network, and a sweep must never use GPU quota.
     if meta.get('enable_gpu') != 'false' or meta.get('enable_internet') != 'false':
         raise SystemExit(f'{SOUNDNESS_DIR / "kernel-metadata.json"} must set enable_gpu and enable_internet to "false"')
+    # Arm deps installs from the package index; its kernel is the one sweep with internet on (amendment A13).
+    internet = 'deps' in (options or {}).get('arms', ())
+    if internet:
+        meta['enable_internet'] = 'true'
+    text = (SOUNDNESS_DIR / 'soundness.py').read_text()
+    if options is not None:
+        # The kernel copies the options into environment.json, so the sweep's rows carry the setting.
+        text = with_options(text, {**options, 'internet': internet})
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    shutil.copyfile(SOUNDNESS_DIR / 'soundness.py', dest / 'soundness.py')
+    (dest / 'soundness.py').write_text(text)
     (dest / 'kernel-metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
     return dest
 
@@ -266,9 +316,45 @@ def check_staged_manifest() -> None:
                          'stage and version again; nothing pushed')
 
 
+def run_options(args: argparse.Namespace) -> dict | None:
+    """The options a sweep kernel gets from run, or None for a default sweep; refuses an arm or id it cannot run."""
+    given = {k: getattr(args, k, None) for k in ('arms', 'tasks', 'install_concurrency')}
+    if not any(v is not None for v in given.values()):
+        return None
+    arms = [a for a in (given['arms'] or '').split(',') if a]
+    arms = arms or list(DEFAULT_ARMS)
+    unknown = [a for a in arms if a not in ARMS]
+    if unknown or len(set(arms)) != len(arms):
+        raise SystemExit(f'--arms {given["arms"]}: name each of {", ".join(ARMS)} at most once')
+    options: dict = {'arms': arms}
+    # Internet is per kernel: plain and paths rows from a deps kernel would read as sound without it.
+    if 'deps' in arms and len(arms) > 1:
+        raise SystemExit(f'--arms {given["arms"]}: arm deps runs alone, since its kernel has internet on and arms '
+                         'plain and paths must not')
+    if 'deps' in arms and FRESH != SETS['train'][0]:
+        raise SystemExit('arm deps sweeps the training set only; add --set train')
+    versioned = json.loads((VERSIONED_DIR / 'manifest.json').read_text())
+    if 'deps' in arms and INSTALL_FILE not in versioned.get('files', {}):
+        raise SystemExit(f'arm deps needs {INSTALL_FILE} in {VERSIONED_DIR / "manifest.json"}: the train set built '
+                         'by tools/fresh_build.py subset, staged and versioned; nothing pushed')
+    if given['tasks'] is not None:
+        ids = ke.read_task_ids(given['tasks'])
+        outside = [i for i in ids if i not in versioned['tasks']]
+        if not ids or outside or len(set(ids)) != len(ids):
+            raise SystemExit(f'{given["tasks"]}: expected distinct ids of {VERSIONED_DIR / "manifest.json"}'
+                             + (f'; not in it: {", ".join(outside)}' if outside else ''))
+        options['task_ids'] = ids
+    if given['install_concurrency'] is not None:
+        if given['install_concurrency'] < 1:
+            raise SystemExit('--install-concurrency must be at least 1')
+        options['install_concurrency'] = given['install_concurrency']
+    return options
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     label = check_label(args.label)
     name = ke.validate_kernel_name(args.kernel)
+    options = run_options(args)
     check_staged_manifest()
     marker = UPLOAD_DIR / LISTING_MARKER
     if not marker.is_file() or marker.read_text().strip() != staged_bundle_sha():
@@ -281,7 +367,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if (run_dir / 'output').exists():
         raise SystemExit(f'{label} already has output/; choose a new label')
     ke.check_kernel_free(slug(name))
-    kernel_dir = prepare_kernel(run_dir / 'kernel', name)
+    kernel_dir = prepare_kernel(run_dir / 'kernel', name, options)
     (run_dir / 'kernel.txt').unlink(missing_ok=True)
     ke.kaggle('kernels', 'push', '-p', str(kernel_dir))
     (run_dir / 'kernel.txt').write_text(name)
@@ -358,27 +444,52 @@ def same_sweep_problems(labels: list[str]) -> list[str]:
     return problems
 
 
+def internet_problems(outputs: dict[str, tuple[list[dict], dict]]) -> list[str]:
+    """Rows of arm plain or paths from a sweep whose kernel had internet on, which only arm deps may have."""
+    problems = []
+    for label, (rows, env) in outputs.items():
+        options = env.get('options') or {}
+        if env.get('internet') or options.get('internet') or 'deps' in (options.get('arms') or ()):
+            arms = [arm for arm in ('plain', 'paths') if any(r.get('arm') == arm for r in rows)]
+            if arms:
+                problems.append(f'{label}: rows of arm {", ".join(arms)} come from a sweep with internet on; only '
+                                'arm deps may have it')
+    return problems
+
+
 def tasks_word(count: int) -> str:
     return f'{count} task' + ('' if count == 1 else 's')
 
 
 def print_summary(rows_by_label: dict[str, list[dict]], lists: dict[str, list[str]], manifest: dict) -> None:
-    planned = set(dk.sweep_plan(list(manifest['tasks']), manifest))
+    installable = installable_ids()
     for label, rows in rows_by_label.items():
+        arms = {r.get('arm') for r in rows}
+        planned = set(dk.sweep_plan(list(manifest['tasks']), manifest, arms, installable))
         got = {(r.get('arm'), r.get('instance_id')) for r in rows}
         print(f'{label}: rows for {len(got & planned)} of {len(planned)} planned pairs')
+        failed = sum(1 for r in rows if r.get('arm') == 'deps' and r.get('install_error'))
+        if 'deps' in arms:
+            print(f'{label}: {failed} of {sum(r.get("arm") == "deps" for r in rows)} installs failed')
     sound = {arm: set(ids) for arm, ids in lists.items()}
-    per_repo: dict[str, list[int]] = {}
+    shown = [arm for arm in ARMS if arm in sound]
+    per_repo: dict[str, dict[str, int]] = {}
     for task_id, task in manifest['tasks'].items():
-        counts = per_repo.setdefault(task['repo'], [0, 0, 0])
-        counts[0] += task_id in sound['plain']
-        counts[1] += task_id in sound['paths']
-        counts[2] += 1
+        counts = per_repo.setdefault(task['repo'], dict.fromkeys([*shown, 'total'], 0))
+        for arm in shown:
+            counts[arm] += task_id in sound[arm]
+        counts['total'] += 1
     print('sound per repository (paths: src tasks by the paths arm, the others by plain)')
-    for repo, (plain, paths, total) in sorted(per_repo.items()):
-        print(f'  {repo}: plain {plain}/{total}, paths {paths}/{total}')
+    for repo, counts in sorted(per_repo.items()):
+        print(f'  {repo}: ' + ', '.join(f'{arm} {counts[arm]}/{counts["total"]}' for arm in shown))
     total = len(manifest['tasks'])
-    print(f'  total: plain {len(lists["plain"])}/{total}, paths {len(lists["paths"])}/{total}')
+    print('  total: ' + ', '.join(f'{arm} {len(lists[arm])}/{total}' for arm in shown))
+    labels = swept_arms(rows_by_label)
+    if labels['deps'] and 'deps' not in lists:
+        print(f'arm deps: swept by {len(labels["deps"])} label, sound_deps.txt needs {DEPS_MIN_LABELS}; not written')
+    elif 'deps' in lists:
+        print(f'arm deps: {len(lists["deps"])} sound of {len(installable)} with an install plan, over labels '
+              f'{", ".join(labels["deps"])}; sound in deps or plain: {len(set(lists["deps"]) | sound["plain"])}')
     missing: dict[str, set[str]] = {}
     for rows in rows_by_label.values():
         for r in rows:
@@ -397,9 +508,14 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     outputs = {label: read_output(label) for label in labels}
     problems = same_sweep_problems(labels)
     problems += hash_problems({label: env for label, (_, env) in outputs.items()}, manifest)
+    rows_by_label = {label: rows for label, (rows, _) in outputs.items()}
+    problems += internet_problems({label: (rows, env) for label, (rows, env) in outputs.items()})
+    if not swept_arms(rows_by_label)['plain']:
+        # The files are rewritten from the labels given, so a deps-only call would empty the plain lists.
+        problems.append('no label swept arm plain; name the plain sweeps too, since summarize rewrites '
+                        'soundness.jsonl and sound_plain.txt from the labels given')
     if problems:
         raise SystemExit('\n'.join([*problems, 'nothing written']))
-    rows_by_label = {label: rows for label, (rows, _) in outputs.items()}
     lists = sound_lists(rows_by_label, manifest)
     (VERSIONED_DIR / 'soundness.jsonl').write_text(''.join(
         json.dumps({**r, 'label': label}) + '\n' for label, rows in rows_by_label.items() for r in rows))
@@ -432,6 +548,11 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument('--label', required=True)
     r.add_argument('--kernel', required=True,
                    help='kernel name, one per label: summarize refuses two labels swept by one kernel')
+    r.add_argument('--arms', default=None,
+                   help='comma list of plain, paths, deps (default plain,paths); deps runs alone, needs --set train '
+                        'and turns the kernel\'s internet on')
+    r.add_argument('--tasks', default=None, help='file with the ids to sweep, one per line (default all)')
+    r.add_argument('--install-concurrency', type=int, default=None, help='installs at a time in arm deps (default 4)')
     r.set_defaults(fn=cmd_run)
     st = sub.add_parser('status', parents=[common])
     st.add_argument('--label', required=True)

@@ -450,3 +450,79 @@ def test_g1_scale_budget_is_56_dollars_less_the_purchase_fee(capsys):
         ag.main(['g1', '--help'])
     help_text = ' '.join(capsys.readouterr().out.split())
     assert 'default 53' in help_text and '5.5 percent purchase fee' in help_text
+
+
+def install_failed(arm: dict, tasks) -> dict:
+    """The arm of a pilot whose install failed for these tasks: their sessions are install skips, not runs."""
+    failed = [f't{i}' for i in tasks]
+    return {**arm, 'ran_tasks': [t for t in arm['ran_tasks'] if t not in failed], 'install_skipped': len(failed),
+            'install_failed_tasks': failed}
+
+
+def test_g1_coverage_line_shows_the_sessions_skipped_for_a_failed_install(tmp_path, capsys):
+    path = g1_summary(tmp_path / 'summary.json', {'gemma': install_failed(g1_arm(range(12)), [39]),
+                                                  'strong': g1_arm(range(4, 22))})
+    with pytest.raises(SystemExit):
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert 'calls priced by fallback; 1 sessions skipped for a failed install (1 tasks)' in out
+    # A summary written before the install step reads as none skipped for it.
+    assert 'calls priced by fallback; 0 sessions skipped for a failed install (0 tasks)' in out
+
+
+def test_g1_reads_a_pilot_whose_install_failed_for_some_tasks(tmp_path, capsys):
+    # The install is per task and shared by the arms, so both arms lose the same five of the 40 tasks.
+    arms = {'gemma': install_failed(g1_arm(range(12)), range(35, 40)),
+            'strong': install_failed(g1_arm(range(4, 22)), range(35, 40))}
+    path = g1_summary(tmp_path / 'summary.json', arms)
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 0 and 'no G1 reading' not in out
+    assert 'gemma: asked 40, ran 35, skipped 0' in out and '5 sessions skipped for a failed install (5 tasks)' in out
+
+
+def test_g1_leaves_the_tasks_of_a_failed_install_out_of_the_pairing():
+    # A task in the failed list is left out even where an arm's rows name it.
+    arms = {'gemma': {**g1_arm(range(12)), 'install_failed_tasks': ['t0', 't1']},
+            'strong': {**g1_arm(range(4, 22)), 'install_failed_tasks': ['t0', 't1']}}
+    row = ag.g1_rows(arms, 'gemma', scale_budget=56, sound_tasks=690)[0]
+    assert row['paired'] == 38 and (row['b'], row['c']) == (10, 2)
+
+
+def test_g1_still_refuses_a_budget_skip_beside_a_failed_install(tmp_path, capsys):
+    arms = {'gemma': install_failed(g1_arm(range(12), skipped=1), range(35, 40)),
+            'strong': install_failed(g1_arm(range(4, 22)), range(35, 40))}
+    path = g1_summary(tmp_path / 'summary.json', arms)
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and 'gemma has 1 skipped sessions' in out
+
+
+def test_g1_still_refuses_an_arm_that_ran_under_90_percent_of_the_tasks_whose_install_worked(tmp_path, capsys):
+    arms = {'gemma': install_failed(g1_arm(range(12), ran=range(31)), range(35, 40)),
+            'strong': install_failed(g1_arm(range(4, 22)), range(35, 40))}
+    path = g1_summary(tmp_path / 'summary.json', arms)
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and 'gemma ran 31 of 35 tasks whose install worked, below 90%' in out
+
+
+@pytest.mark.parametrize('failed, code', [(range(40), 1), (range(29, 40), 1), (range(30, 40), 0)],
+                         ids=['all failed', '29 of 40', '30 of 40'])
+def test_g1_gives_no_reading_when_the_install_worked_for_under_75_percent_of_the_tasks(tmp_path, capsys, failed,
+                                                                                         code):
+    # The margins of the rule were set for 40 tasks; 30 is the floor at which they still mean something.
+    arms = {'gemma': install_failed(g1_arm(range(12)), failed), 'strong': install_failed(g1_arm(range(4, 22)), failed)}
+    path = g1_summary(tmp_path / 'summary.json', arms)
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g1', str(path), '--ref', 'gemma', '--sound-tasks', '690'])
+    out = capsys.readouterr().out
+    assert stop.value.code == code
+    worked = 40 - len(failed)
+    if code:
+        assert 'G1:' not in out and f'the install worked for {worked} of 40 tasks asked, below 75%' in out
+    else:
+        assert 'no G1 reading' not in out and 'G1: strong' in out

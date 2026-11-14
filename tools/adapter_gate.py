@@ -20,9 +20,11 @@ thought text in at least 90 percent of the calls of its verified sessions, and i
 of A1, projected to the sound pool and the scale budget, number at least 400. The reference must return thought
 text as often, or no teacher is read. --sound-list also holds the projection to 16 sessions per repository, with
 the repositories of data/train/pool.jsonl.
-No reading is given, and the exit code is 1, when the summary lacks its token budget B, when an arm ran fewer than
-90 percent of the tasks asked or has a session the budget guard skipped, or when more than 10 percent of an arm's
-calls were priced by fallback. Otherwise exit code 0 when a teacher passes, 3 when none does.
+No reading is given, and the exit code is 1, when the summary lacks its token budget B, when the install worked for
+fewer than 75 percent of the tasks asked, when an arm ran fewer than 90 percent of the tasks asked or has a session
+the budget guard skipped, or when more than 10 percent of an arm's calls were priced by fallback. Otherwise exit
+code 0 when a teacher passes, 3 when none does. A task whose install failed (sweep arm deps) ran in no arm: it is
+left out of the pairing and of the tasks asked and ran.
 """
 
 from __future__ import annotations
@@ -62,6 +64,8 @@ YIELD_MIN = 400
 # The 56 dollars of Phase 2 less the router's 5.5 percent fee on credit purchases, which A4 counts in the total.
 SCALE_BUDGET = 53.0
 RAN_MIN = 0.90
+# The margins were set for 40 tasks; 30 of 40 is the floor at which they still mean something.
+INSTALLED_MIN = 0.75
 FALLBACK_MAX = 0.10
 SCALE_SAMPLES = 2
 REPO_CAP = 16
@@ -308,8 +312,9 @@ def g1_rows(arms: dict, ref: str, scale_budget: float, sound_tasks: int, samples
     for name, arm in arms.items():
         if name == ref:
             continue
-        # Paired over the tasks both arms ran, so a task one arm never ran is no gain for the other.
-        paired = set(arm['ran_tasks']) & set(reference['ran_tasks'])
+        # Paired over the tasks both arms ran, so a task one arm never ran is no gain for the other; a task whose
+        # install failed ran in no arm.
+        paired = (set(arm['ran_tasks']) & set(reference['ran_tasks'])) - install_failed(arms)
         mine, theirs = set(arm['verified']) & paired, set(reference['verified']) & paired
         b, c = len(mine - theirs), len(theirs - mine)
         share = arm.get('reasoning_share') or 0.0
@@ -355,15 +360,27 @@ def sound_repositories(sound_list: Path, pool: Path) -> dict[str, int]:
     return counts
 
 
+def install_failed(arms: dict) -> set[str]:
+    """The tasks whose install failed in sweep arm deps; the install is per task and shared by the arms."""
+    return {t for arm in arms.values() for t in arm.get('install_failed_tasks') or ()}
+
+
 def g1_problems(summary: dict) -> list[str]:
-    """Why a summary gives no G1 reading: no token budget, an arm that ran too few tasks or skipped sessions, an
-    arm whose dollars rest on fallback prices."""
+    """Why a summary gives no G1 reading: no token budget, an install that worked for under 75 percent of the
+    tasks asked, an arm that ran too few of the tasks whose install worked or has sessions the budget guard skipped,
+    an arm whose dollars rest on fallback prices."""
     problems = [] if summary.get('token_budget') is not None else [
         'the summary has no token budget B; rerun kaggle_teacher.py summarize --token-budget B']
+    failed = install_failed(summary['arms'])
+    asked = max((arm['tasks_asked'] for arm in summary['arms'].values()), default=0)
+    if failed and asked - len(failed) < INSTALLED_MIN * asked:
+        problems.append(f'the install worked for {asked - len(failed)} of {asked} tasks asked, below '
+                        f'{INSTALLED_MIN:.0%}')
     for name, arm in summary['arms'].items():
-        asked, ran = arm['tasks_asked'], len(arm['ran_tasks'])
+        asked, ran = arm['tasks_asked'] - len(failed), len(set(arm['ran_tasks']) - failed)
         if ran < RAN_MIN * asked:
-            problems.append(f'{name} ran {ran} of {asked} tasks, below {RAN_MIN:.0%}')
+            problems.append(f'{name} ran {ran} of {asked} tasks{" whose install worked" if failed else ""}, below '
+                            f'{RAN_MIN:.0%}')
         if arm['skipped_sessions']:
             problems.append(f'{name} has {arm["skipped_sessions"]} skipped sessions')
         if arm['cost_fallback_calls'] > FALLBACK_MAX * arm['calls']:
@@ -382,7 +399,8 @@ def cmd_g1(args: argparse.Namespace) -> int:
             print(f'{name}: asked {arm["tasks_asked"]}, ran {len(arm["ran_tasks"])}, skipped '
                   f'{arm["skipped_sessions"]}, failed {arm["failed_sessions"]}, transient model errors '
                   f'{arm["transient_model_errors"]}; {arm["cost_fallback_calls"]} of {arm["calls"]} calls priced by '
-                  f'fallback')
+                  f'fallback; {arm.get("install_skipped", 0)} sessions skipped for a failed install '
+                  f'({len(arm.get("install_failed_tasks") or ())} tasks)')
         problems = g1_problems(summary)
         if problems:
             print('no G1 reading: ' + '; '.join(problems))

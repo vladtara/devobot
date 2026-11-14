@@ -11,7 +11,8 @@ apart, and checks first that the task rows equal the pinned upstream parquet fil
 `pool` does the same for the training pool of tools/train_exclude.py, which has no third-party manifest: it
 fetches each base commit from the repository the pool names, refuses any other commit, records the tree it got
 and takes every row from the upstream parquet files that the exclusion report pins. A task whose fetch fails
-is listed under `skipped` in the manifest and left out of every other file.
+is listed under `skipped` in the manifest and left out of every other file. Beside the task files it writes
+install.jsonl (per task the upstream install lines and base image name), which the manifest hashes.
 
 `subset` cuts a built pool down to the tasks whose snapshot is at most `--max-bytes`, from the files on disk and
 without network. It keeps the manifest of the full build in `--full`, records the left-out ids with their size and
@@ -59,6 +60,8 @@ TASK_FIELDS = ('instance_id', 'repo', 'base_commit', 'patch', 'test_patch', 'pro
 COMPARED_FIELDS = ('base_commit', 'patch', 'test_patch', 'problem_statement', 'created_at', 'FAIL_TO_PASS',
                    'PASS_TO_PASS')
 UPSTREAM_COLUMNS = ['instance_id', 'repo', *COMPARED_FIELDS, 'pr_description']
+# The pool builds also carry each task's install commands, for the install step of the sweep and teacher kernels.
+INSTALL_COLUMNS = ('install_config',)
 UPSTREAM_SPLITS = ('train', 'test')
 KAGGLE_DATASET = 'dmitriigluzdov/gemma-4-task-soundness-and-local-results'
 GITHUB_URL = 'https://github.com/{}.git'
@@ -198,10 +201,10 @@ def make_bundle(snapshots: Path, dest: Path, ids: list[str] | None = None) -> st
     return sha256_file(dest)
 
 
-def load_upstream(upstream_dir: Path) -> dict[str, dict]:
+def load_upstream(upstream_dir: Path, extra: tuple[str, ...] = ()) -> dict[str, dict]:
     rows = {}
     for split in UPSTREAM_SPLITS:
-        for row in pq.read_table(upstream_dir / f'{split}.parquet', columns=UPSTREAM_COLUMNS).to_pylist():
+        for row in pq.read_table(upstream_dir / f'{split}.parquet', columns=[*UPSTREAM_COLUMNS, *extra]).to_pylist():
             rows[row['instance_id']] = row
     return rows
 
@@ -462,6 +465,8 @@ def pool_notice_text(manifest: dict, revision: str) -> str:
         '- Gold patches are kept apart in `gold.jsonl`; both task files carry an empty `patch`. `FAIL_TO_PASS` '
         'and `PASS_TO_PASS` are left out of the task files.',
         '- Tasks whose base commit could not be fetched are left out and listed under `skipped` in `manifest.json`.',
+        '- `install.jsonl` holds the install commands and the base image name of each task, from the upstream '
+        '`install_config`.',
         *(['- Tasks whose snapshot is larger than the size limit in `manifest.json` are left out and listed there '
            'under `over_limit`.'] if manifest.get('over_limit') else []),
         '',
@@ -475,7 +480,7 @@ def build_pool(args: argparse.Namespace) -> int:
         print(f'PROBLEM: {report_path} is missing; it pins the upstream files the pool was drawn from')
         return 1
     report = json.loads(report_path.read_text())
-    upstream = load_upstream(args.upstream)
+    upstream = load_upstream(args.upstream, INSTALL_COLUMNS)
     problems = pinned_problems(report, args.upstream) + pool_problems(pool, upstream)
     if not problems and not args.replace:
         problems = id_set_problems({r['instance_id'] for r in pool},
@@ -515,6 +520,12 @@ def build_pool(args: argparse.Namespace) -> int:
     return 0
 
 
+def install_record(row: dict) -> dict:
+    config = row['install_config'] or {}
+    return {'instance_id': row['instance_id'], 'install': list(config.get('install') or []),
+            'base_image_name': config.get('base_image_name')}
+
+
 def write_pool_files(args: argparse.Namespace, pool: list[dict], upstream: dict[str, dict], report: dict,
                      built: dict[str, dict], bundle_sha: str, extra: dict) -> dict:
     """Task files, manifest and notice of the built pool tasks, in pool order; the bundle is in place already."""
@@ -526,10 +537,12 @@ def write_pool_files(args: argparse.Namespace, pool: list[dict], upstream: dict[
     write_jsonl(args.out / 'tasks_issue.jsonl', [task_record(r, r['problem_statement']) for r in rows])
     write_jsonl(args.out / 'gold.jsonl', [{'instance_id': r['instance_id'], 'patch': r['patch']} for r in rows])
     write_jsonl(args.out / 'tasks_local.jsonl', [{**rec, 'patch': r['patch']} for rec, r in zip(pr_records, rows)])
+    write_jsonl(args.out / 'install.jsonl', [install_record(r) for r in rows])
     bundle = args.out / 'snapshots.bundle'
     manifest = {
         'bundle': {'file': bundle.name, 'sha256': bundle_sha, 'bytes': bundle.stat().st_size},
-        'files': {name: {'sha256': sha256_file(args.out / name)} for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl')},
+        'files': {name: {'sha256': sha256_file(args.out / name)}
+                  for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl', 'install.jsonl')},
         'upstream': {'revision': report.get('upstream_revision'),
                      **{f'{s}_sha256': sha256_file(args.upstream / f'{s}.parquet') for s in UPSTREAM_SPLITS}},
         'tasks': {},
@@ -583,7 +596,7 @@ def build_subset(args: argparse.Namespace) -> int:
         print(f'PROBLEM: {report_path} is missing; it pins the upstream files the pool was drawn from')
         return 1
     report = json.loads(report_path.read_text())
-    upstream = load_upstream(args.upstream)
+    upstream = load_upstream(args.upstream, INSTALL_COLUMNS)
     problems = pinned_problems(report, args.upstream) + pool_problems(pool, upstream)
     # The first run finds the full build in --out and keeps its manifest; later runs read that copy.
     source = args.full if args.full.is_file() else args.out / 'manifest.json'

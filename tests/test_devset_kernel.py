@@ -214,7 +214,7 @@ def test_kernel_copies_equal_the_tested_text():
     canonical = (ROOT / 'tools' / 'devset_kernel.py').read_text()
     for kernel in ('notebooks/eval/eval.py', 'notebooks/soundness/soundness.py'):
         text = (ROOT / kernel).read_text()
-        for name in ('shared', 'sweep'):
+        for name in ('shared', 'sweep', 'deps'):
             if dk.block_of(text, name) is not None:
                 assert dk.block_of(text, name) == dk.block_of(canonical, name), f'{kernel}: run devset_kernel.py sync'
 
@@ -226,7 +226,8 @@ def test_sync_rewrites_only_the_carried_blocks_and_check_sees_the_difference(tmp
     soundness_py.parent.mkdir(parents=True)
     eval_py.write_text('before\n# >>> devset:shared\nold\n# <<< devset:shared\nafter\n')
     soundness_py.write_text(
-        '# >>> devset:shared\nold\n# <<< devset:shared\n# >>> devset:sweep\nold\n# <<< devset:sweep\n')
+        '# >>> devset:shared\nold\n# <<< devset:shared\n# >>> devset:sweep\nold\n# <<< devset:sweep\n'
+        '# >>> devset:deps\n# <<< devset:deps\n')
     write_teacher_kernel(tmp_path)
     assert dk.main(['check', '--root', str(tmp_path)]) == 1
     assert dk.main(['sync', '--root', str(tmp_path)]) == 0
@@ -236,15 +237,16 @@ def test_sync_rewrites_only_the_carried_blocks_and_check_sees_the_difference(tmp
     assert text.startswith('before\n') and text.endswith('after\n')
     assert dk.block_of(text, 'shared') == dk.block_of(canonical, 'shared')
     assert dk.block_of(text, 'sweep') is None
-    for name in ('shared', 'sweep'):
+    for name in ('shared', 'sweep', 'deps'):
         assert dk.block_of(soundness_py.read_text(), name) == dk.block_of(canonical, name)
 
 
 def write_teacher_kernel(root):
-    """The teacher kernel with its two blocks, so a minimal root has every kernel that KERNELS names."""
+    """The teacher kernel with its three blocks, so a minimal root has every kernel that KERNELS names."""
     (root / 'notebooks' / 'teacher').mkdir(parents=True)
     (root / 'notebooks' / 'teacher' / 'teacher.py').write_text(
-        '# >>> devset:shared\n# <<< devset:shared\n# >>> devset:teacher\n# <<< devset:teacher\n')
+        '# >>> devset:shared\n# <<< devset:shared\n# >>> devset:teacher\n# <<< devset:teacher\n'
+        '# >>> devset:deps\n# <<< devset:deps\n')
 
 
 def kernel_root(tmp_path, soundness_text):
@@ -257,9 +259,9 @@ def kernel_root(tmp_path, soundness_text):
 
 
 @pytest.mark.parametrize('soundness_text', [
-    '# >>> devset:shared\n# <<< devset:shared\n',
+    '# >>> devset:shared\n# <<< devset:shared\n# >>> devset:deps\n# <<< devset:deps\n',
     '# >>> devset:shared\n# <<< devset:shared\n# >>> devset:sweep\n# <<< devset:sweep\n'
-    '# >>> devset:sweep\n# <<< devset:sweep\n',
+    '# >>> devset:sweep\n# <<< devset:sweep\n# >>> devset:deps\n# <<< devset:deps\n',
 ], ids=['sweep-missing', 'sweep-twice'])
 def test_check_and_sync_refuse_a_block_carried_zero_or_two_times(tmp_path, capsys, soundness_text):
     root = kernel_root(tmp_path, soundness_text)
@@ -383,6 +385,8 @@ def test_sweep_kernel_on_a_synthetic_fresh_dataset(tmp_path):
     assert ('paths', 'synth__flat-1') not in rows
     report = json.loads((tmp_path / 'working' / 'environment.json').read_text())
     assert report['pytest'] and 'sandbox_probe' in report
+    # A default sweep runs with the kernel metadata's internet off, and its environment says so.
+    assert report['internet'] is False
     # Amendments A1 to A3: the gold diff was collected as an agent run collects it, every arm has its probe,
     # the run records what it read, and the logs of the two arms of a task are kept apart.
     assert all(r['collected'] is True and r['collect_error'] == '' for r in rows.values())
@@ -585,11 +589,12 @@ def test_sweep_kernel_finds_the_fresh_datasets_mounted_at_the_input_root(tmp_pat
     assert f'source fresh-pr from {root / "devobot-fresh"}' in stdout
 
 
-def test_soundness_kernel_carries_both_blocks():
+def test_soundness_kernel_carries_its_three_blocks():
     text = (ROOT / 'notebooks' / 'soundness' / 'soundness.py').read_text()
-    assert dk.block_of(text, 'shared') and dk.block_of(text, 'sweep')
+    assert dk.block_of(text, 'shared') and dk.block_of(text, 'sweep') and dk.block_of(text, 'deps')
+    assert dk.block_of(EVAL.read_text(), 'deps') is None
     lines = [line.rstrip() for line in text.splitlines()]
-    for name in ('shared', 'sweep'):
+    for name in ('shared', 'sweep', 'deps'):
         assert lines.count(f'# >>> devset:{name}') == 1 and lines.count(f'# <<< devset:{name}') == 1
 
 
@@ -755,3 +760,117 @@ def test_sweep_kernel_names_the_gold_dataset_of_the_mounted_set_when_a_gold_patc
     assert run.returncode == 1
     assert 'no gold patch in devobot-train-gold for: synth__src-1' in run.stderr
     assert 'devobot-fresh-gold' not in run.stderr
+
+
+def test_sweep_plan_puts_the_installable_tasks_in_arm_deps_and_keeps_the_arms_asked():
+    manifest = {'tasks': {'a': {'has_src_dir': False}, 'b': {'has_src_dir': True}, 'c': {}}}
+    plan = dk.sweep_plan(['a', 'b', 'c'], manifest, installable={'b', 'c'})
+    assert plan == [('plain', 'a'), ('plain', 'b'), ('plain', 'c'), ('paths', 'b'), ('deps', 'b'), ('deps', 'c')]
+    assert dk.sweep_plan(['a', 'b', 'c'], manifest, ('deps',), {'b', 'c'}) == [('deps', 'b'), ('deps', 'c')]
+    assert dk.sweep_plan(['a', 'b'], manifest) == [('plain', 'a'), ('plain', 'b'), ('paths', 'b')]
+
+
+def test_teacher_and_sweep_kernels_carry_the_deps_block_and_eval_does_not():
+    assert dk.KERNELS['notebooks/soundness/soundness.py'] == ('shared', 'sweep', 'deps')
+    assert dk.KERNELS['notebooks/teacher/teacher.py'] == ('shared', 'teacher', 'deps')
+    assert dk.KERNELS['notebooks/eval/eval.py'] == ('shared',)
+    assert dk.main(['check']) == 0
+
+
+@pytest.fixture(scope='module')
+def deps_sweep(tmp_path_factory):
+    """One kernel run in arm deps only, on four train tasks limited to three by the run options: one whose tests
+    need a package from its requirements file, one whose install fails, one whose lines are not installable."""
+    from deps_helpers import pip_options, pip_python, wheel
+
+    tmp_path = tmp_path_factory.mktemp('deps')
+    wheels = tmp_path / 'wheels'
+    wheel(wheels, 'devobot_helper_a', '1.0')
+    snaps = tmp_path / 'snaps'
+    test_text = ('import devobot_helper_a\nfrom {0} import answer\n\n\ndef test_answer():\n'
+                 "    assert answer() == 42 and devobot_helper_a.VERSION == '1.0'\n")
+    tasks, lines = [], {}
+    for name, requirement, install in (('need', 'devobot_helper_a', ['pip install -q -r requirements/dev.txt',
+                                                                     'pip install -q -r requirements.txt']),
+                                       ('fail', 'devobot_not_there', ['pip install -q -r requirements.txt']),
+                                       ('make', 'devobot_helper_a', ['make init']),
+                                       ('other', 'devobot_helper_a', ['pip install -q -r requirements.txt'])):
+        package = f'devset_synth_{name}'
+        tasks.append(make_task_from_files(
+            tmp_path / 'repos' / name, snaps / f'synth__{name}-1.tgz', f'synth__{name}-1',
+            {f'{package}/__init__.py': 'def answer():\n    return 41\n', 'requirements.txt': requirement + '\n'},
+            {f'{package}/__init__.py': 'def answer():\n    return 42\n'}, test_text.format(package)))
+        lines[f'synth__{name}-1'] = install
+    root = tmp_path / 'input'
+    train = make_fresh(root / 'datasets' / 'own' / 'devobot-train',
+                       {p.name: p.read_bytes() for p in sorted(snaps.glob('*.tgz'))})
+    (train / 'install.jsonl').write_text(''.join(
+        json.dumps({'instance_id': i, 'install': lines[i], 'base_image_name': 'python_base_310'}) + '\n'
+        for i in sorted(lines)))
+    manifest = json.loads((train / 'manifest.json').read_text())
+    for task in tasks:
+        manifest['tasks'][task['instance_id']]['has_src_dir'] = False
+    manifest['files'] = {'install.jsonl': {'sha256': hashlib.sha256((train / 'install.jsonl').read_bytes()).hexdigest()}}
+    (train / 'manifest.json').write_text(json.dumps(manifest))
+    (train / 'tasks_pr.jsonl').write_text(''.join(json.dumps({**t, 'patch': ''}) + '\n' for t in tasks))
+    gold = root / 'datasets' / 'own' / 'devobot-train-gold'
+    gold.mkdir(parents=True)
+    (gold / 'gold.jsonl').write_text(
+        ''.join(json.dumps({'instance_id': t['instance_id'], 'patch': t['patch']}) + '\n' for t in tasks))
+    env = {**kernel_env(tmp_path, root), 'DEVOBOT_PIP_PYTHON': str(pip_python()),
+           'DEVOBOT_PIP_OPTIONS': json.dumps(pip_options(wheels)), 'DEVOBOT_SWEEP_OPTIONS': json.dumps(
+               {'arms': ['deps'], 'task_ids': ['synth__need-1', 'synth__fail-1', 'synth__make-1'],
+                'install_concurrency': 2, 'internet': True})}
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    rows = {(r['arm'], r['instance_id']): r
+            for r in map(json.loads, (tmp_path / 'working' / 'soundness.jsonl').read_text().splitlines())}
+    return {'rows': rows, 'stdout': run.stdout, 'tmp': tmp_path}
+
+
+def test_arm_deps_makes_a_task_sound_whose_tests_need_its_requirements(deps_sweep):
+    rows = deps_sweep['rows']
+    assert set(rows) == {('deps', 'synth__need-1'), ('deps', 'synth__fail-1')}
+    row = rows[('deps', 'synth__need-1')]
+    assert row['sound'] is True and row['collected'] is True and row['install_error'] is None
+    assert row['install_commands'] == 2 and row['install_seconds'] > 0
+    # Its first command names a requirements file the repository does not have; the second still ran.
+    assert row['dropped_commands'] == [{'command': 1, 'file': 'requirements/dev.txt'}]
+
+
+def test_a_failed_install_gives_an_unverified_row_with_its_error(deps_sweep):
+    row = deps_sweep['rows'][('deps', 'synth__fail-1')]
+    assert row['sound'] is False and row['collected'] is False and row['gold_exit'] is None
+    assert row['install_error'].startswith('command 1 exited 1') and 'devobot_not_there' in row['install_error']
+    assert row['collect_error'] == 'not run: the install failed' and row['dropped_commands'] == []
+
+
+def test_the_deps_sweep_reports_the_plan_and_leaves_no_install_folder(deps_sweep):
+    tmp_path = deps_sweep['tmp']
+    assert 'arm deps: 2 of 3 tasks have an install plan; none for 1 (program make)' in deps_sweep['stdout']
+    report = json.loads((tmp_path / 'working' / 'environment.json').read_text())
+    assert report['options']['arms'] == ['deps'] and set(report['sandbox_probe']) == {'deps'}
+    assert report['internet'] is True
+    assert report['install']['planned'] == 2 and report['install']['no_plan'] == {'program make': 1}
+    assert report['install']['pip'].startswith('pip ')
+    assert list((tmp_path / 'tmp' / 'deps').iterdir()) == []
+
+
+def test_the_sweep_kernel_refuses_arm_deps_without_install_lines(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    for name in ('devobot-fresh', 'devobot-fresh-gold'):
+        (root / 'datasets' / 'own' / name).rename(root / 'datasets' / 'own' / name.replace('fresh', 'train'))
+    env = {**kernel_env(tmp_path, root), 'DEVOBOT_SWEEP_OPTIONS': json.dumps({'arms': ['deps']})}
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert run.returncode == 1 and 'install.jsonl' in run.stderr
+    assert not (tmp_path / 'working' / 'soundness.jsonl').exists()
+
+
+def test_the_sweep_kernel_refuses_a_task_id_outside_the_task_file(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    env = {**kernel_env(tmp_path, root), 'DEVOBOT_SWEEP_OPTIONS': json.dumps({'task_ids': ['synth__flat-1', 'x__y-1']})}
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert run.returncode == 1 and 'x__y-1' in run.stderr

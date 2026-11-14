@@ -10,6 +10,9 @@
     },
     "tasks_issue.jsonl": {
       "sha256": "d168a77d0705d4af356c4618e9c42c1553ebc629ffff63533cb6f94bebfeae38"
+    },
+    "install.jsonl": {
+      "sha256": "84a2e8c81944755b70fff634e62662247dcb396c71a7ec70cfe0ee5557b5e853"
     }
   },
   "upstream": {

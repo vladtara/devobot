@@ -211,8 +211,10 @@ def train_lists(tmp_path, monkeypatch):
             for i in range(3)]
     (folder / 'pool.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in pool))
     (folder / 'sound_plain.txt').write_text('o__r0-0\no__r1-1\nx__elsewhere-1\n')
+    (folder / 'sound_deps.txt').write_text('o__r2-2\no__r1-1\n')
     (folder / 'manifest.json').write_text(json.dumps({'bundle': {'sha256': 'b' * 64},
-                                                     'files': {'tasks_pr.jsonl': {'sha256': 't' * 64}}}))
+                                                     'files': {'tasks_pr.jsonl': {'sha256': 't' * 64},
+                                                               'install.jsonl': {'sha256': 'i' * 64}}}))
     monkeypatch.setattr(kt, 'TRAIN_DIR', folder)
     monkeypatch.setattr(kt, 'RUNS_DIR', tmp_path / 'runs')
     calls = []
@@ -300,6 +302,7 @@ def test_run_uploads_and_waits_until_the_teacher_dataset_serves_the_run(train_li
     run = json.loads((kt.RUNS_DIR / 'teacher-x' / 'run.json').read_text())
     assert run['task_ids'] == ['o__r0-0', 'o__r1-1'] and run['budget_usd'] == 0.5 and run['samples'] == 1
     assert run['bundle_sha256'] == 'b' * 64 and run['tasks_sha256'] == 't' * 64
+    assert run['sweep_arm'] == 'plain' and 'install_sha256' not in run
     assert [a['name'] for a in run['arms']] == ['gemma', 'qwen27'] and run['concurrency'] == 4
     downloads = [a for a in seen if a[:2] == ('datasets', 'download')]
     assert downloads and all(a[2] == kt.DATASET for a in downloads)
@@ -314,9 +317,9 @@ def test_run_uploads_and_waits_until_the_teacher_dataset_serves_the_run(train_li
 def test_teacher_kernel_carries_the_tested_blocks():
     canonical = (ROOT / 'tools' / 'devset_kernel.py').read_text()
     text = (ROOT / 'notebooks' / 'teacher' / 'teacher.py').read_text()
-    for name in ('shared', 'teacher'):
+    for name in ('shared', 'teacher', 'deps'):
         assert dk.block_of(text, name) == dk.block_of(canonical, name)
-    assert dk.KERNELS['notebooks/teacher/teacher.py'] == ('shared', 'teacher')
+    assert dk.KERNELS['notebooks/teacher/teacher.py'] == ('shared', 'teacher', 'deps')
 
 
 def test_kernel_metadata_has_internet_and_no_gpu():
@@ -456,10 +459,12 @@ class StandIn(BaseHTTPRequestHandler):
     """A chat endpoint that fixes the task in three calls: edit, submit, a closing text."""
 
     seen: list = []
+    target = 'devset_synth_flat/__init__.py'
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        StandIn.seen.append({'path': self.path, 'body': body, 'auth': self.headers.get('Authorization')})
+        seen = type(self).seen
+        seen.append({'path': self.path, 'body': body, 'auth': self.headers.get('Authorization')})
         last = body['messages'][-1]
         done = any(m.get('role') == 'tool' and 'patch_size' in str(m.get('content')) for m in body['messages'])
         edited = any(m.get('role') == 'tool' for m in body['messages'])
@@ -472,13 +477,13 @@ class StandIn(BaseHTTPRequestHandler):
         else:
             message, reason = {'role': 'assistant', 'content': None, 'reasoning': 'answer() returns 41', 'tool_calls': [
                 {'id': 'call_a', 'type': 'function', 'function': {'name': 'edit_file', 'arguments': json.dumps(
-                    {'filepath': 'devset_synth_flat/__init__.py', 'old_string': 'return 41',
+                    {'filepath': self.target, 'old_string': 'return 41',
                      'new_string': 'return 42'})}}]}, 'tool_calls'
         usage = {'prompt_tokens': 1000, 'completion_tokens': 50, 'total_tokens': 1050}
         # Every other call carries the router's cost field, so the fallback to the prices is seen too.
-        if len(StandIn.seen) % 2:
+        if len(seen) % 2:
             usage['cost'] = 0.01
-        data = json.dumps({'id': f'r{len(StandIn.seen)}', 'object': 'chat.completion', 'created': 1,
+        data = json.dumps({'id': f'r{len(seen)}', 'object': 'chat.completion', 'created': 1,
                            'model': body['model'], 'usage': usage,
                            'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]}).encode()
         self.send_response(200)
@@ -537,18 +542,25 @@ def train_dataset(root: Path, records: list[dict], snapshots: dict[str, bytes]) 
 
 
 def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: float, concurrency: int,
-               extra_stub: str = '') -> dict:
+               extra_stub: str = '', tasks: list | None = None, install: dict | None = None,
+               env_extra: dict | None = None, samples: int = 1) -> dict:
     """Run the kernel script on synthetic tasks against a local stand-in for the model, with the key in a
-    mounted devobot-teacher-key dataset; extra_stub is more of the sitecustomize module."""
+    mounted devobot-teacher-key dataset; extra_stub is more of the sitecustomize module. tasks replaces the
+    synthetic tasks of task_names; install, the install lines by task id, makes the run one of sweep arm deps."""
     owned = tmp / 'input' / 'datasets' / 'own'
-    tasks = [synthetic_task(tmp / 'repos' / name, name) for name in task_names]
+    tasks = tasks or [synthetic_task(tmp / 'repos' / name, name) for name in task_names]
     hashes = train_dataset(owned / 'devobot-train', [r for r, _ in tasks], {r['instance_id']: s for r, s in tasks})
+    if install is not None:
+        path = owned / 'devobot-train' / 'install.jsonl'
+        path.write_text(''.join(json.dumps({'instance_id': i, 'install': lines, 'base_image_name': 'python_base_310'})
+                                + '\n' for i, lines in install.items()))
+        hashes.update(sweep_arm='deps', install_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     runs = owned / 'devobot-teacher-runs'
     runs.mkdir(parents=True)
     zip_dir(SUBMISSION, runs / 'submission.zip')
     (runs / 'run.json').write_text(json.dumps({
-        'label': 'teacher-dry', 'arms': arms, 'task_ids': list(task_names),
-        'samples': 1, 'seed': 0, 'concurrency': concurrency, 'budget_usd': budget, **hashes}))
+        'label': 'teacher-dry', 'arms': arms, 'task_ids': [r['instance_id'] for r, _ in tasks],
+        'samples': samples, 'seed': 0, 'concurrency': concurrency, 'budget_usd': budget, **hashes}))
     (owned / 'devobot-teacher-key').mkdir()
     (owned / 'devobot-teacher-key' / 'key.txt').write_text(KEY + '\n')
     stub = tmp / 'stub'
@@ -561,7 +573,7 @@ def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: 
     env = {k: v for k, v in os.environ.items() if k != 'TEACHER_API_KEY'}
     env.update({'DEVOBOT_KAGGLE_INPUT': str(tmp / 'input'), 'DEVOBOT_KAGGLE_WORKING': str(tmp / 'working'),
                 'DEVOBOT_TMP': str(tmp / 'tmp'), 'PYTHONPATH': str(stub),
-                'DEVOBOT_TEACHER_API_BASE': f'http://127.0.0.1:{server.server_port}/api/v1'})
+                'DEVOBOT_TEACHER_API_BASE': f'http://127.0.0.1:{server.server_port}/api/v1', **(env_extra or {})})
     try:
         run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'teacher' / 'teacher.py')], env=env,
                              capture_output=True, text=True, timeout=900)
@@ -935,3 +947,155 @@ def test_pull_places_a_labelled_output_and_refuses_another_label(tmp_path, monke
     assert (tmp_path / 'pilot' / 'output' / 'stand' / 'summary.json').is_file()
     assert 'stand: 1/1 resolved' in capsys.readouterr().out
     assert sorted(p.name for p in (tmp_path / 'pilot').iterdir()) == ['kernel.txt', 'output']
+
+
+# Sweep arm deps
+
+
+def test_run_of_sweep_arm_deps_refuses_a_task_outside_sound_deps(train_lists):
+    with pytest.raises(SystemExit, match='o__r0-0') as exc:
+        kt.main([*run_args(train_lists, ['o__r2-2', 'o__r0-0']), '--arm', 'deps'])
+    assert 'sound_deps.txt' in str(exc.value)
+    assert train_lists['calls'] == []
+
+
+def test_run_of_sweep_arm_deps_puts_the_arm_and_the_install_hash_into_run_json(train_lists, monkeypatch, tmp_path):
+    seen = []
+
+    def fake_kaggle(*args, check=True, capture=False):
+        seen.append(args)
+        out = 'cannot access kernel' if args[:2] == ('kernels', 'status') else 'ready'
+        if args[:2] == ('datasets', 'download'):
+            target = Path(args[args.index('-p') + 1])
+            (target / 'run.json').write_text((kt.RUNS_DIR / 'teacher-x' / 'upload' / 'run.json').read_text())
+        return subprocess.CompletedProcess(args, 0, out, '')
+
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_kaggle)
+    zipped = zip_dir(SUBMISSION, tmp_path / 'submission.zip')
+    kt.main([*run_args(train_lists, ['o__r2-2'], submission=zipped, budget=0.5), '--arm', 'deps'])
+    run = json.loads((kt.RUNS_DIR / 'teacher-x' / 'run.json').read_text())
+    assert run['sweep_arm'] == 'deps' and run['install_sha256'] == 'i' * 64 and run['task_ids'] == ['o__r2-2']
+
+
+def test_only_sweep_arm_deps_pins_the_install_lines(train_lists):
+    assert kt.train_hashes() == {'bundle_sha256': 'b' * 64, 'tasks_sha256': 't' * 64}
+    assert kt.train_hashes('deps')['install_sha256'] == 'i' * 64
+
+
+def test_summary_counts_install_skips_apart_from_budget_skips(tmp_path):
+    install_skip = {**session_row('b', resolved=None, skipped='install'), 'install_error': 'command 1 exited 1'}
+    write_arm(tmp_path, 'qwen27', [session_row('a'), install_skip, {**install_skip, 'sample': 1},
+                                   session_row('c', resolved=None, skipped='budget')], [call_row('a', 0, 'ls')])
+    arm = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1000, count_tokens=words)['qwen27']
+    assert arm['install_skipped'] == 2 and arm['install_failed_tasks'] == ['b']
+    assert arm['skipped_sessions'] == 1 and arm['ran_tasks'] == ['a'] and arm['sessions'] == 1
+
+
+def deps_task(repo: Path, instance_id: str, env_file: Path) -> tuple[dict, bytes]:
+    """A src-layout task whose tests need its requirements file and whose project installs with -e; the
+    project's build backend writes the environment it sees into env_file."""
+    from deps_helpers import local_project
+
+    local_project(repo, 'devset_synth_flat', record_env=env_file)
+    (repo / 'src' / 'devset_synth_flat' / '__init__.py').write_text('def answer():\n    return 41\n')
+    (repo / 'requirements.txt').write_text('devobot_helper_a\n')
+    (repo / 'tests').mkdir()
+    (repo / 'tests' / '__init__.py').write_text('')
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 'agent@eval')
+    git(repo, 'config', 'user.name', 'Agent')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', 'base')
+    base = git(repo, 'rev-parse', 'HEAD').strip()
+    snapshot = repo.parent / f'{instance_id}.tgz'
+    subprocess.run(['tar', '-czf', str(snapshot), '-C', str(repo), '.'], check=True)
+    (repo / 'tests' / 'test_answer.py').write_text(
+        'import devobot_helper_a\nfrom devset_synth_flat import answer\n\n\ndef test_answer():\n'
+        '    assert answer() == 42\n')
+    git(repo, 'add', '-N', 'tests/test_answer.py')
+    record = {'instance_id': instance_id, 'repo': 'synth/deps', 'base_commit': base,
+              'problem_statement': 'answer() should return 42', 'patch': '', 'test_patch': git(repo, 'diff')}
+    return record, snapshot.read_bytes()
+
+
+class SrcStandIn(StandIn):
+    seen: list = []
+    target = 'src/devset_synth_flat/__init__.py'
+
+
+@pytest.fixture(scope='module')
+def deps_run(tmp_path_factory):
+    """One kernel run in sweep arm deps with two arms and two samples: a task that installs its project and
+    requirements, a task whose lines are not installable and one whose install fails. A made-up TEACHER_API_KEY is
+    in the kernel's environment."""
+    from deps_helpers import pip_options, pip_python, wheel
+
+    tmp = tmp_path_factory.mktemp('teacher-deps')
+    wheels = tmp / 'wheels'
+    wheel(wheels, 'devobot_helper_a', '1.0')
+    env_file = tmp / 'install-env.json'
+    tasks = [deps_task(tmp / 'repos' / 'dep', 'synth__dep-1', env_file),
+             synthetic_task(tmp / 'repos' / 'make', 'synth__make-1'),
+             synthetic_task(tmp / 'repos' / 'fail', 'synth__fail-1')]
+    install = {'synth__dep-1': ['pip install -q -e .', 'pip install -q -r requirements.txt'],
+               'synth__make-1': ['make init'], 'synth__fail-1': ['pip install -q devobot_not_there']}
+    result = kernel_run(tmp, SrcStandIn, [arm_entry('stand'), arm_entry('peer')], (), budget=1.0, concurrency=1,
+                        tasks=tasks, install=install, samples=2,
+                        env_extra={'DEVOBOT_PIP_PYTHON': str(pip_python()),
+                                   'DEVOBOT_PIP_OPTIONS': json.dumps(pip_options(wheels)),
+                                   'TEACHER_API_KEY': 'made-up-teacher-key-9999'})
+    return {**result, 'env_file': env_file, 'tmp': tmp}
+
+
+def test_dry_run_of_sweep_arm_deps_resolves_with_the_installed_requirements(deps_run):
+    run = deps_run['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    for arm in ('stand', 'peer'):
+        sessions = [s for s in read_jsonl(deps_run['working'] / arm / 'sessions.jsonl') if s['task'] == 'synth__dep-1']
+        assert sorted(s['sample'] for s in sessions) == [0, 1]
+        assert all(s['resolved'] is True and s['skipped'] is None and s['install_seconds'] > 0 for s in sessions)
+    meta = json.loads((deps_run['working'] / 'run_meta.json').read_text())
+    assert meta['sweep_arm'] == 'deps' and meta['installs']['synth__dep-1']['error'] is None
+
+
+def test_two_samples_and_two_arms_of_a_task_share_one_install(deps_run):
+    log = deps_run['run'].stdout
+    assert log.count('install synth__dep-1: done') == 1
+    meta = json.loads((deps_run['working'] / 'run_meta.json').read_text())
+    assert meta['installs']['synth__dep-1']['tries'] == 1
+    seconds = {s['install_seconds'] for arm in ('stand', 'peer')
+               for s in read_jsonl(deps_run['working'] / arm / 'sessions.jsonl') if s['task'] == 'synth__dep-1'}
+    assert len(seconds) == 1
+
+
+def test_a_failed_install_is_tried_twice_and_skips_its_sessions_apart_from_the_budget(deps_run):
+    log = deps_run['run'].stdout
+    assert log.count('install synth__fail-1: failed') == 1
+    meta = json.loads((deps_run['working'] / 'run_meta.json').read_text())
+    assert meta['installs']['synth__fail-1']['tries'] == 2
+    assert meta['installs']['synth__fail-1']['error'].startswith('command 1 exited 1')
+    for arm in ('stand', 'peer'):
+        sessions = [s for s in read_jsonl(deps_run['working'] / arm / 'sessions.jsonl') if s['task'] == 'synth__fail-1']
+        assert len(sessions) == 2 and all(s['skipped'] == 'install' and s['calls'] == 0 for s in sessions)
+        summary = json.loads((deps_run['working'] / arm / 'summary.json').read_text())
+        assert summary['install_skipped'] == 4 and summary['skipped_sessions'] == 0 and summary['sessions'] == 2
+
+
+def test_a_task_without_an_install_plan_is_skipped_without_a_model_call(deps_run):
+    sessions = {s['task']: s for s in read_jsonl(deps_run['working'] / 'stand' / 'sessions.jsonl')}
+    skipped = sessions['synth__make-1']
+    assert skipped['skipped'] == 'install' and skipped['calls'] == 0 and skipped['resolved'] is None
+    assert skipped['install_error'] == 'no install plan: program make'
+    assert {s['body']['messages'][-1]['content'] != '' for s in deps_run['seen']} and all(
+        'synth__make-1' not in json.dumps(s['body']) and 'synth__fail-1' not in json.dumps(s['body'])
+        for s in deps_run['seen'])
+
+
+def test_the_install_step_of_the_teacher_sees_neither_key_and_leaves_no_folder(deps_run):
+    env = json.loads(deps_run['env_file'].read_text())
+    assert 'TEACHER_API_KEY' not in env and not [k for k in env if 'KAGGLE' in k.upper()]
+    text = deps_run['env_file'].read_text()
+    assert 'made-up-teacher-key-9999' not in text and KEY not in text
+    assert not list((deps_run['tmp'] / 'tmp' / 'installs').iterdir())
+    for path in (p for p in deps_run['working'].rglob('*') if p.is_file()):
+        assert KEY.encode() not in path.read_bytes(), path

@@ -255,4 +255,5 @@ Changes we made:
 - `tasks_pr.jsonl` takes its statements from the upstream `pr_description` (title, a blank line, the body); `tasks_issue.jsonl` keeps the upstream `problem_statement`.
 - Gold patches are kept apart in `gold.jsonl`; both task files carry an empty `patch`. `FAIL_TO_PASS` and `PASS_TO_PASS` are left out of the task files.
 - Tasks whose base commit could not be fetched are left out and listed under `skipped` in `manifest.json`.
+- `install.jsonl` holds the install commands and the base image name of each task, from the upstream `install_config`.
 - Tasks whose snapshot is larger than the size limit in `manifest.json` are left out and listed there under `over_limit`.

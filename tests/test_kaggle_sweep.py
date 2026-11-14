@@ -279,14 +279,14 @@ def test_pull_of_a_complete_kernel_places_the_output(env, monkeypatch):
 TIMINGS = itertools.count(1)
 
 
-def write_output(env, label, rows, bundle_sha, tasks_sha, kernel=None):
+def write_output(env, label, rows, bundle_sha, tasks_sha, kernel=None, environment=None):
     """A pulled sweep; its rows carry a timing of their own, as two real runs never time alike."""
     out = env / 'runs' / label / 'output'
     out.mkdir(parents=True)
     (env / 'runs' / label / 'kernel.txt').write_text(kernel or f'devobot-soundness-{label}')
     (out / 'soundness.jsonl').write_text(''.join(json.dumps({**r, 'gold_seconds': next(TIMINGS)}) + '\n' for r in rows))
     (out / 'environment.json').write_text(json.dumps({'python': '3.12', 'bundle_sha256': bundle_sha,
-                                                      'tasks_sha256': tasks_sha}))
+                                                      'tasks_sha256': tasks_sha, **(environment or {})}))
 
 
 def versioned_manifest(env):
@@ -454,3 +454,184 @@ def test_train_set_stages_and_pushes_with_the_train_datasets(env, monkeypatch):
     meta = json.loads((env / 'runs' / 'train-a' / 'kernel' / 'kernel-metadata.json').read_text())
     assert meta['dataset_sources'] == ['metric/gemma-4-developer-agent-wheelhouse', 'own/devobot-train',
                                        'own/devobot-train-gold']
+
+
+def train_env(env, monkeypatch, install=True):
+    """The env of the train set, with a kernel source that holds the options line and, when install, an
+    install.jsonl listed in the manifests."""
+    for name in SET_NAMES:
+        monkeypatch.setattr(ks, name, getattr(ks, name))
+    ks.use_set('train')
+    monkeypatch.setattr(ks, 'UPLOAD_DIR', env / 'upload')
+    monkeypatch.setattr(ks, 'VERSIONED_DIR', env / 'versioned')
+    monkeypatch.setattr(ks, 'DATA_DIR', env / 'data')
+    (env / 'kernel-src' / 'soundness.py').write_text("import json\nSWEEP_OPTIONS = '{}'\nprint(1)\n")
+    data = env / 'data'
+    if install:
+        (data / 'install.jsonl').write_text(''.join(json.dumps(
+            {'instance_id': i, 'install': ['pip install -q -e .'] if i != 'src-2' else ['make init'],
+             'base_image_name': 'python_base_310'}) + '\n' for i in MANIFEST['tasks']))
+        manifest = json.loads((data / 'manifest.json').read_text())
+        manifest['files']['install.jsonl'] = {'sha256': sha(data / 'install.jsonl')}
+        (data / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+        (env / 'versioned' / 'manifest.json').write_text((data / 'manifest.json').read_text())
+    folders = ks.stage(data, env / 'upload')
+    (env / 'upload' / ks.LISTING_MARKER).write_text(ks.staged_bundle_sha())
+    return folders
+
+
+def run_args(**extra):
+    return argparse.Namespace(label='deps-a', kernel='devobot-soundness-train-deps', **extra)
+
+
+def test_stage_carries_install_jsonl_when_the_manifest_lists_it(env, monkeypatch):
+    folders = train_env(env, monkeypatch)
+    assert 'install.jsonl' in [p.name for p in folders['devobot-train'].iterdir()]
+    (env / 'data' / 'install.jsonl').write_text('changed\n')
+    with pytest.raises(SystemExit, match='install.jsonl: sha256'):
+        ks.stage(env / 'data', env / 'upload')
+
+
+def test_run_of_arm_deps_turns_internet_on_and_writes_the_options(env, monkeypatch):
+    train_env(env, monkeypatch)
+    tasks = env / 'trial.txt'
+    tasks.write_text('flat-1\nsrc-2\n')
+    calls = []
+    monkeypatch.setattr(ks.ke, 'kaggle', fake_kaggle(calls, '', NEVER_PUSHED))
+    ks.cmd_run(run_args(arms='deps', tasks=str(tasks), install_concurrency=3))
+    kernel = env / 'runs' / 'deps-a' / 'kernel'
+    meta = json.loads((kernel / 'kernel-metadata.json').read_text())
+    assert meta['enable_internet'] == 'true' and meta['enable_gpu'] == 'false'
+    space = {}
+    exec((kernel / 'soundness.py').read_text().replace('print(1)\n', ''), space)
+    assert json.loads(space['SWEEP_OPTIONS']) == {'arms': ['deps'], 'task_ids': ['flat-1', 'src-2'],
+                                                  'install_concurrency': 3, 'internet': True}
+    assert calls[-1] == ('kernels', 'push', '-p', str(kernel))
+
+
+def test_a_trial_of_the_plain_arms_keeps_internet_off(env, monkeypatch):
+    train_env(env, monkeypatch)
+    tasks = env / 'trial.txt'
+    tasks.write_text('flat-1\n')
+    monkeypatch.setattr(ks.ke, 'kaggle', fake_kaggle([], '', NEVER_PUSHED))
+    ks.cmd_run(run_args(arms=None, tasks=str(tasks), install_concurrency=None))
+    kernel = env / 'runs' / 'deps-a' / 'kernel'
+    assert json.loads((kernel / 'kernel-metadata.json').read_text())['enable_internet'] == 'false'
+    assert "SWEEP_OPTIONS = '{\"arms\": [\"plain\", \"paths\"], \"task_ids\": [\"flat-1\"], \"internet\": false}'" in (
+        kernel / 'soundness.py').read_text()
+
+
+@pytest.mark.parametrize('arms, tasks, install, match', [
+    ('deps', None, False, 'install.jsonl'),
+    ('deps,deps', None, True, 'at most once'),
+    ('plain,other', None, True, 'at most once'),
+    ('plain,deps', None, True, 'arm deps runs alone'),
+    ('deps,paths', None, True, 'arm deps runs alone'),
+    ('plain,paths,deps', None, True, 'arm deps runs alone'),
+    ('deps', 'flat-1\nnot-there\n', True, 'not-there'),
+])
+def test_run_refuses_options_it_cannot_sweep(env, monkeypatch, arms, tasks, install, match):
+    train_env(env, monkeypatch, install=install)
+    task_file = None
+    if tasks:
+        task_file = env / 'trial.txt'
+        task_file.write_text(tasks)
+    calls = []
+    monkeypatch.setattr(ks.ke, 'kaggle', fake_kaggle(calls, '', NEVER_PUSHED))
+    with pytest.raises(SystemExit, match=match):
+        ks.cmd_run(run_args(arms=arms, tasks=str(task_file) if task_file else None, install_concurrency=None))
+    assert calls == [] and not (env / 'runs' / 'deps-a').exists()
+
+
+def test_arm_deps_is_refused_for_the_fresh_set(env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ks.ke, 'kaggle', fake_kaggle(calls, '', NEVER_PUSHED))
+    with pytest.raises(SystemExit, match='--set train'):
+        ks.cmd_run(argparse.Namespace(label='sweep-a', kernel='devobot-soundness-fresh', arms='deps', tasks=None,
+                                      install_concurrency=None))
+    assert calls == []
+
+
+def deps_row(iid, sound, error=None):
+    return {**row('deps', iid, sound), 'missing': [], 'install_error': error, 'install_seconds': 3.0,
+            'install_commands': 1}
+
+
+def test_summarize_writes_sound_deps_from_two_deps_sweeps_and_keeps_the_plain_lists(env, monkeypatch, capsys):
+    train_env(env, monkeypatch)
+    bundle_sha, tasks_sha = versioned_manifest(env)
+    write_output(env, 'sweep-a', SWEEP, bundle_sha, tasks_sha)
+    write_output(env, 'sweep-b', SWEEP, bundle_sha, tasks_sha)
+    write_output(env, 'deps-a', [deps_row('flat-1', True), deps_row('src-1', True)], bundle_sha, tasks_sha)
+    write_output(env, 'deps-b', [deps_row('flat-1', True), deps_row('src-1', False, 'command 1 exited 1')],
+                 bundle_sha, tasks_sha)
+    ks.cmd_summarize(argparse.Namespace(label=['sweep-a', 'sweep-b', 'deps-a', 'deps-b']))
+    out = env / 'versioned'
+    assert (out / 'sound_plain.txt').read_text() == 'flat-1\n'
+    assert (out / 'sound_paths.txt').read_text() == 'flat-1\nsrc-1\n'
+    assert (out / 'sound_deps.txt').read_text() == 'flat-1\n'
+    printed = capsys.readouterr().out
+    assert 'deps-a: rows for 2 of 2 planned pairs' in printed and 'sweep-a: rows for 5 of 5 planned pairs' in printed
+    assert 'deps-b: 1 of 2 installs failed' in printed
+    assert '  total: plain 1/3, paths 2/3, deps 1/3' in printed
+    assert 'arm deps: 1 sound of 2 with an install plan, over labels deps-a, deps-b' in printed
+
+
+def test_summarize_writes_no_sound_deps_from_one_deps_sweep(env, monkeypatch, capsys):
+    train_env(env, monkeypatch)
+    bundle_sha, tasks_sha = versioned_manifest(env)
+    write_output(env, 'sweep-a', SWEEP, bundle_sha, tasks_sha)
+    write_output(env, 'deps-a', [deps_row('flat-1', True), deps_row('src-1', True)], bundle_sha, tasks_sha)
+    ks.cmd_summarize(argparse.Namespace(label=['sweep-a', 'deps-a']))
+    assert not (env / 'versioned' / 'sound_deps.txt').exists()
+    assert (env / 'versioned' / 'sound_plain.txt').read_text() == 'flat-1\n'
+    assert 'sound_deps.txt needs 2; not written' in capsys.readouterr().out
+
+
+def test_the_real_sweep_kernel_takes_the_options_line(tmp_path):
+    text = (ks.SOUNDNESS_DIR / 'soundness.py').read_text()
+    assert text.count(ks.OPTIONS_LINE) == 1
+    options = {'arms': ['deps'], 'task_ids': ["it's-1"], 'install_concurrency': 4}
+    changed = ks.with_options(text, options)
+    line = next(line for line in changed.splitlines() if line.startswith('SWEEP_OPTIONS = '))
+    space = {}
+    exec(line, space)
+    assert json.loads(space['SWEEP_OPTIONS']) == options
+    compile(changed, 'soundness.py', 'exec')
+
+
+def test_summarize_of_deps_sweeps_alone_writes_nothing(env, monkeypatch):
+    train_env(env, monkeypatch)
+    bundle_sha, tasks_sha = versioned_manifest(env)
+    for label in ('deps-a', 'deps-b'):
+        write_output(env, label, [deps_row('flat-1', True)], bundle_sha, tasks_sha)
+    before = sorted(p.name for p in (env / 'versioned').iterdir())
+    with pytest.raises(SystemExit, match='plain sweeps too'):
+        ks.cmd_summarize(argparse.Namespace(label=['deps-a', 'deps-b']))
+    assert sorted(p.name for p in (env / 'versioned').iterdir()) == before
+
+
+@pytest.mark.parametrize('environment', [{'options': {'arms': ['plain', 'deps']}},
+                                         {'options': {'arms': ['plain']}, 'internet': True}])
+def test_summarize_refuses_plain_rows_swept_with_internet_on(env, monkeypatch, environment):
+    train_env(env, monkeypatch)
+    bundle_sha, tasks_sha = versioned_manifest(env)
+    write_output(env, 'sweep-a', SWEEP, bundle_sha, tasks_sha)
+    write_output(env, 'mixed-a', [*SWEEP, deps_row('flat-1', True)], bundle_sha, tasks_sha, environment=environment)
+    write_output(env, 'deps-b', [deps_row('flat-1', True)], bundle_sha, tasks_sha,
+                 environment={'options': {'arms': ['deps'], 'internet': True}, 'internet': True})
+    before = sorted(p.name for p in (env / 'versioned').iterdir())
+    with pytest.raises(SystemExit, match='mixed-a: rows of arm plain, paths come from a sweep with internet on'):
+        ks.cmd_summarize(argparse.Namespace(label=['sweep-a', 'mixed-a', 'deps-b']))
+    assert sorted(p.name for p in (env / 'versioned').iterdir()) == before
+
+
+def test_summarize_takes_a_deps_sweep_that_recorded_internet_on(env, monkeypatch):
+    train_env(env, monkeypatch)
+    bundle_sha, tasks_sha = versioned_manifest(env)
+    write_output(env, 'sweep-a', SWEEP, bundle_sha, tasks_sha, environment={'internet': False})
+    for label in ('deps-a', 'deps-b'):
+        write_output(env, label, [deps_row('flat-1', True)], bundle_sha, tasks_sha,
+                     environment={'options': {'arms': ['deps'], 'internet': True}, 'internet': True})
+    ks.cmd_summarize(argparse.Namespace(label=['sweep-a', 'deps-a', 'deps-b']))
+    assert (env / 'versioned' / 'sound_deps.txt').read_text() == 'flat-1\n'

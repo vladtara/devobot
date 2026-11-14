@@ -2,31 +2,34 @@
 
   python tools/kaggle_teacher.py access --kernel devobot-teacher
   python tools/kaggle_teacher.py run --label L --arms data/train/pilot_arms.json --tasks FILE --submission ZIP \\
-      --budget-usd X [--samples 1] [--concurrency 4] [--max-time-minutes M] --kernel devobot-teacher
+      --budget-usd X [--samples 1] [--concurrency 4] [--max-time-minutes M] [--arm deps] --kernel devobot-teacher
   python tools/kaggle_teacher.py status --label L
   python tools/kaggle_teacher.py pull --label L
   python tools/kaggle_teacher.py summarize --label L --token-budget B
 
 A run is one version of the private dataset <owner>/devobot-teacher-runs (run.json and submission.zip) and one push
 of the CPU kernel notebooks/teacher/teacher.py, which mounts it beside <owner>/devobot-train. `run` refuses a task
-outside data/train/sound_plain.txt or data/train/pool.jsonl, a budget above 56 dollars (amendment A4), an arm
-without its pins (A2: provider, quantization, reasoning) and a submission that tools/pack.py does not pass, and
-pushes only once the dataset serves the new run.json. The arms file is {"arms": [{name, model, price_in, price_out,
-provider, quantization, reasoning}, ...]}, with LiteLLM model strings and dollars per million tokens. `access`
-pushes notebooks/teacher/access_check.py under the kernel name, to see whether a pushed kernel reaches the router
-and reads the key secret. --key-dataset also mounts <owner>/devobot-teacher-key, for when the secret does not
-reach a pushed kernel.
+outside data/train/sound_plain.txt (sound_deps.txt with --arm deps) or data/train/pool.jsonl, a budget above 56
+dollars (amendment A4), an arm without its pins (A2: provider, quantization, reasoning) and a submission that
+tools/pack.py does not pass, and pushes only once the dataset serves the new run.json. The arms file is
+{"arms": [{name, model, price_in, price_out, provider, quantization, reasoning}, ...]}, with LiteLLM model strings
+and dollars per million tokens. `access` pushes notebooks/teacher/access_check.py under the kernel name, to see
+whether a pushed kernel reaches the router and reads the key secret. --key-dataset also mounts
+<owner>/devobot-teacher-key, for when the secret does not reach a pushed kernel. --arm deps (default plain) takes
+the tasks of the sweep arm deps: the kernel installs each task's install lines once, before its first session, and
+every session of the task gets them on its sandbox path; a failed install skips the task's sessions without a model
+call.
 
 summarize reads the pulled output and writes results/teacher/<label>/summary.json. Per arm: the verified task ids
 (resolved in a session without a network command), sessions, dollars, the share of calls with thought text in
 verified sessions, sessions dropped for a network command, output tokens per second, the median generated
-characters of verified sessions; the tasks asked, the tasks ran (a session neither skipped by the budget guard nor
-ended in a model-call failure), the skipped and failed sessions, the transient model errors that sessions recovered
-from, and the calls priced by fallback; per session
-every filter of amendment A1 (resolved, no network command, the exclusion rule of tools/train_exclude.py, no
-thought above 2,048 tokens, a generated part within the token budget B); and the sessions that pass them all, at
-most 2 per task and 16 per repository, shortest first. Tokens are counted with the served tokenizer over the
-thought text, the text and the tool calls of each agent call.
+characters of verified sessions; the tasks asked, the tasks ran (a session neither skipped nor ended in a model-call
+failure), the sessions skipped by the budget guard, the sessions and tasks skipped for a failed install (counted
+apart), the failed sessions, the transient model errors that sessions recovered from, and the calls priced by
+fallback; per session every filter of amendment A1 (resolved, no network command, the exclusion rule of
+tools/train_exclude.py, no thought above 2,048 tokens, a generated part within the token budget B); and the sessions
+that pass them all, at most 2 per task and 16 per repository, shortest first. Tokens are counted with the served
+tokenizer over the thought text, the text and the tool calls of each agent call.
 """
 
 from __future__ import annotations
@@ -87,12 +90,12 @@ def read_arms(path: Path) -> list[dict]:
     return arms
 
 
-def read_tasks(path: Path) -> list[str]:
-    """The task ids of a run, each in the sound list and in the pool."""
+def read_tasks(path: Path, sweep_arm: str = 'plain') -> list[str]:
+    """The task ids of a run, each in the sound list of the sweep arm and in the pool."""
     ids = ke.read_task_ids(str(path))
     if not ids or len(set(ids)) != len(ids):
         raise SystemExit(f'{path}: expected distinct task ids, one per line')
-    sound_file, pool_file = TRAIN_DIR / 'sound_plain.txt', TRAIN_DIR / 'pool.jsonl'
+    sound_file, pool_file = TRAIN_DIR / f'sound_{sweep_arm}.txt', TRAIN_DIR / 'pool.jsonl'
     try:
         sound = set(ke.read_task_ids(str(sound_file)))
         pool = {row['instance_id'] for row in te.read_jsonl(pool_file)}
@@ -124,14 +127,19 @@ def check_submission(path: Path) -> None:
         raise SystemExit(f'tools/pack.py does not pass {path}: ' + '; '.join(problems))
 
 
-def train_hashes() -> dict:
+def train_hashes(sweep_arm: str = 'plain') -> dict:
+    """The hashes the kernel checks the mounted devobot-train against; install.jsonl too for arm deps."""
     manifest_path = TRAIN_DIR / 'manifest.json'
     try:
         manifest = json.loads(manifest_path.read_text())
-        return {'bundle_sha256': manifest['bundle']['sha256'],
-                'tasks_sha256': manifest['files']['tasks_pr.jsonl']['sha256']}
+        hashes = {'bundle_sha256': manifest['bundle']['sha256'],
+                  'tasks_sha256': manifest['files']['tasks_pr.jsonl']['sha256']}
+        if sweep_arm == 'deps':
+            hashes['install_sha256'] = manifest['files']['install.jsonl']['sha256']
+        return hashes
     except (OSError, ValueError, KeyError, TypeError) as e:
-        raise SystemExit(f'{manifest_path} gives no sha256 of the bundle and tasks_pr.jsonl: {e!r}')
+        raise SystemExit(f'{manifest_path} gives no sha256 of the bundle, tasks_pr.jsonl'
+                         f'{" and install.jsonl" if sweep_arm == "deps" else ""}: {e!r}')
 
 
 def kernel_metadata(name: str, code_file: str, key_dataset: bool) -> dict:
@@ -161,7 +169,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     label = check_label(args.label)
     name = ke.validate_kernel_name(args.kernel)
     arms = read_arms(Path(args.arms))
-    task_ids = read_tasks(Path(args.tasks))
+    task_ids = read_tasks(Path(args.tasks), args.arm)
     if not 0 < args.budget_usd <= BUDGET_CAP:
         raise SystemExit(f'--budget-usd {args.budget_usd:g}: a teacher run spends more than 0 and at most '
                          f'{BUDGET_CAP:g} dollars (A4)')
@@ -171,7 +179,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         raise SystemExit('--max-time-minutes must be positive')
     check_submission(Path(args.submission))
     run_cfg = {'label': label, 'arms': arms, 'task_ids': task_ids, 'samples': args.samples, 'seed': args.seed,
-               'concurrency': args.concurrency, 'budget_usd': args.budget_usd, **train_hashes()}
+               'concurrency': args.concurrency, 'budget_usd': args.budget_usd, 'sweep_arm': args.arm,
+               **train_hashes(args.arm)}
     if args.max_time_minutes is not None:
         run_cfg['max_time_minutes'] = args.max_time_minutes
     run_dir = RUNS_DIR / label
@@ -350,7 +359,10 @@ def summarize_arm(arm_dir: Path, token_budget: int, count_tokens, blocks, task_i
     return {
         'verified': sorted({r['task'] for r in verified}),
         'sessions': len(ran),
-        'skipped_sessions': len(sessions) - len(ran),
+        # A failed install is per task and shared by the arms, so G1 reads it apart from the budget guard's skips.
+        'skipped_sessions': sum(1 for s in sessions if s.get('skipped') and s.get('skipped') != 'install'),
+        'install_skipped': sum(1 for s in sessions if s.get('skipped') == 'install'),
+        'install_failed_tasks': sorted({s['task'] for s in sessions if s.get('skipped') == 'install'}),
         'failed_sessions': len(failed),
         'transient_model_errors': sum(s.get('transient_model_errors') or 0 for s in ran),
         # A task asked but never in sessions.jsonl (a kill of the kernel) is asked and not ran.
@@ -406,7 +418,9 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     for name, arm in arms.items():
         print(f'{name}: asked {arm["tasks_asked"]}, ran {len(arm["ran_tasks"])}, skipped {arm["skipped_sessions"]}, '
               f'failed {arm["failed_sessions"]}, transient model errors {arm["transient_model_errors"]}; '
-              f'{arm["cost_fallback_calls"]} of {arm["calls"]} calls priced by fallback')
+              f'{arm["cost_fallback_calls"]} of {arm["calls"]} calls priced by fallback; '
+              f'{arm["install_skipped"]} sessions skipped for a failed install '
+              f'({len(arm["install_failed_tasks"])} tasks)')
     print(f'wrote {path}')
 
 
@@ -425,6 +439,8 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument('--seed', type=int, default=0, help='recorded in run.json')
     r.add_argument('--kernel', required=True)
     r.add_argument('--key-dataset', action='store_true', help=f'also mount {KEY_DATASET}')
+    r.add_argument('--arm', choices=('plain', 'deps'), default='plain',
+                   help='sweep arm of the tasks: deps installs each task\'s install lines before its sessions')
     r.set_defaults(fn=cmd_run)
     a = sub.add_parser('access', help='push notebooks/teacher/access_check.py under the kernel name')
     a.add_argument('--kernel', required=True)
