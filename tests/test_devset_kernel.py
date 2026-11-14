@@ -581,3 +581,79 @@ def test_soundness_kernel_carries_both_blocks():
     lines = [line.rstrip() for line in text.splitlines()]
     for name in ('shared', 'sweep'):
         assert lines.count(f'# >>> devset:{name}') == 1 and lines.count(f'# <<< devset:{name}') == 1
+
+
+import ast
+
+EVAL = ROOT / 'notebooks' / 'eval' / 'eval.py'
+UNCHANGED = {
+    'results_dir': 'RESULTS', 'submission_dir': 'AGENT_DIR', 'models': 'models', 'sandbox': "'subprocess'",
+    'timeout_seconds': 'timeout_seconds', 'verification_timeout_seconds': '300',
+    'max_time_minutes': 'max_time_minutes', 'max_tool_calls': 'max_tool_calls', 'max_turns': 'max_turns',
+    'task_ids': 'task_ids', 'limits': 'limits', 'generation_constraints': 'gen_constraints',
+    'adapter_manifest': 'adapters',
+    'context_cache_config': 'ContextCacheConfig(min_tokens=2048, ttl_seconds=1800, cache_intervals=10)',
+    'events_compaction_config': ('EventsCompactionConfig(compaction_interval=15, overlap_size=2, '
+                                 'token_threshold=14336, event_retention_size=5)'),
+    'graph_dir': "str(DATA_DIR / 'graphs')", 'embeddings_dir': "str(DATA_DIR / 'embeddings')",
+    'wheels_dir': "DATA_DIR / 'wheels'", 'concurrency': "int(run_cfg.get('concurrency', 1))",
+    'display_mode': "'quiet'", 'verbose': 'False',
+}
+
+
+def test_eval_config_call_changes_only_the_two_source_paths():
+    tree = ast.parse(EVAL.read_text())
+    call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, 'id', '') == 'EvalConfig')
+    keywords = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert keywords.pop('tasks_path') == "source['tasks_path']"
+    assert keywords.pop('snapshots_dir') == "source['snapshots_dir']"
+    assert keywords == UNCHANGED
+
+
+def test_eval_kernel_carries_the_shared_block_and_reads_tasks_from_the_source():
+    text = EVAL.read_text()
+    assert dk.block_of(text, 'shared') and dk.block_of(text, 'sweep') is None
+    assert "load_tasks(DATA_DIR / 'tasks.jsonl')" not in text
+    assert "load_tasks(source['tasks_path'])" in text
+
+
+def eval_selection(tmp_path, fresh_ids=None):
+    """select_tasks of eval.py, taken from the syntax tree and run with stubs for the harness and the log."""
+    from types import SimpleNamespace
+    tree = ast.parse(EVAL.read_text())
+    wanted = {'refuse_session', 'entry_source', 'select_tasks'}
+    module = ast.Module([n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted], [])
+    data, fresh = tmp_path / 'data', tmp_path / 'fresh'
+    data.mkdir()
+    (data / 'tasks.jsonl').write_text('a__b-1\nc__d-2\n')
+    if fresh_ids is not None:
+        fresh.mkdir()
+        (fresh / dk.FRESH_TASK_FILES['fresh-pr']).write_text(''.join(f'{i}\n' for i in fresh_ids))
+    logs = []
+    space = {'sys': sys, 'log': logs.append, 'resolve_source': dk.resolve_source, 'DATA_DIR': data,
+             'FRESH_DIR': fresh if fresh_ids is not None else None, 'FRESH_WORK': tmp_path / 'work', 'SESSION': None,
+             'load_tasks': lambda path: [SimpleNamespace(instance_id=i, repo=i.split('__')[0])
+                                         for i in Path(path).read_text().split()]}
+    exec(compile(module, str(EVAL), 'exec'), space)
+    return space['select_tasks'], logs
+
+
+def test_eval_refuses_a_task_list_that_selects_no_task_of_its_source(tmp_path):
+    select, logs = eval_selection(tmp_path)
+    with pytest.raises(SystemExit):
+        select({'label': 'lab', 'task_ids': ['x__y-9']})
+    assert logs[-1].startswith('session refused, nothing run: lab')
+
+
+def test_eval_selection_that_matches_a_task_or_asks_for_all_is_unchanged(tmp_path):
+    select, logs = eval_selection(tmp_path, fresh_ids=['e__f-3'])
+    assert select({'label': 'lab', 'task_ids': ['c__d-2', 'x__y-9']}) == ['c__d-2']
+    assert select({'label': 'lab', 'task_ids': 'all'}) == ['a__b-1', 'c__d-2']
+    assert select({'label': 'lab'}) == ['a__b-1', 'c__d-2']
+    assert select({'label': 'lab', 'repos': ['c']}) == ['c__d-2']
+    assert select({'label': 'lab', 'source': 'fresh-pr', 'task_ids': ['e__f-3']}) == ['e__f-3']
+    assert logs == ['1 tasks selected', '2 tasks selected', '2 tasks selected', '1 tasks selected', '1 tasks selected']
+    for sel in (['e__f-3', 'x__y-9'], ['x__y-9']):
+        with pytest.raises(SystemExit):
+            select({'label': 'lab', 'source': 'fresh-pr', 'task_ids': sel})
+        assert logs[-1].endswith('a fresh run needs a list of task ids that are all in the task file')

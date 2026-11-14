@@ -617,3 +617,165 @@ def test_pull_of_a_session_with_a_failed_entry_needs_no_force(monkeypatch, tmp_p
     assert json.loads((failed / 'failure.json').read_text())['error'] == "RuntimeError('boom')"
     assert not (failed / 'run_meta.json').exists()
     assert "ref: the entry failed: RuntimeError('boom')" in capsys.readouterr().out
+
+
+def fresh_args(tmp_path, **over):
+    args = run_args(tmp_path, force=False)
+    tasks = tmp_path / 'plain40.txt'
+    tasks.write_text('a__b-1\nc__d-2\n')
+    sound = tmp_path / 'sound_plain.txt'
+    sound.write_text('a__b-1\nc__d-2\ne__f-3\n')
+    args.tasks, args.source, args.arm, args.sound = str(tasks), 'fresh-pr', 'plain', str(sound)
+    for key, value in over.items():
+        setattr(args, key, value)
+    return args
+
+
+def fresh_hashes(source='fresh-pr'):
+    manifest = json.loads((ke.FRESH_LISTS / 'manifest.json').read_text())
+    task_file = {'fresh-pr': 'tasks_pr.jsonl', 'fresh-issue': 'tasks_issue.jsonl'}[source]
+    return {'bundle_sha256': manifest['bundle']['sha256'], 'tasks_sha256': manifest['files'][task_file]['sha256']}
+
+
+def test_fresh_run_writes_the_source_and_mounts_the_dataset(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    ke.cmd_run(fresh_args(tmp_path))
+    cfg = json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())
+    assert cfg == {'label': 'lab', 'concurrency': 1, 'task_ids': ['a__b-1', 'c__d-2'], 'source': 'fresh-pr',
+                   'arm': 'plain', **fresh_hashes()}
+    push = next(c for c in calls if c[:2] == ('kernels', 'push'))
+    kernel_dir = Path(push[push.index('-p') + 1])
+    meta = json.loads((kernel_dir / 'kernel-metadata.json').read_text())
+    base = ke.named_kernel_metadata(json.loads((ke.KERNEL_DIR / 'kernel-metadata.json').read_text()), ke.OWNER,
+                                    'devobot-eval')
+    assert meta == {**base, 'dataset_sources': base['dataset_sources'] + [ke.FRESH_DATASET]}
+    assert (kernel_dir / 'eval.py').read_bytes() == (ke.KERNEL_DIR / 'eval.py').read_bytes()
+
+
+def test_paths_arm_sets_workspace_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    ke.cmd_run(fresh_args(tmp_path, arm='paths'))
+    cfg = json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())
+    assert cfg['arm'] == 'paths' and cfg['workspace_paths'] is True
+
+
+def test_fresh_run_refuses_an_id_outside_the_sound_list(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = fresh_args(tmp_path)
+    Path(args.sound).write_text('a__b-1\n')
+    with pytest.raises(SystemExit, match='c__d-2'):
+        ke.cmd_run(args)
+    assert not any(c[:2] in (('datasets', 'version'), ('kernels', 'push')) for c in calls)
+
+
+def test_fresh_run_refuses_when_the_dataset_is_missing(monkeypatch, tmp_path):
+    calls = []
+    plain = fake_kaggle(calls, COMPLETE)
+
+    def fake(*args, check=True, capture=False):
+        if args[:3] == ('datasets', 'status', ke.FRESH_DATASET):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1, '404 not found', '')
+        return plain(*args, check=check, capture=capture)
+    monkeypatch.setattr(ke, 'kaggle', fake)
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    with pytest.raises(SystemExit, match='devobot-fresh'):
+        ke.cmd_run(fresh_args(tmp_path))
+    assert not any(c[:2] in (('datasets', 'version'), ('kernels', 'push')) for c in calls)
+
+
+def test_fresh_source_needs_an_arm_and_a_task_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    for over in ({'arm': None}, {'tasks': None}):
+        with pytest.raises(SystemExit):
+            ke.cmd_run(fresh_args(tmp_path, **over))
+
+
+def test_run_without_source_pushes_the_kernel_directory_itself(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    ke.cmd_run(run_args(tmp_path, force=False))
+    push = next(c for c in calls if c[:2] == ('kernels', 'push'))
+    assert push[push.index('-p') + 1] == str(ke.KERNEL_DIR)
+
+
+def test_fresh_run_refuses_a_manifest_without_the_task_file_hash(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    lists = tmp_path / 'fresh'
+    lists.mkdir()
+    (lists / 'manifest.json').write_text(json.dumps({
+        'bundle': {'file': 'snapshots.bundle', 'sha256': 'ab'}, 'files': {'tasks_issue.jsonl': {'sha256': 'cd'}}}))
+    monkeypatch.setattr(ke, 'FRESH_LISTS', lists)
+    with pytest.raises(SystemExit, match='tasks_pr.jsonl'):
+        ke.cmd_run(fresh_args(tmp_path))
+    assert calls == []
+    assert not (tmp_path / 'runs').exists()
+
+
+def test_fresh_run_reads_the_sound_list_of_its_arm_by_default(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    lists = tmp_path / 'fresh'
+    lists.mkdir()
+    (lists / 'manifest.json').write_text((ke.FRESH_LISTS / 'manifest.json').read_text())
+    monkeypatch.setattr(ke, 'FRESH_LISTS', lists)
+    with pytest.raises(SystemExit, match='sound_paths.txt'):
+        ke.cmd_run(fresh_args(tmp_path, arm='paths', sound=None))
+    assert calls == [] and not (tmp_path / 'runs').exists()
+    (lists / 'sound_paths.txt').write_text('c__d-2\na__b-1\n')
+    ke.cmd_run(fresh_args(tmp_path, arm='paths', sound=None))
+    assert ('kernels', 'push') in [c[:2] for c in calls]
+
+
+def test_fresh_session_checks_the_ids_of_every_entry(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = fresh_args(tmp_path)
+    make_zip(tmp_path, 'submission.zip')
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('e__f-3\ng__h-4\n')
+    args.and_runs = [f'ref={make_zip(tmp_path)},tasks={outside}']
+    with pytest.raises(SystemExit, match='g__h-4'):
+        ke.cmd_run(args)
+    assert not (tmp_path / 'runs').exists()
+    # An entry cannot name its own source or arm, so every entry runs on the session's.
+    for option in ('source=fresh-issue', 'arm=paths'):
+        args.and_runs = [f'ref={make_zip(tmp_path)},{option}']
+        with pytest.raises(SystemExit, match='unknown'):
+            ke.cmd_run(args)
+    assert not (tmp_path / 'runs').exists()
+    assert not any(c[:2] in (('datasets', 'version'), ('kernels', 'push')) for c in calls)
+    inside = tmp_path / 'inside.txt'
+    inside.write_text('e__f-3\n')
+    args.and_runs = [f'ref={make_zip(tmp_path)},tasks={inside}']
+    ke.cmd_run(args)
+    cfg = json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())
+    assert cfg['source'] == 'fresh-pr' and cfg['arm'] == 'plain'
+    assert cfg['runs'] == [{'label': 'lab', 'submission': 'submission.zip'},
+                           {'label': 'ref', 'submission': 'submission-ref.zip', 'task_ids': ['e__f-3']}]
+
+
+@pytest.mark.parametrize('options', [['--arm', 'paths'], ['--sound', 'sound.txt'], ['--arm', 'plain', '--sound', 's']])
+def test_arm_or_sound_without_source_is_refused_before_anything_happens(monkeypatch, tmp_path, options):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = run_args(tmp_path, force=False)
+    tasks = tmp_path / 'plain40.txt'
+    tasks.write_text('a__b-1\n')
+    monkeypatch.setattr('sys.argv', ['kaggle_eval.py', 'run', '--label', 'lab', '--submission', args.submission,
+                                     '--tasks', str(tasks), *options])
+    with pytest.raises(SystemExit, match='--source'):
+        ke.main()
+    assert calls == [] and not (tmp_path / 'runs').exists()

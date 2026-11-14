@@ -207,7 +207,7 @@ def environment_report() -> dict:
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # Each kernel with the blocks it must carry; any block a kernel carries, it carries exactly once.
-KERNELS = {'notebooks/eval/eval.py': (), 'notebooks/soundness/soundness.py': ('shared', 'sweep')}
+KERNELS = {'notebooks/eval/eval.py': ('shared',), 'notebooks/soundness/soundness.py': ('shared', 'sweep')}
 BLOCKS = ('shared', 'sweep')
 
 

@@ -5,9 +5,13 @@ Inputs (attached to the kernel):
   wheelhouse         /kaggle/input/datasets/metric/gemma-4-developer-agent-wheelhouse
   model weights      /kaggle/input/models/google/gemma-4/other/<model>/2
   run dataset        /kaggle/input/datasets/<owner>/devobot-runs  (submission.zip + run.json)
+  fresh dev set      /kaggle/input/datasets/<owner>/devobot-fresh  (only for a run with a source key)
 
 run.json keys: task_ids (list) or repos (list) or "all", concurrency, label,
 optional overrides max_time_minutes, max_tool_calls, max_turns, timeout_seconds.
+Optional source (fresh-pr or fresh-issue) takes tasks and snapshots from devobot-fresh instead of the
+competition data; then bundle_sha256 and tasks_sha256 must equal the mounted dataset's, arm records the
+sandbox arm, and workspace_paths (true for arm paths) adds the workspace src directory to every sandbox.
 Outputs land in /kaggle/working/results and a results.tar.gz for easy download.
 
 Optional key runs: a list of {label, submission (zip name in the run dataset), and any of the keys
@@ -67,10 +71,145 @@ WORKING = Path('/kaggle/working')
 RUN_DIRS = sorted(Path('/kaggle/input/datasets').glob('*/devobot-runs'))
 assert RUN_DIRS, 'run dataset devobot-runs is not attached'
 RUN_DIR = RUN_DIRS[0]
+# Kaggle mounts a dataset under datasets/<owner>/ or right under the input root.
+FRESH_DIRS = [*sorted(Path('/kaggle/input/datasets').glob('*/devobot-fresh')),
+              *sorted(Path('/kaggle/input').glob('devobot-fresh'))]
+FRESH_DIR = FRESH_DIRS[0] if FRESH_DIRS else None
+FRESH_WORK = Path('/tmp/fresh')
 
 
 def log(msg: str) -> None:
     print(f'[{time.time() - T_START:7.0f}s] {msg}', flush=True)
+
+
+# >>> devset:shared
+import hashlib
+import json
+import re
+import shutil
+import tarfile
+from collections.abc import Container
+from pathlib import Path
+
+FRESH_TASK_FILES = {'fresh-pr': 'tasks_pr.jsonl', 'fresh-issue': 'tasks_issue.jsonl'}
+SNAPSHOT_MEMBER = re.compile(r'[A-Za-z0-9._-]+\.tgz')
+UNPACKED_MARKER = '.bundle.sha256'
+# The name sorts before the harness's _host_env.pth: site reads .pth files in name order, and a host
+# package of the same name would otherwise shadow the workspace's src directory.
+WORKSPACE_PTH = '00_workspace_paths.pth'
+VENV_PYTEST = '#!/bin/sh\nexec python3 -m pytest "$@"\n'
+
+
+def resolve_source(name: str | None, data_dir: Path, fresh_dir: Path | None, work_dir: Path) -> dict:
+    """Task file and snapshot directory of a task source; None is the competition mount."""
+    if name in (None, 'competition'):
+        return {'name': 'competition', 'tasks_path': data_dir / 'tasks.jsonl',
+                'snapshots_dir': data_dir / 'snapshots', 'fresh': False}
+    if name not in FRESH_TASK_FILES:
+        raise ValueError(f'unknown task source {name!r}, expected competition or one of {sorted(FRESH_TASK_FILES)}')
+    if fresh_dir is None:
+        raise ValueError(f'task source {name} needs the devobot-fresh dataset, which is not mounted')
+    return {'name': name, 'tasks_path': fresh_dir / FRESH_TASK_FILES[name],
+            'snapshots_dir': work_dir / 'snapshots', 'fresh': True}
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_member(name: str, is_file: bool, ids: Container[str] | None, bundle: Path) -> None:
+    if not is_file or not SNAPSHOT_MEMBER.fullmatch(name) or (ids is not None and name[:-len('.tgz')] not in ids):
+        raise ValueError(f'{bundle.name}: unexpected member {name!r}, expected <id>.tgz files of manifest ids only')
+
+
+def extract_bundle(bundle: Path, dest: Path, ids: Container[str] | None = None) -> None:
+    """Write every member of the bundle into dest, after checking that each is a plain snapshot file."""
+    with tarfile.open(bundle) as tar:
+        members = tar.getmembers()
+        for member in members:
+            check_member(member.name, member.isreg(), ids, bundle)
+        dest.mkdir(parents=True, exist_ok=True)
+        for member in members:
+            with tar.extractfile(member) as src, (dest / member.name).open('wb') as out:
+                for chunk in iter(lambda: src.read(1 << 20), b''):
+                    out.write(chunk)
+
+
+def copy_bundle_dir(bundle: Path, dest: Path, ids: Container[str]) -> None:
+    """The same for a bundle that Kaggle unpacked into a directory of snapshot files."""
+    entries = sorted(bundle.iterdir())
+    for entry in entries:
+        check_member(entry.name, entry.is_file() and not entry.is_symlink(), ids, bundle)
+    dest.mkdir(parents=True, exist_ok=True)
+    for entry in entries:
+        shutil.copyfile(entry, dest / entry.name)
+
+
+def unpack_snapshots(fresh_dir: Path, work_dir: Path, wanted: list[str] | None = None) -> int:
+    """Check and unpack the snapshot bundle into work_dir/snapshots; return the number of snapshot files."""
+    manifest = json.loads((fresh_dir / 'manifest.json').read_text())
+    tasks = manifest['tasks']
+    ids = list(tasks) if wanted is None else wanted
+    missing = [i for i in ids if i not in tasks]
+    if missing:
+        raise ValueError(f'task ids not in the fresh manifest: {", ".join(missing)}')
+    bundle = fresh_dir / manifest['bundle']['file']
+    dest = work_dir / 'snapshots'
+    marker = dest / UNPACKED_MARKER
+    if bundle.is_dir():
+        # No bundle hash to compare here, so every file is copied and the per-snapshot hashes below decide.
+        marker.unlink(missing_ok=True)
+        copy_bundle_dir(bundle, dest, tasks)
+    else:
+        bundle_sha = file_sha256(bundle)
+        if bundle_sha != manifest['bundle']['sha256']:
+            raise ValueError(
+                f'{bundle.name}: sha256 {bundle_sha} differs from the manifest {manifest["bundle"]["sha256"]}')
+        if not marker.is_file() or marker.read_text().strip() != bundle_sha:
+            marker.unlink(missing_ok=True)
+            extract_bundle(bundle, dest, tasks)
+            marker.write_text(bundle_sha + '\n')
+    for task_id in ids:
+        snapshot = dest / f'{task_id}.tgz'
+        if not snapshot.is_file():
+            raise ValueError(f'{task_id}: snapshot {snapshot.name} missing after unpacking')
+        if file_sha256(snapshot) != tasks[task_id]['snapshot_sha256']:
+            raise ValueError(f'{task_id}: snapshot {snapshot.name} differs from the manifest sha256')
+    return sum(1 for _ in dest.glob('*.tgz'))
+
+
+def add_workspace_paths(manager, extra_dirs: tuple[str, ...] = ()) -> None:
+    """Make each new sandbox import from <workspace>/src and run the venv's interpreter for a bare pytest."""
+    # The harness skips its install steps by this class name, so a subclass or another manager is refused.
+    if type(manager).__name__ != 'SubprocessManager':
+        raise RuntimeError(f'add_workspace_paths needs a SubprocessManager, got {type(manager).__name__}')
+    plain_start = manager.start
+
+    def start() -> str:
+        sandbox_id = plain_start()
+        paths = manager.sandboxes[sandbox_id]
+        site_dirs = list(paths['venv'].glob('lib/python*/site-packages'))
+        if not site_dirs:
+            # Without the file the sandbox would run as the plain arm while its rows say paths.
+            manager.stop(sandbox_id)
+            raise RuntimeError(
+                f'sandbox {sandbox_id}: no lib/python*/site-packages in {paths["venv"]} for {WORKSPACE_PTH}')
+        lines = [str(paths['workspace'] / 'src'), *extra_dirs]
+        for site_dir in site_dirs:
+            (site_dir / WORKSPACE_PTH).write_text('\n'.join(lines) + '\n')
+        for name in ('pytest', 'py.test'):
+            script = paths['venv'] / 'bin' / name
+            script.unlink(missing_ok=True)
+            script.write_text(VENV_PYTEST)
+            script.chmod(0o755)
+        return sandbox_id
+
+    manager.start = start
+# <<< devset:shared
 
 
 # The wheelhouse is built for CPython 3.12. A kernel that lost the starter's image pin
@@ -169,6 +308,13 @@ def _note_agent_run(task_id: str, context, entered: float, out, raised) -> None:
             log(f'agent record {task_id}: {e!r}')
         except Exception:
             pass
+    # One line per finished task, so a run whose tasks give no usable patch shows it while it runs.
+    try:
+        error = str(run.get('agent_error') or run.get('raised') or 'none')[:200]
+        log(f'{label} {task_id}: patch_chars {run.get("patch_chars")}, agent_error {error}, '
+            f'agent_s {run.get("agent_s")}')
+    except Exception:
+        pass
 
 
 class RecordingEvaluator(Evaluator):
@@ -384,8 +530,16 @@ def refuse_session(reason: str) -> None:
     sys.exit(1)
 
 
+def entry_source(cfg: dict) -> dict:
+    try:
+        return resolve_source(cfg.get('source'), DATA_DIR, FRESH_DIR, FRESH_WORK)
+    except Exception as e:
+        refuse_session(f'{cfg.get("label", "run")}: {type(e).__name__}: {e}')
+
+
 def select_tasks(cfg: dict) -> list:
-    tasks = load_tasks(DATA_DIR / 'tasks.jsonl')
+    source = entry_source(cfg)
+    tasks = load_tasks(source['tasks_path'])
     sel = cfg.get('task_ids')
     if sel and sel != 'all':
         wanted = set(sel)
@@ -393,6 +547,11 @@ def select_tasks(cfg: dict) -> list:
     elif cfg.get('repos'):
         wanted = set(cfg['repos'])
         tasks = [t for t in tasks if t.repo in wanted]
+    if source['fresh'] and (not isinstance(sel, list) or len(tasks) != len(set(sel))):
+        refuse_session(f'{cfg.get("label", "run")}: a fresh run needs a list of task ids that are all in the task file')
+    if sel and sel != 'all' and not tasks:
+        # An empty task_ids is no filter to the harness (swegemma/evaluate.py:399): it would run every task.
+        refuse_session(f'{cfg.get("label", "run")}: no id of the task list is in the task file of source {source["name"]}')
     if cfg.get('limit'):
         tasks = tasks[: int(cfg['limit'])]
     ids = [t.instance_id for t in tasks]
@@ -439,6 +598,25 @@ if SESSION:
     for cfg, ids in zip(ENTRIES, ENTRY_TASK_IDS):
         if not ids or cfg.get('task_ids') == []:
             refuse_session(f'{cfg["label"]} selects no tasks')
+
+FRESH_HASHES = {}
+for cfg, ids in zip(ENTRIES, ENTRY_TASK_IDS):
+    source = entry_source(cfg)
+    if cfg.get('workspace_paths') and not source['fresh']:
+        refuse_session(f'{cfg.get("label", "run")}: workspace_paths is for fresh sources only')
+    if source['fresh']:
+        log(f'{cfg.get("label", "run")}: task source {source["name"]} from {FRESH_DIR}')
+        try:
+            # The launcher checked the task list against the dataset version these hashes name.
+            mounted = {'bundle_sha256': json.loads((FRESH_DIR / 'manifest.json').read_text())['bundle']['sha256'],
+                       'tasks_sha256': file_sha256(source['tasks_path'])}
+            differ = {k: (cfg.get(k), v) for k, v in mounted.items() if cfg.get(k) != v}
+            if differ:
+                refuse_session(f'{cfg.get("label", "run")}: run.json and the mounted dataset differ in {differ}')
+            log(f'fresh snapshots ready: {unpack_snapshots(FRESH_DIR, FRESH_WORK, wanted=ids)}')
+        except Exception as e:
+            refuse_session(f'{cfg.get("label", "run")}: {type(e).__name__}: {e}')
+        FRESH_HASHES[cfg.get('label', 'run')] = mounted
 
 gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
 log(f'GPUs: {gpu_count} ' + ', '.join(torch.cuda.get_device_name(i) for i in range(gpu_count)))
@@ -591,6 +769,10 @@ def write_run_meta(result, eval_s: float, resolved: int) -> None:
         'recording': lambda: {'agent_hook': any(run.get('recorded') for run in AGENT_RUNS.values()),
                               'llm_tap': TAP_INSTALLED, 'strip_hook': True},
     }
+    if run_cfg.get('source'):
+        run_fields['task_source'] = lambda: run_cfg['source']
+        run_fields['bundle_sha256'] = lambda: FRESH_HASHES[label]['bundle_sha256']
+        run_fields['tasks_sha256'] = lambda: FRESH_HASHES[label]['tasks_sha256']
     if SESSION:
         run_fields['session_labels'] = lambda: [c['label'] for c in ENTRIES]
         run_fields['session_index'] = lambda: session_index
@@ -655,9 +837,10 @@ for session_index, run_cfg in enumerate(ENTRIES):
     log(f'budgets: {timeout_seconds}s cmd, {max_tool_calls} calls, {max_time_minutes} min, {max_turns} turns')
 
     limits, gen_constraints = build_submission_limits()
+    source = entry_source(run_cfg)
     eval_config = EvalConfig(
-        tasks_path=DATA_DIR / 'tasks.jsonl',
-        snapshots_dir=DATA_DIR / 'snapshots',
+        tasks_path=source['tasks_path'],
+        snapshots_dir=source['snapshots_dir'],
         results_dir=RESULTS,
         submission_dir=AGENT_DIR,
         models=models,
@@ -685,7 +868,10 @@ for session_index, run_cfg in enumerate(ENTRIES):
     # 5. Run. Whatever fails after the evaluation starts, the harness output still reaches results.tar.gz.
     t_eval = time.time()
     try:
-        result = asyncio.run(RecordingEvaluator(eval_config).run())
+        evaluator = RecordingEvaluator(eval_config)
+        if run_cfg.get('workspace_paths'):
+            add_workspace_paths(evaluator.sandbox)
+        result = asyncio.run(evaluator.run())
         eval_s = time.time() - t_eval
         resolved = sum(1 for r in result.task_results if r.resolved)
         log(f'resolved {resolved}/{len(result.task_results)} in {eval_s:.0f}s wall '

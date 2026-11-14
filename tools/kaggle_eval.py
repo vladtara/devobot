@@ -14,6 +14,8 @@ run's unless given. Every label gets its own results/kaggle/<label>/, and `pull`
 session places all of their outputs.
 
 `--kernel NAME` runs under another kernel name so two runs can be in flight.
+`--source fresh-pr --arm plain --tasks FILE` runs on the fresh dev set from other repositories: every
+task id of the session must be in the arm's sound list, and the kernel also mounts <owner>/devobot-fresh.
 `run` refuses to push over a kernel that is running or queued, or to reuse a label
 that already has output, unless --force. A kernel keeps only its latest run, so
 `pull` downloads next to the label's output/, and moves the files in only when
@@ -34,12 +36,16 @@ import time
 import zipfile
 from pathlib import Path
 
+from devset_kernel import FRESH_TASK_FILES
+
 ROOT = Path(__file__).resolve().parent.parent
 KERNEL_DIR = ROOT / 'notebooks' / 'eval'
 RUNS_DIR = ROOT / 'results' / 'kaggle'
 OWNER = os.environ.get('KAGGLE_OWNER', 'surtrootsurtroot')
 DATASET = f'{OWNER}/devobot-runs'
 DEFAULT_KERNEL = 'devobot-eval'
+FRESH_DATASET = f'{OWNER}/devobot-fresh'
+FRESH_LISTS = ROOT / 'data' / 'fresh'
 ACCELERATOR = os.environ.get('KAGGLE_ACCELERATOR', 'NvidiaL4')
 # The same pattern eval.py applies, because a label becomes a directory name there too.
 LABEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -63,14 +69,16 @@ def named_kernel_metadata(base: dict, owner: str, name: str) -> dict:
     return {**base, 'id': f'{owner}/{name}', 'title': name}
 
 
-def prepare_named_kernel(src: Path, dest: Path, owner: str, name: str) -> Path:
+def prepare_named_kernel(src: Path, dest: Path, owner: str, name: str, extra_datasets: tuple[str, ...] = ()) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
     shutil.copy(src / 'eval.py', dest / 'eval.py')
     base = json.loads((src / 'kernel-metadata.json').read_text())
-    (dest / 'kernel-metadata.json').write_text(
-        json.dumps(named_kernel_metadata(base, owner, name), indent=2) + '\n')
+    meta = named_kernel_metadata(base, owner, name)
+    if extra_datasets:
+        meta['dataset_sources'] = [*meta['dataset_sources'], *extra_datasets]
+    (dest / 'kernel-metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
     return dest
 
 
@@ -163,8 +171,8 @@ def kaggle(*args: str, check: bool = True, capture: bool = False) -> subprocess.
     return subprocess.run(cmd, check=check, text=True, capture_output=capture)
 
 
-def dataset_exists() -> bool:
-    res = kaggle('datasets', 'status', DATASET, check=False, capture=True)
+def dataset_exists(dataset: str = DATASET) -> bool:
+    res = kaggle('datasets', 'status', dataset, check=False, capture=True)
     return res.returncode == 0 and 'not found' not in (res.stdout + res.stderr).lower()
 
 
@@ -191,6 +199,41 @@ def check_kernel_free(slug: str) -> None:
         raise SystemExit(f'could not read the status of {slug}: {text.strip()[:200]}')
 
 
+def fresh_keys(args: argparse.Namespace, extra: list[tuple[dict, Path]]) -> dict:
+    """run.json keys of a run on the fresh dev set, after its task lists, sound list and dataset are checked."""
+    source, arm = getattr(args, 'source', None), getattr(args, 'arm', None)
+    if source is None:
+        # Without a source the kernel ignores both and runs the competition tasks, often all of them.
+        if arm or getattr(args, 'sound', None):
+            raise SystemExit('--arm and --sound belong to a fresh run and need --source')
+        return {}
+    if not arm or not args.tasks:
+        raise SystemExit(f'--source {source} needs --arm and --tasks')
+    sound_file = Path(getattr(args, 'sound', None) or FRESH_LISTS / f'sound_{arm}.txt')
+    try:
+        sound = set(read_task_ids(str(sound_file)))
+    except OSError as e:
+        raise SystemExit(f'cannot read the sound list of arm {arm}: {e}')
+    # An --and entry cannot set source or arm (parse_and refuses both), so all entries share the session's.
+    lists = {args.label: read_task_ids(args.tasks), **{e['label']: e['task_ids'] for e, _ in extra if 'task_ids' in e}}
+    outside = {each: [i for i in ids if i not in sound] for each, ids in lists.items()}
+    if any(outside.values()):
+        raise SystemExit(f'task ids outside {sound_file}: ' +
+                         '; '.join(f'{each}: {", ".join(ids)}' for each, ids in outside.items() if ids))
+    task_file = FRESH_TASK_FILES[source]
+    try:
+        manifest = json.loads((FRESH_LISTS / 'manifest.json').read_text())
+        hashes = {'bundle_sha256': manifest['bundle']['sha256'], 'tasks_sha256': manifest['files'][task_file]['sha256']}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f'{FRESH_LISTS / "manifest.json"} gives no sha256 of the bundle and {task_file}: {e!r}')
+    if not dataset_exists(FRESH_DATASET):
+        raise SystemExit(f'dataset {FRESH_DATASET} does not exist; the kernel would have no tasks to read')
+    keys = {'source': source, 'arm': arm, **hashes}
+    if arm == 'paths':
+        keys['workspace_paths'] = True
+    return keys
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     label = args.label
     name = validate_kernel_name(args.kernel)
@@ -207,6 +250,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     for each in labels:
         if (RUNS_DIR / each / 'output').exists() and not args.force:
             raise SystemExit(f'{each} already has output/ from an earlier run; choose a new label or pass --force')
+    fresh = fresh_keys(args, extra)
     if not args.force:
         check_kernel_free(slug)
     upload = run_dir / 'upload'
@@ -230,6 +274,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         v = getattr(args, k)
         if v is not None:
             run_cfg[k] = v
+    run_cfg.update(fresh)
     if extra:
         run_cfg['runs'] = [{'label': label, 'submission': 'submission.zip'}, *(entry for entry, _ in extra)]
     (upload / 'run.json').write_text(json.dumps(run_cfg, indent=1))
@@ -248,8 +293,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     wait_dataset_ready()
 
     kernel_dir = KERNEL_DIR
-    if name != DEFAULT_KERNEL:
-        kernel_dir = prepare_named_kernel(KERNEL_DIR, run_dir / 'kernel', OWNER, name)
+    if name != DEFAULT_KERNEL or fresh:
+        kernel_dir = prepare_named_kernel(KERNEL_DIR, run_dir / 'kernel', OWNER, name,
+                                          extra_datasets=(FRESH_DATASET,) if fresh else ())
     push = ['kernels', 'push', '-p', str(kernel_dir)]
     if ACCELERATOR:
         push += ['--accelerator', ACCELERATOR]
@@ -437,6 +483,11 @@ def main() -> None:
     r.add_argument('--and', dest='and_runs', action='append', metavar='LABEL=ZIP[,OPTION=VALUE]',
                    help='one more run in the same kernel session; options: tasks=FILE, concurrency=N, '
                         'max-time-minutes=X, max-tool-calls=N, max-turns=N, timeout-seconds=N')
+    r.add_argument('--source', choices=sorted(FRESH_TASK_FILES),
+                   help='run on the fresh dev set with this task file (needs --arm and --tasks)')
+    r.add_argument('--arm', choices=('plain', 'paths'),
+                   help='sandbox arm of a fresh run; paths adds the workspace src directory to each sandbox')
+    r.add_argument('--sound', help='sound list of the arm (default: data/fresh/sound_<arm>.txt)')
     r.add_argument('--timeout-hours', type=float, help='kernel run limit')
     r.add_argument('--kernel', default=DEFAULT_KERNEL, help='kernel name (default: %(default)s)')
     r.add_argument('--force', action='store_true',
