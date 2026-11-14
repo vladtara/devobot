@@ -8,6 +8,11 @@ and the agent identity in the organizers' form. It writes two task files with th
 fields and an empty patch (pull request text or issue text as the statement), keeps the gold patches
 apart, and checks first that the task rows equal the pinned upstream parquet files.
 
+`pool` does the same for the training pool of tools/train_exclude.py, which has no third-party manifest: it
+fetches each base commit from the repository the pool names, refuses any other commit, records the tree it got
+and takes every row from the upstream parquet files that the exclusion report pins. A task whose fetch fails
+is listed under `skipped` in the manifest and left out of every other file.
+
 The dataset folder is read as data only. No repository code is run and no submodule is fetched.
 """
 
@@ -51,6 +56,7 @@ COMPARED_FIELDS = ('base_commit', 'patch', 'test_patch', 'problem_statement', 'c
 UPSTREAM_COLUMNS = ['instance_id', 'repo', *COMPARED_FIELDS, 'pr_description']
 UPSTREAM_SPLITS = ('train', 'test')
 KAGGLE_DATASET = 'dmitriigluzdov/gemma-4-task-soundness-and-local-results'
+GITHUB_URL = 'https://github.com/{}.git'
 HEX40 = re.compile(r'[0-9a-f]{40}')
 SAFE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 
@@ -95,8 +101,11 @@ def pack(work: Path, dest: Path) -> None:
         raise BuildError(f'tar exited {tar.returncode} for {work}')
 
 
-def build_snapshot(url: str, base_commit: str, tree: str, dest: Path, work_root: Path) -> dict:
-    """Shallow-fetch the base commit, check commit, tree and a clean status, and pack the work tree with .git."""
+def build_snapshot(url: str, base_commit: str, tree: str | None, dest: Path, work_root: Path) -> dict:
+    """Shallow-fetch the base commit, check commit, tree and a clean status, and pack the work tree with .git.
+
+    With tree None there is no tree to compare with, and the result records the one that came.
+    """
     work_root.mkdir(parents=True, exist_ok=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=dest.name + '.', dir=work_root))
@@ -110,7 +119,7 @@ def build_snapshot(url: str, base_commit: str, tree: str, dest: Path, work_root:
         if head != base_commit:
             raise BuildError(f'{url}: HEAD is {head}, expected base commit {base_commit}')
         got_tree = git('-C', str(work), 'rev-parse', 'HEAD^{tree}').decode().strip()
-        if got_tree != tree:
+        if tree is not None and got_tree != tree:
             raise BuildError(f'{url}: tree of {base_commit} is {got_tree}, expected tree {tree}')
         status = git('-C', str(work), 'status', '--porcelain')
         if status:
@@ -131,7 +140,7 @@ def build_snapshot(url: str, base_commit: str, tree: str, dest: Path, work_root:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return {'snapshot_sha256': sha256_file(dest), 'snapshot_bytes': dest.stat().st_size, 'files': files,
-            'has_src_dir': has_src_dir}
+            'has_src_dir': has_src_dir, 'tree': got_tree}
 
 
 def pr_statement(pr_description: str) -> str:
@@ -242,7 +251,8 @@ def id_set_problems(ids: set[str], folders: list[Path]) -> list[str]:
     for folder in folders:
         path = folder / 'manifest.json'
         if path.is_file():
-            present = set(json.loads(path.read_text())['tasks'])
+            described = json.loads(path.read_text())
+            present = set(described['tasks']) | set(described.get('skipped', {}))
             if present != ids:
                 problems.append(f'{path} describes {tasks_word(len(present))}, this run builds a different set of '
                                 f'{tasks_word(len(ids))}; pass --replace to overwrite it')
@@ -253,12 +263,21 @@ def write_jsonl(path: Path, records: list[dict]) -> None:
     path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
 
 
-def notice_text(manifest: dict, revision: str) -> str:
+def repository_lines(manifest: dict) -> list[str]:
     repos: dict[str, dict] = {}
     for task in manifest['tasks'].values():
         entry = repos.setdefault(task['repo'], {'canonical': task['canonical_repo'], 'licenses': set(), 'tasks': 0})
         entry['licenses'].add(task['license'])
         entry['tasks'] += 1
+    lines = []
+    for repo in sorted(repos):
+        entry = repos[repo]
+        name = repo if entry['canonical'] == repo else f'{repo} (now {entry["canonical"]})'
+        lines.append(f'- {name}: {", ".join(sorted(entry["licenses"]))}, {tasks_word(entry["tasks"])}')
+    return lines
+
+
+def notice_text(manifest: dict, revision: str) -> str:
     lines = [
         '# Notice',
         '',
@@ -272,12 +291,7 @@ def notice_text(manifest: dict, revision: str) -> str:
         '',
         'The snapshots hold source code of these repositories at the base commits, under their own licences:',
         '',
-    ]
-    for repo in sorted(repos):
-        entry = repos[repo]
-        name = repo if entry['canonical'] == repo else f'{repo} (now {entry["canonical"]})'
-        lines.append(f'- {name}: {", ".join(sorted(entry["licenses"]))}, {tasks_word(entry["tasks"])}')
-    lines += [
+        *repository_lines(manifest),
         '',
         'Changes we made:',
         '',
@@ -380,6 +394,152 @@ def build_all(args: argparse.Namespace) -> int:
     return 0
 
 
+def pool_problems(pool: list[dict], upstream: dict[str, dict]) -> list[str]:
+    """Pool values become git arguments, URLs and file names; the rows must be the upstream rows they name."""
+    problems = []
+    seen = set()
+    for row in pool:
+        task_id = str(row.get('instance_id'))
+        if not SAFE_NAME.fullmatch(task_id):
+            problems.append(f'{task_id!r}: instance_id is not a plain file name')
+        if task_id in seen:
+            problems.append(f'{task_id}: listed twice')
+        seen.add(task_id)
+        if not HEX40.fullmatch(str(row.get('base_commit'))):
+            problems.append(f'{task_id}: base_commit {row.get("base_commit")!r} is not 40 hex digits')
+        parts = str(row.get('repo')).split('/')
+        if len(parts) != 2 or not all(SAFE_NAME.fullmatch(p) for p in parts):
+            problems.append(f'{task_id}: repo {row.get("repo")!r} is not owner/name')
+        up = upstream.get(task_id)
+        if up is None:
+            problems.append(f'{task_id}: not in the upstream files')
+        elif (up['repo'], up['base_commit']) != (row.get('repo'), row.get('base_commit')):
+            problems.append(f'{task_id}: repo or base_commit differs from the upstream row')
+    return problems
+
+
+def pinned_problems(report: dict, upstream_dir: Path) -> list[str]:
+    """The upstream files must be the ones tools/train_exclude.py drew the pool from."""
+    problems = []
+    for split in UPSTREAM_SPLITS:
+        name = f'{split}.parquet'
+        got, pinned = sha256_file(upstream_dir / name), report.get('upstream_sha256', {}).get(name)
+        if got != pinned:
+            problems.append(f'{name} has sha256 {got}, the exclusion report pins {pinned}')
+    return problems
+
+
+def skip_reason(exc: BuildError, out: Path) -> str:
+    # The git command line names the work folder, and the manifest goes to Kaggle without local paths.
+    return str(exc).replace(str(out), '<out>').replace(str(Path.home()), '~')[:500]
+
+
+def pool_notice_text(manifest: dict, revision: str) -> str:
+    return '\n'.join([
+        '# Notice',
+        '',
+        'This data set is derived from the collection `whitecircle/swe-rebench-v2-clean-python-tasks` on Hugging '
+        f'Face at revision `{revision}` (CC-BY-4.0, derived from SWE-rebench V2): the task rows, including the '
+        'pull request descriptions, of the tasks in the training pool.',
+        '',
+        'The snapshots hold source code of these repositories at the base commits, under their own licences:',
+        '',
+        *repository_lines(manifest),
+        '',
+        'Changes we made:',
+        '',
+        '- Snapshots built from GitHub at the base commits as a work tree with `.git` (one shallow commit, the '
+        'agent identity in `.git/config`). The commit is checked against the base commit of the task row; the '
+        'tree is recorded as fetched.',
+        '- `tasks_pr.jsonl` takes its statements from the upstream `pr_description` (title, a blank line, the '
+        'body); `tasks_issue.jsonl` keeps the upstream `problem_statement`.',
+        '- Gold patches are kept apart in `gold.jsonl`; both task files carry an empty `patch`. `FAIL_TO_PASS` '
+        'and `PASS_TO_PASS` are left out of the task files.',
+        '- Tasks whose base commit could not be fetched are left out and listed under `skipped` in `manifest.json`.',
+        '',
+    ])
+
+
+def build_pool(args: argparse.Namespace) -> int:
+    pool = [json.loads(line) for line in args.ids.read_text().splitlines() if line.strip()]
+    report_path = args.ids.with_name('exclusion_report.json')
+    if not report_path.is_file():
+        print(f'PROBLEM: {report_path} is missing; it pins the upstream files the pool was drawn from')
+        return 1
+    report = json.loads(report_path.read_text())
+    upstream = load_upstream(args.upstream)
+    problems = pinned_problems(report, args.upstream) + pool_problems(pool, upstream)
+    if not problems and not args.replace:
+        problems = id_set_problems({r['instance_id'] for r in pool},
+                                   [f for f in (args.out, args.versioned) if f is not None])
+    for p in problems:
+        print(f'PROBLEM: {p}')
+    if problems:
+        return 1
+    snapshots = args.out / 'snapshots'
+    work_root = args.out / 'work'
+
+    def one(row: dict) -> dict:
+        return build_snapshot(GITHUB_URL.format(row['repo']), row['base_commit'], None,
+                              snapshots / f'{row["instance_id"]}.tgz', work_root)
+
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = {r['instance_id']: executor.submit(one, r) for r in pool}
+    built, skipped = {}, {}
+    for task_id, future in futures.items():
+        try:
+            built[task_id] = future.result()
+        except BuildError as exc:
+            skipped[task_id] = skip_reason(exc, args.out)
+    shutil.rmtree(work_root, ignore_errors=True)
+    for task_id, reason in skipped.items():
+        print(f'SKIPPED: {task_id}: {reason}')
+    if not built:
+        print('PROBLEM: no snapshot was built; nothing written')
+        return 1
+
+    rows = [{**upstream[r['instance_id']], 'hints_text': ''} for r in pool if r['instance_id'] in built]
+    licences = {r['instance_id']: r['license'] for r in pool}
+    statements = {r['instance_id']: pr_statement(r['pr_description']) for r in rows}
+    pr_records = [task_record(r, statements[r['instance_id']]) for r in rows]
+    write_jsonl(args.out / 'tasks_pr.jsonl', pr_records)
+    write_jsonl(args.out / 'tasks_issue.jsonl', [task_record(r, r['problem_statement']) for r in rows])
+    write_jsonl(args.out / 'gold.jsonl', [{'instance_id': r['instance_id'], 'patch': r['patch']} for r in rows])
+    write_jsonl(args.out / 'tasks_local.jsonl', [{**rec, 'patch': r['patch']} for rec, r in zip(pr_records, rows)])
+    bundle = args.out / 'snapshots.bundle'
+    bundle_sha = make_bundle(snapshots, bundle, list(built))
+
+    manifest = {
+        'bundle': {'file': bundle.name, 'sha256': bundle_sha, 'bytes': bundle.stat().st_size},
+        'files': {name: {'sha256': sha256_file(args.out / name)} for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl')},
+        'upstream': {'revision': report.get('upstream_revision'),
+                     **{f'{s}_sha256': sha256_file(args.upstream / f'{s}.parquet') for s in UPSTREAM_SPLITS}},
+        'tasks': {},
+        'skipped': skipped,
+    }
+    for r in rows:
+        task_id, info = r['instance_id'], built[r['instance_id']]
+        manifest['tasks'][task_id] = {
+            'repo': r['repo'], 'canonical_repo': r['repo'], 'base_commit': r['base_commit'], 'tree': info['tree'],
+            'license': licences[task_id], 'snapshot_sha256': info['snapshot_sha256'],
+            'snapshot_bytes': info['snapshot_bytes'], 'has_src_dir': info['has_src_dir'],
+            'gold_async': touches_async(r['patch']), 'pr_chars': len(statements[task_id]),
+        }
+    manifest_text = json.dumps(manifest, indent=2) + '\n'
+    notice = pool_notice_text(manifest, str(report.get('upstream_revision')))
+    for folder in (args.out, args.versioned):
+        if folder is None:
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'manifest.json').write_text(manifest_text, encoding='utf-8')
+        (folder / 'NOTICE.md').write_text(notice, encoding='utf-8')
+    src_count = sum(info['has_src_dir'] for info in built.values())
+    print(f'{len(built)} snapshots at their base commits, {len(skipped)} skipped, '
+          f'{len({r["repo"] for r in rows})} repositories; {src_count} have a top-level src directory')
+    print(f'bundle {bundle.stat().st_size} bytes, sha256 {bundle_sha}')
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='command', required=True)
@@ -393,8 +553,20 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument('--task-id', action='append', default=[], help='build only this task (repeatable)')
     run.add_argument('--replace', action='store_true',
                      help='overwrite a build in --out or --versioned whose manifest holds another id set')
+    run.set_defaults(fn=build_all)
+    pool = sub.add_parser('pool', help='build snapshots, task files, bundle, manifest and notice of the training pool')
+    pool.add_argument('--ids', type=Path, required=True,
+                      help='pool list of tools/train_exclude.py; exclusion_report.json beside it pins the upstream')
+    pool.add_argument('--upstream', type=Path, required=True, help='folder holding train.parquet and test.parquet')
+    pool.add_argument('--out', type=Path, required=True, help='output folder for the large files')
+    pool.add_argument('--versioned', type=Path, default=None,
+                      help='folder that gets copies of manifest.json and NOTICE.md')
+    pool.add_argument('--workers', type=int, default=4)
+    pool.add_argument('--replace', action='store_true',
+                      help='overwrite a build in --out or --versioned whose manifest holds another id set')
+    pool.set_defaults(fn=build_pool)
     args = ap.parse_args(argv)
-    sys.exit(build_all(args))
+    sys.exit(args.fn(args))
 
 
 if __name__ == '__main__':

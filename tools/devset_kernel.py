@@ -7,7 +7,7 @@ differs. Both exit 1 without writing when a kernel misses a block it must carry 
 Blocks use the standard library only and do nothing at import.
 
   shared: task source paths, checked unpacking of the snapshot bundle, the workspace path wrapper
-  sweep:  the soundness sweep plan, failure labels, the environment report
+  sweep:  the task sets a sweep can mount, the soundness sweep plan, failure labels, the environment report
   probe:  the vLLM build and log facts, the adapter probe of gate G0, the model's small files, one raw turn
 """
 
@@ -151,12 +151,25 @@ import importlib.metadata
 import re
 import subprocess
 import sys
+from collections.abc import Container
 
+# (task dataset, gold dataset) of each task set a sweep can take.
+SOURCE_SETS = (('devobot-fresh', 'devobot-fresh-gold'), ('devobot-train', 'devobot-train-gold'))
 FAILURE_PATTERNS = (
     (re.compile(r"No module named '([^']+)'"), 'module:{0}'),
     (re.compile(r"fixture '([^']+)' not found"), 'fixture:{0}'),
     (re.compile(r"cannot import name '([^']+)' from '([^']+)'"), 'import:{1}.{0}'),
 )
+
+
+def mounted_set(mounted: Container[str]) -> tuple[str, str] | None:
+    """The one set whose task dataset is mounted; None means the competition tasks."""
+    found = [pair for pair in SOURCE_SETS if pair[0] in mounted]
+    if len(found) > 1:
+        # One sweep reads one manifest, and its rows would not say which set a task came from.
+        raise ValueError(f'task datasets of more than one set are mounted: {", ".join(p[0] for p in found)}; '
+                         'mount one set per sweep')
+    return found[0] if found else None
 
 
 def sweep_plan(ids: list[str], manifest: dict | None) -> list[tuple[str, str]]:

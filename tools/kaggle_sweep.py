@@ -15,6 +15,10 @@ task counts as sound only when every label agrees.
 
 `version --message M` uploads the staged folders as new versions after a rebuild of the bundle. `run` is
 refused until `create` or `version` has listed both datasets and found the bundle and the gold file there.
+
+`--set train`, before or after the subcommand, does the same for the training pool of tools/fresh_build.py
+pool: datasets devobot-train and devobot-train-gold, data folder ~/data/train, versioned folder data/train.
+`--set fresh` is the default.
 """
 
 from __future__ import annotations
@@ -41,9 +45,22 @@ TASK_FILES = ('tasks_pr.jsonl', 'tasks_issue.jsonl')
 # Kaggle unpacks an uploaded archive, and the kernel would then find no bundle to check against the manifest.
 ARCHIVE_SUFFIXES = ('.zip', '.tar', '.tgz', '.gz', '.7z')
 LISTED = {FRESH: 'snapshots.bundle', GOLD: 'gold.jsonl'}
+# Each task set: its two datasets and the folder name under ~/data/ and data/.
+SETS = {'fresh': ('devobot-fresh', 'devobot-fresh-gold', 'fresh'),
+        'train': ('devobot-train', 'devobot-train-gold', 'train')}
 LISTING_MARKER = 'listing.checked'
 POLL_SECONDS = 20
 READY_TIMEOUT = 1800
+
+
+def use_set(name: str) -> None:
+    """Point the datasets and folders at one task set; every command reads them from here."""
+    global FRESH, GOLD, LISTED, DATA_DIR, UPLOAD_DIR, VERSIONED_DIR
+    FRESH, GOLD, folder = SETS[name]
+    LISTED = {FRESH: 'snapshots.bundle', GOLD: 'gold.jsonl'}
+    DATA_DIR = Path.home() / 'data' / folder
+    UPLOAD_DIR = DATA_DIR / 'upload'
+    VERSIONED_DIR = ke.ROOT / 'data' / folder
 
 
 def slug(name: str) -> str:
@@ -182,11 +199,12 @@ def check_listing() -> None:
 
 
 def cmd_stage(args: argparse.Namespace) -> None:
+    data, out = args.data or DATA_DIR, args.out or UPLOAD_DIR
     versioned = json.loads((VERSIONED_DIR / 'manifest.json').read_text())
-    if json.loads((args.data / 'manifest.json').read_text()) != versioned:
-        raise SystemExit(f'{args.data / "manifest.json"} differs from {VERSIONED_DIR / "manifest.json"}, '
+    if json.loads((data / 'manifest.json').read_text()) != versioned:
+        raise SystemExit(f'{data / "manifest.json"} differs from {VERSIONED_DIR / "manifest.json"}, '
                          'which summarize checks the sweeps against; nothing staged')
-    for name, folder in stage(args.data, args.out).items():
+    for name, folder in stage(data, out).items():
         files = sorted(folder.iterdir())
         size = sum(f.stat().st_size for f in files)
         print(f'{folder}: {len(files)} files, {size} bytes: {", ".join(f.name for f in files)}')
@@ -312,7 +330,7 @@ def read_output(label: str) -> tuple[list[dict], dict]:
 
 
 def hash_problems(envs: dict[str, dict], manifest: dict) -> list[str]:
-    """Each label must have swept the bundle and task file that data/fresh/manifest.json describes."""
+    """Each label must have swept the bundle and task file that the versioned manifest of the set describes."""
     wanted = {'bundle_sha256': manifest['bundle']['sha256'],
               'tasks_sha256': manifest['files']['tasks_pr.jsonl']['sha256']}
     problems = []
@@ -391,32 +409,43 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     print_summary(rows_by_label, lists, manifest)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--set', choices=sorted(SETS), default='fresh', help='task set (default fresh)')
+    # The same option after the subcommand; SUPPRESS keeps it from overwriting the one given before.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--set', choices=sorted(SETS), default=argparse.SUPPRESS, help='task set (default fresh)')
     sub = ap.add_subparsers(dest='cmd', required=True)
-    s = sub.add_parser('stage', help='copy the upload folders of both datasets into the staging folder')
-    s.add_argument('--data', type=Path, default=DATA_DIR, help='build folder of tools/fresh_build.py')
-    s.add_argument('--out', type=Path, default=UPLOAD_DIR)
+    s = sub.add_parser('stage', parents=[common],
+                       help='copy the upload folders of both datasets into the staging folder')
+    s.add_argument('--data', type=Path, default=None, help='build folder of tools/fresh_build.py (default: of the set)')
+    s.add_argument('--out', type=Path, default=None,
+                   help='staging folder (default: upload/ in the data folder of the set)')
     s.set_defaults(fn=cmd_stage)
-    sub.add_parser('create', help='create both private datasets, wait, check the listing').set_defaults(fn=cmd_create)
-    v = sub.add_parser('version', help='upload a new version of both datasets, wait, check the listing')
+    sub.add_parser('create', parents=[common],
+                   help='create both private datasets, wait, check the listing').set_defaults(fn=cmd_create)
+    v = sub.add_parser('version', parents=[common],
+                       help='upload a new version of both datasets, wait, check the listing')
     v.add_argument('--message', required=True)
     v.set_defaults(fn=cmd_version)
-    r = sub.add_parser('run', help='push the CPU sweep kernel with both datasets mounted')
+    r = sub.add_parser('run', parents=[common], help='push the CPU sweep kernel with both datasets mounted')
     r.add_argument('--label', required=True)
     r.add_argument('--kernel', required=True,
                    help='kernel name, one per label: summarize refuses two labels swept by one kernel')
     r.set_defaults(fn=cmd_run)
-    st = sub.add_parser('status')
+    st = sub.add_parser('status', parents=[common])
     st.add_argument('--label', required=True)
     st.set_defaults(fn=cmd_status)
-    p = sub.add_parser('pull', help='download the output of a COMPLETE kernel into results/kaggle/<label>/output')
+    p = sub.add_parser('pull', parents=[common],
+                       help='download the output of a COMPLETE kernel into results/kaggle/<label>/output')
     p.add_argument('--label', required=True)
     p.set_defaults(fn=cmd_pull)
-    m = sub.add_parser('summarize', help='write data/fresh/soundness.jsonl, the sound lists and environment.json')
+    m = sub.add_parser('summarize', parents=[common],
+                       help='write soundness.jsonl, the sound lists and environment.json into data/<set>/')
     m.add_argument('--label', action='append', required=True)
     m.set_defaults(fn=cmd_summarize)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    use_set(args.set)
     args.fn(args)
 
 

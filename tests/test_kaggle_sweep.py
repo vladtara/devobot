@@ -404,3 +404,53 @@ def test_summary_prints_a_missing_name_as_one_quoted_line(env, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert [l for l in lines if l.lstrip().startswith('total:')] == ['  total: plain 1/3, paths 2/3']
     assert "missing 'pkg\\n  total: plain 3/3, paths 3/3': 3 tasks" in lines
+
+
+SET_NAMES = ('FRESH', 'GOLD', 'LISTED', 'DATA_DIR', 'UPLOAD_DIR', 'VERSIONED_DIR')
+
+
+def set_seen_by_a_command(monkeypatch, argv):
+    """Run main with argv and return the set names the command saw; the module is restored afterwards."""
+    for name in SET_NAMES:
+        monkeypatch.setattr(ks, name, getattr(ks, name))
+    seen = {}
+    monkeypatch.setattr(ks, 'cmd_status', lambda args: seen.update({n: getattr(ks, n) for n in SET_NAMES}))
+    ks.main(argv)
+    return seen
+
+
+def test_train_set_uses_its_own_datasets_and_folders(monkeypatch):
+    for argv in (['--set', 'train', 'status', '--label', 'a'], ['status', '--set', 'train', '--label', 'a']):
+        seen = set_seen_by_a_command(monkeypatch, argv)
+        assert seen['FRESH'] == 'devobot-train' and seen['GOLD'] == 'devobot-train-gold'
+        assert seen['LISTED'] == {'devobot-train': 'snapshots.bundle', 'devobot-train-gold': 'gold.jsonl'}
+        assert seen['DATA_DIR'] == ks.Path.home() / 'data' / 'train'
+        assert seen['UPLOAD_DIR'] == ks.Path.home() / 'data' / 'train' / 'upload'
+        assert seen['VERSIONED_DIR'] == ks.ke.ROOT / 'data' / 'train'
+
+
+def test_fresh_is_the_default_set(monkeypatch):
+    before = {n: getattr(ks, n) for n in SET_NAMES}
+    assert before['FRESH'] == 'devobot-fresh' and before['VERSIONED_DIR'] == ks.ke.ROOT / 'data' / 'fresh'
+    assert before['DATA_DIR'] == ks.Path.home() / 'data' / 'fresh'
+    assert set_seen_by_a_command(monkeypatch, ['status', '--label', 'a']) == before
+    assert set_seen_by_a_command(monkeypatch, ['--set', 'fresh', 'status', '--label', 'a']) == before
+
+
+def test_train_set_stages_and_pushes_with_the_train_datasets(env, monkeypatch):
+    for name in SET_NAMES:
+        monkeypatch.setattr(ks, name, getattr(ks, name))
+    upload, versioned = ks.UPLOAD_DIR, ks.VERSIONED_DIR
+    ks.use_set('train')
+    monkeypatch.setattr(ks, 'UPLOAD_DIR', upload)
+    monkeypatch.setattr(ks, 'VERSIONED_DIR', versioned)
+    folders = ks.stage(env / 'data', upload)
+    meta = json.loads((folders['devobot-train-gold'] / 'dataset-metadata.json').read_text())
+    assert meta['id'] == 'own/devobot-train-gold' and sorted(folders) == ['devobot-train', 'devobot-train-gold']
+    (upload / ks.LISTING_MARKER).write_text(ks.staged_bundle_sha())
+    calls = []
+    monkeypatch.setattr(ks.ke, 'kaggle', fake_kaggle(calls, '', NEVER_PUSHED))
+    ks.cmd_run(argparse.Namespace(label='train-a', kernel='devobot-soundness-train'))
+    meta = json.loads((env / 'runs' / 'train-a' / 'kernel' / 'kernel-metadata.json').read_text())
+    assert meta['dataset_sources'] == ['metric/gemma-4-developer-agent-wheelhouse', 'own/devobot-train',
+                                       'own/devobot-train-gold']

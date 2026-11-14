@@ -233,3 +233,89 @@ def test_a_manifest_commit_other_than_the_upstream_commit_is_refused(tmp_path, m
     out = capsys.readouterr().out
     assert 'a__b-2' in out and 'a__b-1' not in out
     assert calls == []
+
+
+def test_snapshot_without_a_tree_records_the_tree_it_got(tmp_path):
+    (tmp_path / 'origin').mkdir()
+    commit, tree = make_origin(tmp_path / 'origin')
+    dest = tmp_path / 'out' / 'a__b-1.tgz'
+    info = fb.build_snapshot(str(tmp_path / 'origin'), commit, None, dest, tmp_path / 'work')
+    assert info['tree'] == tree and dest.is_file()
+
+
+def add_commit(path):
+    """A second commit on the origin of make_origin; returns its id."""
+    (path / 'src' / 'pkg' / '__init__.py').write_text('X = 2\n')
+    fb.git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-a', '-m', 'next', cwd=path)
+    return fb.git('rev-parse', 'HEAD', cwd=path).decode().strip()
+
+
+def make_pool(root, repos):
+    """Origins under root/origins, a pool list with its exclusion report and pinned upstream parquet files.
+
+    `repos` maps a repository name to the base commit of its one task; returns the CLI arguments."""
+    rows = [{**ROW, 'instance_id': f'{repo.replace("/", "__")}-1', 'repo': repo, 'base_commit': commit}
+            for repo, commit in repos.items()]
+    upstream, versioned = root / 'upstream', root / 'versioned'
+    upstream.mkdir()
+    versioned.mkdir()
+    up = [{**{k: r[k] for k in fb.UPSTREAM_COLUMNS if k != 'pr_description'}, 'pr_description': 'T\nbody'}
+          for r in rows]
+    pq.write_table(pa.Table.from_pylist(up), upstream / 'train.parquet')
+    pq.write_table(pa.Table.from_pylist(up).slice(0, 0), upstream / 'test.parquet')
+    (versioned / 'pool.jsonl').write_text(''.join(
+        json.dumps({k: r[k] for k in ('instance_id', 'repo', 'base_commit')} | {'license': 'MIT'}) + '\n'
+        for r in rows))
+    (versioned / 'exclusion_report.json').write_text(json.dumps({
+        'upstream_revision': 'r' * 40,
+        'upstream_sha256': {f'{s}.parquet': fb.sha256_file(upstream / f'{s}.parquet') for s in ('train', 'test')}}))
+    return ['pool', '--ids', str(versioned / 'pool.jsonl'), '--upstream', str(upstream), '--out', str(root / 'out'),
+            '--versioned', str(versioned)]
+
+
+def pool_origins(tmp_path, monkeypatch, names):
+    """One origin per repository name, served in place of GitHub; returns {name: (commit, tree)}."""
+    monkeypatch.setattr(fb, 'GITHUB_URL', str(tmp_path / 'origins') + '/{}')
+    made = {}
+    for name in names:
+        (tmp_path / 'origins' / name).mkdir(parents=True)
+        made[name] = make_origin(tmp_path / 'origins' / name)
+    return made
+
+
+def test_pool_build_lists_a_failed_fetch_as_skipped(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fb.time, 'sleep', lambda s: None)
+    made = pool_origins(tmp_path, monkeypatch, ['a/good', 'a/gone'])
+    argv = make_pool(tmp_path, {'a/good': made['a/good'][0], 'a/gone': 'd' * 40})
+    assert run_all(argv) == 0
+    manifest = json.loads((tmp_path / 'out' / 'manifest.json').read_text())
+    assert list(manifest['tasks']) == ['a__good-1'] and list(manifest['skipped']) == ['a__gone-1']
+    assert 'fetch' in manifest['skipped']['a__gone-1'] and str(tmp_path / 'out') not in manifest['skipped']['a__gone-1']
+    task = manifest['tasks']['a__good-1']
+    assert task['canonical_repo'] == task['repo'] == 'a/good' and task['tree'] == made['a/good'][1]
+    assert task['license'] == 'MIT' and task['pr_chars'] == len('T\n\nbody') and task['gold_async'] is False
+    for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl', 'gold.jsonl', 'tasks_local.jsonl'):
+        assert [json.loads(l)['instance_id'] for l in (tmp_path / 'out' / name).read_text().splitlines()] == [
+            'a__good-1']
+    with tarfile.open(tmp_path / 'out' / 'snapshots.bundle') as tar:
+        assert tar.getnames() == ['a__good-1.tgz']
+    assert json.loads((tmp_path / 'versioned' / 'manifest.json').read_text()) == manifest
+    assert 'a__gone-1' in capsys.readouterr().out
+
+
+def test_pool_build_refuses_a_commit_that_is_not_the_base_commit(tmp_path, monkeypatch, capsys):
+    made = pool_origins(tmp_path, monkeypatch, ['a/good', 'a/moved'])
+    other = add_commit(tmp_path / 'origins' / 'a' / 'moved')
+    real_fetch = fb.fetch
+
+    def served_other(work, url, commit):
+        # A server that answers the base commit with another commit.
+        real_fetch(work, url, other if url.endswith('a/moved') else commit)
+
+    monkeypatch.setattr(fb, 'fetch', served_other)
+    argv = make_pool(tmp_path, {'a/good': made['a/good'][0], 'a/moved': made['a/moved'][0]})
+    assert run_all(argv) == 0
+    manifest = json.loads((tmp_path / 'out' / 'manifest.json').read_text())
+    assert list(manifest['tasks']) == ['a__good-1']
+    assert 'expected base commit' in manifest['skipped']['a__moved-1']
+    assert not (tmp_path / 'out' / 'snapshots' / 'a__moved-1.tgz').exists()

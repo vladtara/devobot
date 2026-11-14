@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -701,3 +702,34 @@ def test_every_call_record_carries_the_model_name():
                   and ast.unparse(n.func) == 'LLM_CALLS.append')
     keys = {k.value: ast.unparse(v) for k, v in zip(record.keys, record.values)}
     assert keys['model'] == "kwargs.get('model')"
+
+
+def test_mounted_set_is_chosen_by_its_task_dataset():
+    assert dk.mounted_set(set()) is None
+    assert dk.mounted_set({'devobot-fresh-gold'}) is None
+    assert dk.mounted_set({'devobot-train', 'devobot-train-gold'}) == ('devobot-train', 'devobot-train-gold')
+    with pytest.raises(ValueError, match='devobot-fresh, devobot-train'):
+        dk.mounted_set({'devobot-fresh', 'devobot-train'})
+
+
+def test_sweep_kernel_takes_the_train_set_when_only_it_is_mounted(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    for name, new in (('devobot-fresh', 'devobot-train'), ('devobot-fresh-gold', 'devobot-train-gold')):
+        (root / 'datasets' / 'own' / name).rename(root / 'datasets' / 'own' / new)
+    stdout, rows = run_kernel(tmp_path, root)
+    assert rows[('plain', 'synth__flat-1')]['sound'] is True and rows[('paths', 'synth__src-1')]['sound'] is True
+    report = json.loads((tmp_path / 'working' / 'environment.json').read_text())
+    assert report['source'] == 'train-pr'
+    assert report['fresh_dir'] == str(root / 'datasets' / 'own' / 'devobot-train')
+    assert report['gold_file'] == str(root / 'datasets' / 'own' / 'devobot-train-gold' / 'gold.jsonl')
+    assert f'source train-pr from {root / "datasets" / "own" / "devobot-train"}' in stdout
+
+
+def test_sweep_kernel_refuses_two_mounted_sets(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    for name, new in (('devobot-fresh', 'devobot-train'), ('devobot-fresh-gold', 'devobot-train-gold')):
+        shutil.copytree(root / 'datasets' / 'own' / name, root / new)
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')],
+                         env=kernel_env(tmp_path, root), capture_output=True, text=True, timeout=600)
+    assert run.returncode == 1 and 'devobot-fresh, devobot-train' in run.stderr
+    assert not (tmp_path / 'working' / 'soundness.jsonl').exists()

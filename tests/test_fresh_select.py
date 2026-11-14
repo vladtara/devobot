@@ -268,3 +268,13 @@ def test_decision_needs_both_lists_from_one_build(tmp_path, capsys):
     out = capsys.readouterr().out
     assert 'first run: paths:' in out
     assert 'the thresholds of C3 are written for --size 40, these lists have --size 30' in out
+
+
+def test_no_baseline_writes_the_lists_without_a_prior(tmp_path, monkeypatch):
+    data, _ = scratch_data(tmp_path)
+    monkeypatch.setattr(fs, 'BASELINE', tmp_path / 'absent.csv')
+    fs.main(['--arm', 'plain', '--data', str(data), '--size', '4', '--cap', '2', '--no-baseline'])
+    meta = json.loads((data / 'lists' / 'plain4.json').read_text())
+    assert meta['third_party'] is None and meta['lines'] == 4
+    with pytest.raises(SystemExit):
+        fs.main(['--arm', 'plain', '--data', str(data), '--no-baseline', '--baseline', str(tmp_path / 'x.csv')])

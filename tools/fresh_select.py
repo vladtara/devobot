@@ -13,6 +13,8 @@ then 60 s with cap 8; the first step that fills --size lines is taken, else the 
   python tools/fresh_select.py --arm plain
   python tools/fresh_select.py --arm paths
 
+--no-baseline leaves out the third-party prior, for a set such as data/train that has none.
+
 The sweep rows must carry two labels (two sweeps), unless --allow-one-label is given, and every row behind a
 gold time must be sound and collected. Once both arms are built from the same rows, bundle, seed and size, the
 command prints the arm of the first run.
@@ -224,14 +226,17 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument('--max-gold-seconds', type=float,
                     help=f'gold verification limit; switches the ladder off (default {DEFAULT_GOLD_SECONDS})')
     ap.add_argument('--data', type=Path, default=DATA_DIR, help='folder of the manifest, sweep rows and sound lists')
-    ap.add_argument('--baseline', type=Path, default=BASELINE, help='third-party outcomes CSV, read as data')
+    prior = ap.add_mutually_exclusive_group()
+    prior.add_argument('--baseline', type=Path, default=BASELINE, help='third-party outcomes CSV, read as data')
+    prior.add_argument('--no-baseline', action='store_true',
+                       help='a set without third-party runs: the size list records third_party null')
     ap.add_argument('--allow-one-label', action='store_true',
                     help='build from the rows of a single sweep (refused by default; recorded in the JSON)')
     args = ap.parse_args(argv)
 
     meta, seq, manifest = select(args)
     head = seq[:args.size]
-    prior = third_party_prior(args.baseline, head, manifest)
+    prior = None if args.no_baseline else third_party_prior(args.baseline, head, manifest)
     lists = args.data / 'lists'
     lists.mkdir(exist_ok=True)
     order_path = lists / f'{args.arm}_order.txt'

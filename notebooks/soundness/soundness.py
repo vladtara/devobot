@@ -8,8 +8,9 @@ tools/soundness.py. No model and no GPU are involved.
 
 The source is the fresh dev set when a devobot-fresh dataset is mounted, under
 datasets/<owner>/ or right under the input root (gold patches from devobot-fresh-gold,
-every task in the plain arm and the src-layout tasks also in the paths arm), else the
-competition tasks with their own patches in the plain arm. Each gold patch first goes
+every task in the plain arm and the src-layout tasks also in the paths arm), the training
+pool the same way when devobot-train is mounted (gold from devobot-train-gold), else the
+competition tasks with their own patches in the plain arm. Both sets mounted is refused. Each gold patch first goes
 through the steps an agent run takes to submit a patch, and the diff collected there is
 what the verifier gets; a pair whose diff cannot be collected is not verified. The roots come from DEVOBOT_KAGGLE_INPUT,
 DEVOBOT_KAGGLE_WORKING and DEVOBOT_TMP, so the tests can run it on synthetic tasks.
@@ -189,12 +190,25 @@ import importlib.metadata
 import re
 import subprocess
 import sys
+from collections.abc import Container
 
+# (task dataset, gold dataset) of each task set a sweep can take.
+SOURCE_SETS = (('devobot-fresh', 'devobot-fresh-gold'), ('devobot-train', 'devobot-train-gold'))
 FAILURE_PATTERNS = (
     (re.compile(r"No module named '([^']+)'"), 'module:{0}'),
     (re.compile(r"fixture '([^']+)' not found"), 'fixture:{0}'),
     (re.compile(r"cannot import name '([^']+)' from '([^']+)'"), 'import:{1}.{0}'),
 )
+
+
+def mounted_set(mounted: Container[str]) -> tuple[str, str] | None:
+    """The one set whose task dataset is mounted; None means the competition tasks."""
+    found = [pair for pair in SOURCE_SETS if pair[0] in mounted]
+    if len(found) > 1:
+        # One sweep reads one manifest, and its rows would not say which set a task came from.
+        raise ValueError(f'task datasets of more than one set are mounted: {", ".join(p[0] for p in found)}; '
+                         'mount one set per sweep')
+    return found[0] if found else None
 
 
 def sweep_plan(ids: list[str], manifest: dict | None) -> list[tuple[str, str]]:
@@ -307,20 +321,28 @@ def dataset_mounts(name: str) -> list[Path]:
 
 
 def mounted_source() -> tuple[dict, dict | None, dict[str, str] | None]:
-    """The task source, the fresh manifest and the fresh gold patches; no manifest and no gold for the competition."""
-    fresh_dirs = dataset_mounts('devobot-fresh')
-    if not fresh_dirs:
+    """The task source, the set's manifest and its gold patches; no manifest and no gold for the competition."""
+    mounts = {data: dataset_mounts(data) for data, _ in SOURCE_SETS}
+    try:
+        pair = mounted_set({data for data, dirs in mounts.items() if dirs})
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if pair is None:
         return resolve_source(None, DATA_DIR, None, FRESH_WORK), None, None
+    data, gold_name = pair
+    fresh_dirs = mounts[data]
     if len(fresh_dirs) > 1:
-        sys.exit(f'more than one devobot-fresh dataset mounted: {", ".join(map(str, fresh_dirs))}')
-    gold_files = [d / 'gold.jsonl' for d in dataset_mounts('devobot-fresh-gold') if (d / 'gold.jsonl').is_file()]
+        sys.exit(f'more than one {data} dataset mounted: {", ".join(map(str, fresh_dirs))}')
+    gold_files = [d / 'gold.jsonl' for d in dataset_mounts(gold_name) if (d / 'gold.jsonl').is_file()]
     if len(gold_files) != 1:
-        sys.exit(f'devobot-fresh is mounted, so exactly one devobot-fresh-gold dataset with gold.jsonl must be, '
+        sys.exit(f'{data} is mounted, so exactly one {gold_name} dataset with gold.jsonl must be, '
                  f'found {len(gold_files)}')
+    # Both sets share the file layout of the fresh source; the name says which set the rows came from.
     source = resolve_source('fresh-pr', DATA_DIR, fresh_dirs[0], FRESH_WORK)
+    name = data.removeprefix('devobot-') + '-pr'
     manifest = json.loads((fresh_dirs[0] / 'manifest.json').read_text())
     gold = {row['instance_id']: row['patch'] for row in map(json.loads, gold_files[0].read_text().splitlines())}
-    return {**source, 'fresh_dir': fresh_dirs[0], 'gold_file': gold_files[0]}, manifest, gold
+    return {**source, 'name': name, 'fresh_dir': fresh_dirs[0], 'gold_file': gold_files[0]}, manifest, gold
 
 
 SOURCE, MANIFEST, GOLD = mounted_source()
