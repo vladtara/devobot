@@ -19,6 +19,13 @@ Expectation for the probe session: rows 4 and 9 of the table below are possible.
 
 The speed row compares the adapter with the base config on a server that was started without any adapter, not with base calls on the adapter's server. Reference figures of today, same kernel and model: 33.71 output tokens per second at concurrency 1 (`31b-v3-dev40`) and 26.09 at concurrency 3 (`31b-v3cap40-fresh-smoke3`). The slowdown s is the reference over the adapter entry's tokens per second at the same concurrency. s above 1.35 stops the route as in row 7. The measured s sets the token budget B of the table below, and the data pilot (gate G1) must then find enough teacher sessions inside B, so a slow adapter has to pay for its slowness at the pilot.
 
+## Second amendment to G0, from the review of the probe builder (2026-11-14 10:56 UTC), fixed before the run
+
+1. A probe that is too strong must not read as an adapter that does nothing. The effect of a prompt is the largest log-probability difference over the candidates that the top-20 lists of base and adapter share. If the adapter garbles the output, the lists share little or nothing and that measure returns 0, which row 3 would read as a silent no-op. So: a prompt whose most likely first token differs between base and adapter, or whose lists share fewer than 5 candidates, counts as moved. If three or more prompts are moved in that way, the reading is "probe too strong", the route is not stopped, and the rerun uses `--alpha 4` (a quarter of the strength). The session reports per prompt: effect, noise of the base, noise of the adapter, whether the first tokens agree, and the number of shared candidates.
+2. The rerun of row 3 is `--alpha 64` only. The duplicate key names (`--alias-keys`) match nothing on the organizers' build (read from the wheel: the second name is not a registered module there), so that option tests nothing.
+3. The rank 8 rerun of rows 6 and 7 passes `--rank 8 --alpha 8`, so the scale stays the one of the first run.
+4. What a healthy first run looks like: an effect of about 0.5 to 10 nats with several shared candidates, and calls of the adapter entry that complete at lengths like those of the entry without it.
+
 ## The rule of G0, copied from the plan
 ### G0, free test
 
