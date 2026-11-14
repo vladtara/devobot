@@ -657,3 +657,47 @@ def test_eval_selection_that_matches_a_task_or_asks_for_all_is_unchanged(tmp_pat
         with pytest.raises(SystemExit):
             select({'label': 'lab', 'source': 'fresh-pr', 'task_ids': sel})
         assert logs[-1].endswith('a fresh run needs a list of task ids that are all in the task file')
+
+
+def test_eval_kernel_carries_the_probe_block():
+    text = EVAL.read_text()
+    assert dk.block_of(text, 'probe') and dk.block_of(text, 'shared')
+    assert dk.block_of((ROOT / 'notebooks' / 'soundness' / 'soundness.py').read_text(), 'probe') is None
+
+
+def test_server_start_is_guarded():
+    tree = ast.parse(EVAL.read_text())
+    guarded = [n for n in ast.walk(tree) if isinstance(n, ast.Try)
+               and 'server.start()' in ast.unparse(n.body) and 'write_server_log' in ast.unparse(n.handlers)]
+    assert len(guarded) == 1 and 'raise' in ast.unparse(guarded[0].handlers)
+
+
+def test_probe_call_is_guarded():
+    tree = ast.parse(EVAL.read_text())
+    guarded = [n for n in ast.walk(tree) if isinstance(n, ast.Try) and 'adapter_probe(' in ast.unparse(n.body)]
+    assert len(guarded) == 1 and 'raise' not in ast.unparse(guarded[0].handlers)
+
+
+def test_the_log_is_saved_before_the_server_stops_and_reaches_the_tarball():
+    text = EVAL.read_text()
+    stop = text[text.index('def stop_server'):]
+    assert stop.index('save_server_log()') < stop.index('server.stop()')
+    assert "arcname='results/probe'" in text and "'model': kwargs.get('model')" in text
+
+
+def test_copy_model_files_hashes_what_it_copies(tmp_path):
+    (tmp_path / 'model').mkdir()
+    (tmp_path / 'model' / 'chat_template.jinja').write_text('{{ bos }}')
+    (tmp_path / 'model' / 'model.safetensors').write_bytes(b'0' * 10)
+    copied = dk.copy_model_files(tmp_path / 'model', tmp_path / 'out')
+    assert list(copied) == ['chat_template.jinja'] and len(copied['chat_template.jinja']) == 64
+    assert (tmp_path / 'out' / 'chat_template.jinja').read_text() == '{{ bos }}'
+
+
+def test_every_call_record_carries_the_model_name():
+    # The request dump of _tap already has the same text, so the record itself is looked up.
+    tap = next(n for n in ast.walk(ast.parse(EVAL.read_text())) if isinstance(n, ast.FunctionDef) and n.name == '_tap')
+    record = next(n.args[0] for n in ast.walk(tap) if isinstance(n, ast.Call)
+                  and ast.unparse(n.func) == 'LLM_CALLS.append')
+    keys = {k.value: ast.unparse(v) for k, v in zip(record.keys, record.values)}
+    assert keys['model'] == "kwargs.get('model')"

@@ -779,3 +779,19 @@ def test_arm_or_sound_without_source_is_refused_before_anything_happens(monkeypa
     with pytest.raises(SystemExit, match='--source'):
         ke.main()
     assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+def test_probe_only_is_written_to_run_json(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = run_args(tmp_path, force=False)
+    args.probe_only = True
+    ke.cmd_run(args)
+    assert json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())['probe_only'] is True
+
+
+def test_a_run_without_the_flag_has_no_probe_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    ke.cmd_run(run_args(tmp_path, force=False))
+    assert 'probe_only' not in json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())

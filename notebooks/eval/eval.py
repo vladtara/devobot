@@ -14,6 +14,10 @@ competition data; then bundle_sha256 and tasks_sha256 must equal the mounted dat
 sandbox arm, and workspace_paths (true for arm paths) adds the workspace src directory to every sandbox.
 Outputs land in /kaggle/working/results and a results.tar.gz for easy download.
 
+The vLLM log, its facts and the adapter probe of gate G0 land in /kaggle/working/probe and in every
+results.tar.gz under results/probe. Optional probe (false skips the probe; the log is kept in any case) and
+probe_only (true stops after the probe, with no task run).
+
 Optional key runs: a list of {label, submission (zip name in the run dataset), and any of the keys
 above}. The model server starts once and the entries run in order; a key an entry lacks comes from
 the top level. Each entry writes what a single run writes, under /kaggle/working/<label>/.
@@ -24,6 +28,7 @@ import contextvars
 import glob
 import hashlib
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -210,6 +215,179 @@ def add_workspace_paths(manager, extra_dirs: tuple[str, ...] = ()) -> None:
 
     manager.start = start
 # <<< devset:shared
+
+# >>> devset:probe
+import hashlib
+import json
+import re
+import shutil
+import statistics
+import time
+import urllib.request
+from pathlib import Path
+
+# The log lines as vLLM's source prints them (serving contract, section 5, finding 8).
+KV_CACHE = re.compile(r'GPU KV cache size: ([\d,]+) tokens')
+MAX_CONCURRENCY = re.compile(r'Maximum concurrency for ([\d,]+) tokens per request: ([\d.]+)x')
+LOG_LINE = re.compile(r'KV cache|Maximum concurrency|LoRA|lora')
+PROBE_PROMPTS = (
+    'List the first ten prime numbers.',
+    'Write a Python function that reverses a string.',
+    'Explain in two sentences what a unit test is.',
+    'What does the git command "rebase" do?',
+    'Name three sorting algorithms and their average time complexity.',
+)
+PREFILL_FILLER = 'The quick brown fox jumps over the lazy dog. ' * 1200
+MODEL_FILES = ('chat_template.jinja', 'tokenizer_config.json', 'generation_config.json', 'config.json')
+RAW_TURN_MESSAGES = [
+    {'role': 'system', 'content': 'You fix bugs in a Python repository. Use the tool to inspect files.'},
+    {'role': 'user', 'content': 'Show the first lines of setup.py.'},
+]
+RAW_TURN_TOOL = {'type': 'function', 'function': {
+    'name': 'run_command', 'description': 'Run a shell command in the repository and return its output.',
+    'parameters': {'type': 'object', 'properties': {'command': {'type': 'string'}}, 'required': ['command']}}}
+
+
+def file_has(path: Path, needles: tuple[str, ...]) -> bool | None:
+    try:
+        text = path.read_text(errors='replace')
+    except OSError:
+        return None
+    return any(n in text for n in needles)
+
+
+def vllm_build_facts(root: Path) -> dict:
+    """Which LoRA code the installed vLLM carries, read from its files without importing it."""
+    models = root / 'model_executor' / 'models'
+    return {'mm_class_supports_lora': file_has(models / 'gemma4_mm.py', ('SupportsLoRA',)),
+            'text_class_supports_lora': file_has(models / 'gemma4.py', ('SupportsLoRA',)),
+            # vLLM main names its guard wrapped_by_id; the organizers' build keeps a set loaded_modules
+            # (candidates/adapter-probe.notes.md).
+            'manager_skips_second_names': file_has(root / 'lora' / 'model_manager.py',
+                                                   ('wrapped_by_id', 'loaded_modules'))}
+
+
+def server_log_facts(text: str) -> dict:
+    """KV cache size, concurrency line and the lines that mention LoRA, from the vLLM log."""
+    kv, conc = KV_CACHE.search(text), MAX_CONCURRENCY.search(text)
+    return {'kv_cache_tokens': int(kv.group(1).replace(',', '')) if kv else None,
+            'max_concurrency': float(conc.group(2)) if conc else None,
+            'lines': [line[-300:] for line in text.splitlines() if LOG_LINE.search(line)][:60]}
+
+
+def logprob_table(resp: dict) -> list:
+    """(chosen token, {candidate: log probability}) for each position of a chat response."""
+    return [(p['token'], {t['token']: t['logprob'] for t in p['top_logprobs']})
+            for p in resp['choices'][0]['logprobs']['content']]
+
+
+def logprob_shift(a: list, b: list) -> float:
+    """Largest log-probability difference over shared candidate tokens, up to the first differing choice."""
+    worst = 0.0
+    for (tok_a, top_a), (tok_b, top_b) in zip(a, b):
+        worst = max([worst, *(abs(top_a[t] - top_b[t]) for t in top_a.keys() & top_b.keys())])
+        # After the chosen tokens differ the two runs no longer continue the same text.
+        if tok_a != tok_b:
+            break
+    return round(worst, 4)
+
+
+def first_position(table: list) -> tuple:
+    return table[0] if table else (None, {})
+
+
+def canary_row(prompt: str, base_runs: list, adapter_runs: dict) -> dict:
+    """Noise of the base and, per adapter, effect, own noise, first token and shared first candidates."""
+    base = base_runs[0]
+    row = {'prompt': prompt, 'noise_base': logprob_shift(base_runs[0], base_runs[1]), 'adapters': {}}
+    for name, runs in adapter_runs.items():
+        (tok_b, top_b), (tok_a, top_a) = first_position(base), first_position(runs[0])
+        row['adapters'][name] = {
+            'effect': logprob_shift(base, runs[0]), 'noise_adapter': logprob_shift(runs[0], runs[1]),
+            'same_tokens': [t for t, _ in base] == [t for t, _ in runs[0]],
+            # A garbling adapter shares few candidates, and the shift over shared ones then reads near zero.
+            'same_first': tok_b == tok_a, 'shared_first': len(top_b.keys() & top_a.keys()),
+            'listed_first': min(len(top_b), len(top_a))}
+    return row
+
+
+def speed_summary(rows: list) -> dict:
+    """Per model the median decode tokens per second and prefill seconds over the rounds."""
+    out = {}
+    for model in dict.fromkeys(r['model'] for r in rows):
+        mine = [r for r in rows if r['model'] == model]
+        out[model] = {'decode_tps': round(statistics.median(r['decode_tokens'] / r['decode_s'] for r in mine), 2),
+                      'prefill_s': round(statistics.median(r['prefill_s'] for r in mine), 2)}
+    return out
+
+
+def http_call(base_url: str, path: str, body: dict | None = None) -> tuple:
+    """(JSON, seconds) of one request; a GET without a body."""
+    req = urllib.request.Request(base_url.rstrip('/') + path,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=900) as resp:
+        data = json.loads(resp.read())
+    return data, time.perf_counter() - t0
+
+
+def chat_body(model: str, content: str, **extra) -> dict:
+    return {'model': model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0, 'seed': 0,
+            'chat_template_kwargs': {'enable_thinking': False}, **extra}
+
+
+def adapter_probe(call, rounds: int = 3) -> dict:
+    """Canary log probabilities and speed of the base and every adapter the server lists (gate G0)."""
+    cards = call('/models', None)[0]['data']
+    base = next(c['id'] for c in cards if not c.get('parent'))
+    adapters = [c['id'] for c in cards if c.get('parent')]
+    canary = []
+    for prompt in PROBE_PROMPTS:
+        runs = {name: [logprob_table(call('/chat/completions', chat_body(
+            name, prompt, max_tokens=16, logprobs=True, top_logprobs=20))[0]) for _ in range(2)]
+                for name in (base, *adapters)}
+        canary.append(canary_row(prompt, runs[base], {name: runs[name] for name in adapters}))
+    speed_rows = []
+    for rnd in range(rounds):
+        for name in (base, *adapters):
+            dec, dec_s = call('/chat/completions', chat_body(
+                name, f'Round {rnd}. Count upward from 1, one number per line.',
+                max_tokens=400, min_tokens=400, ignore_eos=True))
+            # A first line seen by no earlier request, so the prefix cache cannot shorten the prefill.
+            pre, pre_s = call('/chat/completions', chat_body(
+                name, f'Round {rnd}, {name}, {time.time()}.\n{PREFILL_FILLER}Reply with OK.', max_tokens=1))
+            speed_rows.append({'model': name, 'round': rnd,
+                               'decode_tokens': dec['usage']['completion_tokens'], 'decode_s': round(dec_s, 3),
+                               'prefill_tokens': pre['usage']['prompt_tokens'], 'prefill_s': round(pre_s, 3)})
+    return {'models': [{k: c.get(k) for k in ('id', 'parent', 'root')} for c in cards], 'base': base,
+            'adapters': adapters, 'canary': canary, 'speed_rows': speed_rows, 'speed': speed_summary(speed_rows)}
+
+
+def copy_model_files(model_dir: Path, out_dir: Path) -> dict:
+    """Copy the model's small configuration files that are present; name to sha256 of each copied."""
+    copied = {}
+    for name in MODEL_FILES:
+        src = model_dir / name
+        if src.is_file() and src.stat().st_size < 1 << 20:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, out_dir / name)
+            copied[name] = hashlib.sha256(src.read_bytes()).hexdigest()
+    return copied
+
+
+def raw_turn(call, root_call, model: str) -> dict:
+    """One tool step as the model emits it, special tokens included, for a fixed request with one tool."""
+    tok = root_call('/tokenize', {'messages': RAW_TURN_MESSAGES, 'tools': [RAW_TURN_TOOL],
+                                  'add_generation_prompt': True})[0]
+    prompt = root_call('/detokenize', {'tokens': tok['tokens']})[0].get('prompt', '')
+    # skip_special_tokens and add_special_tokens are vLLM's request fields, written from memory, not run.
+    out, seconds = call('/completions', {'model': model, 'prompt': prompt, 'max_tokens': 400, 'temperature': 0,
+                                         'skip_special_tokens': False, 'add_special_tokens': False})
+    choice = out['choices'][0]
+    return {'model': model, 'prompt_tokens': tok.get('count'), 'prompt': prompt, 'text': choice.get('text'),
+            'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
+# <<< devset:probe
 
 
 # The wheelhouse is built for CPython 3.12. A kernel that lost the starter's image pin
@@ -444,6 +622,7 @@ def _tap(kwargs, response_obj, start_time, end_time) -> None:
             'end_ts': _epoch(end_time),
             'finish_reason': _finish_reason(response_obj),
             'kind': _call_kind(messages),
+            'model': kwargs.get('model'),
         })
         if _dump_at and len(messages) >= _dump_at[0]:
             _dump_at.pop(0)
@@ -660,11 +839,65 @@ vllm_cfg = VllmConfig(
     startup_timeout=60 * 20,
     extra_args=MODEL_VLLM_EXTRA_ARGS.get(declared_model, ()),
 )
+PROBE_DIR = WORKING / 'probe'
+try:
+    VLLM_ROOT = Path(importlib.util.find_spec('vllm').submodule_search_locations[0])
+except Exception as e:
+    # Only the build facts read it, and they report None for files that are not there.
+    log(f'vllm package not found: {e!r}')
+    VLLM_ROOT = PROBE_DIR / 'no-vllm'
+
+
+def write_server_log(text: str) -> None:
+    PROBE_DIR.mkdir(parents=True, exist_ok=True)
+    (PROBE_DIR / 'vllm_server.log').write_text(text)
+    (PROBE_DIR / 'vllm_server_facts.json').write_text(json.dumps(server_log_facts(text), indent=1))
+
+
+def save_server_log() -> None:
+    """server.stop() deletes the log (adk_submission/server.py:393-395), so it is copied first."""
+    try:
+        write_server_log(server._read_captured_output())
+    except Exception as e:
+        log(f'server log: {e!r}')
+
+
+log(f'vllm build: {vllm_build_facts(VLLM_ROOT)}')
 t_vllm = time.time()
 server = VllmServer(vllm_cfg, adapter_manifest=adapters)
-server.start()
+try:
+    server.start()
+except Exception as e:
+    # start() has stopped the server and deleted its log; the exception carries what was captured.
+    text = getattr(e, 'output', None) or str(e)
+    write_server_log(text)
+    log('vLLM did not start: ' + text[-6000:])
+    raise
 vllm_startup_s = time.time() - t_vllm
 log(f'vLLM up at {server.base_url} (tp={tp_size}, lora={bool(adapter_map)}) after {vllm_startup_s:.0f}s')
+save_server_log()
+try:
+    for line in json.loads((PROBE_DIR / 'vllm_server_facts.json').read_text())['lines']:
+        log('vllm: ' + line)
+except Exception as e:
+    log(f'server log lines: {e!r}')
+if run_cfg.get('probe', True):
+    try:
+        report = adapter_probe(lambda path, body: http_call(server.base_url, path, body))
+        report['build'] = vllm_build_facts(VLLM_ROOT)
+        report['model_files'] = copy_model_files(MODEL_PATH, PROBE_DIR)
+        (PROBE_DIR / 'adapter_probe.json').write_text(json.dumps(report, indent=1))
+        log(f'adapter probe: {json.dumps(report["canary"])[:1500]}')
+    except Exception as e:
+        log(f'adapter probe failed: {e!r}')
+    try:
+        server_root = server.base_url.rstrip('/').removesuffix('/v1')
+        cards = http_call(server.base_url, '/models')[0]['data']
+        turns = [raw_turn(lambda path, body: http_call(server.base_url, path, body),
+                          lambda path, body: http_call(server_root, path, body), c['id']) for c in cards]
+        (PROBE_DIR / 'raw_turn.json').write_text(json.dumps(turns, indent=1))
+    except Exception as e:
+        log(f'raw turn failed: {e!r}')
 models = server.create_model_registry(aliases=[declared_model], model_prefix='openai/',
                                       api_key=os.environ.get('LOCAL_API_KEY', 'EMPTY'))
 
@@ -806,14 +1039,31 @@ def write_tarball() -> None:
         tar.add(RESULTS, arcname='results')
         if REQ_DIR.exists():
             tar.add(REQ_DIR, arcname='results/requests')
+        if PROBE_DIR.exists():
+            tar.add(PROBE_DIR, arcname='results/probe')
 
 
 def stop_server() -> None:
+    save_server_log()
     try:
         server.stop()
     except Exception as e:  # the kernel is ending anyway
         log(f'server stop: {e}')
 
+
+if run_cfg.get('probe_only'):
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    # The keys show_run of tools/kaggle_eval.py reads, so that pull works as for a run.
+    (RESULTS / 'run_meta.json').write_text(json.dumps({
+        'label': label, 'probe_only': True, 'model': declared_model, 'adapters': sorted(adapter_map),
+        'versions': VERSIONS, 'vllm_startup_s': round(vllm_startup_s, 1), 'pre_vllm_s': round(t_vllm - T_START, 1),
+        'resolved': 0, 'tasks': 0, 'eval_wall_s': 0.0, 'per_task': []}, indent=1))
+    (RESULTS / 'llm_calls.json').write_text('[]')
+    # Stopped first, so the tarball holds the log with the probe's requests.
+    stop_server()
+    write_tarball()
+    log('probe only: done')
+    sys.exit(0)
 
 for session_index, run_cfg in enumerate(ENTRIES):
     if SESSION:

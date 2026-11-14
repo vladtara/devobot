@@ -275,6 +275,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         if v is not None:
             run_cfg[k] = v
     run_cfg.update(fresh)
+    # getattr, because callers that build the argument object by hand may not set the flag.
+    if getattr(args, 'probe_only', False):
+        run_cfg['probe_only'] = True
     if extra:
         run_cfg['runs'] = [{'label': label, 'submission': 'submission.zip'}, *(entry for entry, _ in extra)]
     (upload / 'run.json').write_text(json.dumps(run_cfg, indent=1))
@@ -489,6 +492,8 @@ def main() -> None:
                    help='sandbox arm of a fresh run; paths adds the workspace src directory to each sandbox')
     r.add_argument('--sound', help='sound list of the arm (default: data/fresh/sound_<arm>.txt)')
     r.add_argument('--timeout-hours', type=float, help='kernel run limit')
+    r.add_argument('--probe-only', action='store_true',
+                   help='stop after the adapter probe of gate G0; no task runs (push it without task options)')
     r.add_argument('--kernel', default=DEFAULT_KERNEL, help='kernel name (default: %(default)s)')
     r.add_argument('--force', action='store_true',
                    help='push even if the kernel is running or queued, or the label already has output')
