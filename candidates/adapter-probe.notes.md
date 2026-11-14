@@ -1,0 +1,59 @@
+# Adapter probe: what the serving build can do, and the rule of gate G0
+
+Written 2026-11-14 10:32 UTC, before the probe session it judges. Plan: `.docs/plans/2026-11-14-adapter-track.md` (Task 1 and the section "G0, free test"); its critique: `.docs/plans/2026-11-14-adapter-track-critique.md`.
+
+## Reading of the organizers' vLLM wheel (Task 1, no quota, nothing installed)
+
+Wheel `vllm-0.19.1-cp38-abi3-manylinux_2_31_x86_64.whl` from the dataset `metric/gemma-4-developer-agent-wheelhouse`, 433,132,704 bytes, sha256 `73c69bafca24fbdad44690c44d6c6446514351e6f3cc9a6057cba05e66051310`. Four files were read out of it with `unzip -p` and compared with the same files of the stock release v0.19.1.
+
+| File | Against stock 0.19.1 | What differs for adapters |
+|---|---|---|
+| `vllm/model_executor/models/gemma4_mm.py` | differs | `SupportsLoRA` appears 2 times (stock: 0). The class `Gemma4ForConditionalGeneration` gains it and sets `is_3d_moe_weight = True`. |
+| `vllm/model_executor/models/gemma4.py` | differs | `SupportsLoRA` 2 times, as in stock. |
+| `vllm/model_executor/models/registry.py` | equal | `Gemma4ForConditionalGeneration` maps to `gemma4_mm`. |
+| `vllm/lora/model_manager.py` | differs | A set of loaded modules keeps a module that is reached under two names from being reset after its weights were loaded, and a module that is already wrapped is skipped. |
+
+Expectation for the probe session: rows 4 and 9 of the table below are possible. The stock release would refuse to start with an adapter on this model class (row 1) or load the adapter and zero it (row 3); the organizers' build is patched against both. That fits the public record, in which adapters on this model have measurable effects.
+
+## Amendment to G0 from the critique (finding 7), fixed before the run
+
+The speed row compares the adapter with the base config on a server that was started without any adapter, not with base calls on the adapter's server. Reference figures of today, same kernel and model: 33.71 output tokens per second at concurrency 1 (`31b-v3-dev40`) and 26.09 at concurrency 3 (`31b-v3cap40-fresh-smoke3`). The slowdown s is the reference over the adapter entry's tokens per second at the same concurrency. s above 1.35 stops the route as in row 7. The measured s sets the token budget B of the table below, and the data pilot (gate G1) must then find enough teacher sessions inside B, so a slow adapter has to pay for its slowness at the pilot.
+
+## The rule of G0, copied from the plan
+### G0, free test
+
+Measured, in one kernel session with a random-weight rank 16 probe adapter (Task 2), entries `on` (agent names the adapter) and `off` (same files, no `adapter:` line), on the 3 tasks of `data/fresh/lists/plain_smoke3.txt` at concurrency 3 with an 8-minute cap:
+
+- whether the server starts with the adapter;
+- `effect`, `noise_base`, `noise_adapter` in nats on five fixed prompts (largest log-probability difference over shared candidate tokens);
+- decode tokens per second and prefill seconds, base against adapter, three rounds;
+- the `GPU KV cache size` line of the vLLM log with the adapter, and the start-up seconds;
+- the model name of every call of entry `on`.
+
+| # | Observation | Reading | Action |
+|---|---|---|---|
+| 1 | Server does not start and the log says the model class does not support LoRA | Stock behaviour on our build | **Stop.** One forum question whether the scorer's build differs is allowed; it costs nothing |
+| 2 | Server does not start and the log names the adapter file | Format error of ours | Fix once, rerun with `--probe-only`. Second failure: **stop** |
+| 3 | `effect` at most 1.5 times the noise on all five prompts | Silent no-op | One rerun with `--alias-keys --alpha 64`. Still no effect: **stop** |
+| 4 | `effect` above 0.5 nat and above 4 times the noise on at least four prompts | Adapter is applied | Continue to rows 6 to 9 |
+| 5 | Between rows 3 and 4 | Probe too weak | One rerun at `--alpha 64` |
+| 6 | `noise_adapter` above 3 times the noise on three or more prompts | Unstable at rank 16 (the symptom of vLLM issue 50059) | One rerun at rank 8. Still unstable: **stop** |
+| 7 | Decode slower than 1.35 times base, or prefill slower than 1.35 times | Worse than the worst public figure (1.3) | **Stop**, unless a rank 8 rerun is under 1.35 |
+| 8 | KV cache with the adapter below 20,258 tokens, or calls of `on` fail where `off` does not | Our largest prompt does not fit | **Stop**. A cache line the reader does not find is read from the log by hand first |
+| 9 | Every call of `on` carries the adapter's name and completes | Harness path works | Pass |
+
+The noise is `max(noise_base, 0.05 nat)`, so a base that repeats itself exactly does not make every ratio infinite. Pass means rows 4 and 9 hold and rows 6, 7 and 8 do not fire. `tools/adapter_gate.py g0` (Task 3) applies the table. Thresholds in rows 3 to 7 are SC's (judgment), anchored on the one published noise floor (0.125 nat), the one published effect (about 3 nats) and the 1.3 figure. 20,258 is `prompt_tokens_max` of `31b-v3-dev40` (ran).
+
+What G0 fixes for the later phases, from the measured slowdown s (base tokens per second over adapter tokens per second):
+
+| s | Cap of 4.5 minutes read as | Kept of the base's 18 dev tasks (ran, replay) | Output tokens that fit a session: (270 - 4.3) x 33.7 / s |
+|---|---|---|---|
+| 1.00 | 4.50 | 18 | 8,950 |
+| 1.15 | 3.91 | 16 | 7,790 |
+| 1.20 | 3.75 | 16 | 7,460 |
+| 1.30 | 3.46 | 14 to 15 | 6,890 |
+| 1.35 | 3.33 | 14 | 6,630 |
+
+The last column is the token budget B that training sessions are selected under (Phase 2). It also says what the adapter has to win back before it gains anything: 2 to 4 tasks of 18, which is 11 to 22 percent.
+
+Two more readings of the same session that stop nothing: if the KV cache with the adapter is below 48,000 tokens (three prompts of 16,000), the paired runs of Phase 4 use concurrency 2 or 1 and their quota is re-costed first; if entry `off` is more than 5 percent slower per stream than the base on a server without LoRA (26.1 tokens per second at concurrency 3, `.docs/STATE.md` line 28), the base arm of Phase 4 is read at a cap lengthened by that ratio.
