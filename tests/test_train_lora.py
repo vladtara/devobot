@@ -1,0 +1,301 @@
+import json
+
+import pytest
+import torch
+from transformers import Gemma4Config, Gemma4ForConditionalGeneration
+
+import adapter_probe as ap
+import train_lora as tl
+
+
+def tiny(k_eq_v: bool, shared: int, seed: int = 0) -> Gemma4ForConditionalGeneration:
+    text = {'hidden_size': 64, 'intermediate_size': 128, 'num_hidden_layers': 6, 'num_attention_heads': 2,
+            'head_dim': 16, 'global_head_dim': 32, 'num_key_value_heads': 1, 'num_global_key_value_heads': 1,
+            'attention_k_eq_v': k_eq_v, 'num_kv_shared_layers': shared,
+            'hidden_size_per_layer_input': 8 if shared else 0, 'vocab_size': 512,
+            'vocab_size_per_layer_input': 512, 'sliding_window': 8,
+            'layer_types': ['sliding_attention', 'sliding_attention', 'full_attention'] * 2,
+            'final_logit_softcapping': 30.0}
+    torch.manual_seed(seed)
+    return Gemma4ForConditionalGeneration(Gemma4Config(text_config=text, vision_config=None,
+                                                       audio_config=None)).eval()
+
+
+def test_targets_leave_out_the_attention_of_key_equals_value_layers():
+    model = tiny(k_eq_v=True, shared=0)
+    names = tl.target_modules(model, model.config.get_text_config())
+    assert 'model.language_model.layers.0.self_attn.v_proj' in names
+    assert not any(n.startswith('model.language_model.layers.2.self_attn.') for n in names)
+    assert 'model.language_model.layers.2.mlp.down_proj' in names and len(names) == 4 * 7 + 2 * 3
+
+
+def test_targets_of_a_model_with_shared_key_value_layers():
+    model = tiny(k_eq_v=False, shared=2)
+    names = tl.target_modules(model, model.config.get_text_config())
+    assert 'model.language_model.layers.5.self_attn.q_proj' in names
+    assert 'model.language_model.layers.5.self_attn.k_proj' not in names
+    assert len(names) == 4 * 7 + 2 * 5 and not any('per_layer' in n for n in names)
+
+
+def test_label_positions_predict_the_labelled_tokens():
+    pos, tgt = tl.label_positions([[0, 2], [5, 7]], 6)
+    assert tgt.tolist() == [1, 5] and pos.tolist() == [0, 4]
+
+
+def test_chunked_loss_equals_the_model_loss():
+    model = tiny(k_eq_v=True, shared=0)
+    ids = torch.randint(5, 500, (1, 40))
+    pos, tgt = tl.label_positions([[12, 20], [30, 40]], 40)
+    labels = torch.full_like(ids, -100)
+    labels[0, tgt] = ids[0, tgt]
+    with torch.no_grad():
+        reference = model(input_ids=ids, labels=labels).loss
+        hidden = model.model(input_ids=ids).last_hidden_state[0]
+        mine = tl.chunked_loss(hidden, model.lm_head.weight, pos, ids[0, tgt], 30.0, chunk=5) / len(tgt)
+        total, count = tl.window_loss(model, ids[0], [[12, 20], [30, 40]], chunk=7)
+    assert torch.allclose(mine, reference, atol=1e-4) and count == len(tgt)
+    assert torch.allclose(total / count, reference, atol=1e-4)
+
+
+def test_learning_rate_warms_up_then_decays_to_the_floor():
+    assert tl.lr_at(0, 100, 4, 1e-4) == pytest.approx(2.5e-5)
+    assert tl.lr_at(4, 100, 4, 1e-4) == pytest.approx(1e-4)
+    assert tl.lr_at(100, 100, 4, 1e-4) == pytest.approx(1e-5)
+
+
+CFG = {'hidden_size': 48, 'intermediate_size': 192, 'num_attention_heads': 4, 'head_dim': 8,
+       'num_key_value_heads': 2, 'global_head_dim': 16, 'num_global_key_value_heads': 1,
+       'attention_k_eq_v': True, 'num_hidden_layers': 3,
+       'layer_types': ['sliding_attention', 'sliding_attention', 'full_attention']}
+
+
+def reference_adapter(tmp_path, **config):
+    shapes = {f'model.language_model.layers.{i}.{m}': s for i in (0, 1) for m, s in ap.module_shapes(CFG, i).items()}
+    out = tmp_path / 'a'
+    ap.write_adapter(out, ap.probe_tensors(CFG, [0, 1], 4, 0.03, 0), {**ap.adapter_config(4, 4, None), **config})
+    return out, shapes
+
+
+def test_a_probe_shaped_adapter_has_no_problems(tmp_path):
+    out, shapes = reference_adapter(tmp_path)
+    assert tl.adapter_problems(out, shapes, ap.adapter_config(4, 4, None)) == []
+
+
+def test_problems_name_a_missing_module_a_wrong_shape_and_a_config_key(tmp_path):
+    out, shapes = reference_adapter(tmp_path, use_dora=True)
+    shapes['model.language_model.layers.1.mlp.up_proj'] = (999, 48)
+    shapes['model.language_model.layers.2.mlp.up_proj'] = (192, 48)
+    problems = ' | '.join(tl.adapter_problems(out, shapes, ap.adapter_config(4, 4, None)))
+    assert 'use_dora' in problems and 'layers.1.mlp.up_proj' in problems and 'layers.2.mlp.up_proj' in problems
+
+
+def test_export_refuses_a_key_outside_the_served_layout():
+    good = {f'{ap.PREFIX}.0.self_attn.q_proj.lora_A.weight': torch.zeros(4, 48)}
+    assert tl.export_tensors(good)[next(iter(good))].dtype == torch.bfloat16
+    with pytest.raises(ValueError):
+        tl.export_tensors({'base_model.model.model.language_model.layers.0.per_layer_projection.lora_A.weight':
+                           torch.zeros(4, 48)})
+    with pytest.raises(ValueError):
+        tl.export_tensors({'base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight': torch.zeros(4, 48)})
+
+
+def test_peft_trains_exports_and_reloads(tmp_path):
+    # Skips here, where PEFT is not installed; the rehearsal kernel runs it.
+    pytest.importorskip('peft')
+    model = tiny(k_eq_v=True, shared=2)
+    names = tl.target_modules(model, model.config.get_text_config())
+    shapes = tl.module_shapes_of(model, names)
+    pm = tl.attach(model, names, rank=4, alpha=4)
+    assert sum(p.numel() for p in pm.parameters() if p.requires_grad) == sum(4 * (o + i) for o, i in shapes.values())
+    frozen = {n: p.detach().clone() for n, p in pm.named_parameters() if not p.requires_grad}
+    windows = [{'input_ids': torch.randint(5, 500, (24,)).tolist(), 'spans': [[10, 24]], 'tokens': 24, 'labelled': 14}]
+    tl.train(pm, windows, {'lr': 1e-2, 'epochs': 3, 'accum': 1, 'warmup': 0.0, 'chunk': 8, 'seed': 0}, tmp_path / 'run')
+    assert all(torch.equal(p, frozen[n]) for n, p in pm.named_parameters() if not p.requires_grad)
+    stats = tl.export_adapter(pm, tmp_path / 'a', 'tiny', rank=4, alpha=4)
+    assert stats['tensors'] == 2 * len(names)
+    assert tl.adapter_problems(tmp_path / 'a', shapes, {**ap.adapter_config(4, 4, None)}) == []
+    ids = torch.tensor(windows[0]['input_ids'])
+    assert tl.reload_difference(pm, tmp_path / 'a', lambda: tiny(k_eq_v=True, shared=2), ids) < 0.05
+    with pm.disable_adapter():
+        base = pm(input_ids=ids[None]).logits
+    assert torch.allclose(base, tiny(k_eq_v=True, shared=2)(input_ids=ids[None]).logits, atol=1e-5)
+
+
+def fake_exporter(calls: list, wrong: str | None = None):
+    """A stand-in for export_adapter that writes a probe-shaped adapter for the model's shapes; WRONG names a module
+    whose lora_A gets the wrong width."""
+
+    def export(model, out_dir, base_name, rank, alpha):
+        calls.append(out_dir)
+        shapes = model.fake_shapes
+        tensors = {}
+        for name, (out_f, in_f) in shapes.items():
+            key = ap.PREFIX + name[len(tl.MODULE_PREFIX):]
+            tensors[f'{key}.lora_A.weight'] = torch.zeros(rank, in_f + (name == wrong), dtype=torch.bfloat16)
+            tensors[f'{key}.lora_B.weight'] = torch.zeros(out_f, rank, dtype=torch.bfloat16)
+        return ap.write_adapter(out_dir, tensors, {**ap.adapter_config(rank, alpha, None),
+                                                   'base_model_name_or_path': base_name})
+
+    return export
+
+
+def tiny_text(k_eq_v: bool, shared: int) -> dict:
+    """The text config of tiny() as config.json holds it; the loaded config folds the global head sizes into
+    per_layer_config, so config_shapes reads the file."""
+    return {'hidden_size': 64, 'intermediate_size': 128, 'num_hidden_layers': 6, 'num_attention_heads': 2,
+            'head_dim': 16, 'global_head_dim': 32, 'num_key_value_heads': 1, 'num_global_key_value_heads': 1,
+            'attention_k_eq_v': k_eq_v, 'num_kv_shared_layers': shared,
+            'hidden_size_per_layer_input': 8 if shared else 0, 'vocab_size': 512,
+            'vocab_size_per_layer_input': 512, 'sliding_window': 8,
+            'layer_types': ['sliding_attention', 'sliding_attention', 'full_attention'] * 2,
+            'final_logit_softcapping': 30.0, 'use_double_wide_mlp': False}
+
+
+def train_args(tmp_path, out='run', seed=0) -> list[str]:
+    windows = tmp_path / 'w.jsonl'
+    windows.write_text(json.dumps({'input_ids': list(range(5, 29)), 'spans': [[10, 24]]}) + '\n')
+    (tmp_path / 'm').mkdir(exist_ok=True)
+    (tmp_path / 'm' / 'config.json').write_text(json.dumps({'text_config': tiny_text(True, 2)}))
+    return ['train', '--model', str(tmp_path / 'm'), '--train', str(windows), '--out', str(tmp_path / out),
+            '--device', 'cpu', '--rank', '4', '--alpha', '4', '--seed', str(seed)]
+
+
+@pytest.fixture
+def no_peft(monkeypatch):
+    """cmd_train on a tiny model: attach returns the model itself and records a draw of torch's generator."""
+    model = tiny(k_eq_v=True, shared=2)
+    names = tl.target_modules(model, model.config.get_text_config())
+    model.fake_shapes = tl.module_shapes_of(model, names)
+    draws, exports = [], []
+    monkeypatch.setattr(tl, 'load_base', lambda *a, **k: model)
+
+    def attach(m, names, rank, alpha):
+        draws.append(torch.rand(4))
+        return m
+
+    monkeypatch.setattr(tl, 'attach', attach)
+    monkeypatch.setattr(tl, 'train', lambda *a, **k: {'steps': 0})
+    monkeypatch.setattr(tl, 'export_adapter', fake_exporter(exports))
+    return {'model': model, 'names': names, 'draws': draws, 'exports': exports}
+
+
+def test_projection_problems_name_a_projection_that_is_not_a_linear():
+    model = tiny(k_eq_v=True, shared=0)
+    assert tl.projection_problems(model) == []
+    wrapper = torch.nn.Module()
+    wrapper.linear = model.get_submodule('model.language_model.layers.0.self_attn.q_proj')
+    model.get_submodule('model.language_model.layers.0.self_attn').q_proj = wrapper
+    problems = tl.projection_problems(model)
+    assert len(problems) == 1 and 'layers.0.self_attn.q_proj' in problems[0]
+
+
+@pytest.mark.parametrize('k_eq_v,shared', [(False, 0), (True, 0), (False, 2), (True, 2)])
+def test_the_picked_modules_match_the_config_shapes(k_eq_v, shared):
+    model = tiny(k_eq_v=k_eq_v, shared=shared)
+    names = tl.target_modules(model, model.config.get_text_config())
+    assert tl.shape_differences(model, names, tiny_text(k_eq_v, shared)) == []
+
+
+def test_shape_differences_name_a_module_left_out():
+    model = tiny(k_eq_v=True, shared=2)
+    names = tl.target_modules(model, model.config.get_text_config())
+    differences = tl.shape_differences(model, names[1:], tiny_text(True, 2))
+    assert len(differences) == 1 and names[0] in differences[0]
+
+
+def test_train_command_stops_when_the_modules_differ_from_the_config(tmp_path, monkeypatch, no_peft, capsys):
+    monkeypatch.setattr(tl, 'target_modules', lambda model, cfg: no_peft['names'][1:])
+    assert tl.main(train_args(tmp_path)) == 1
+    assert no_peft['draws'] == [] and no_peft['names'][0] in capsys.readouterr().err
+
+
+def test_train_command_checks_its_export(tmp_path, monkeypatch, no_peft):
+    assert tl.main(train_args(tmp_path, 'good')) == 0
+    assert no_peft['exports'] == [tmp_path / 'good' / 'adapter']
+    monkeypatch.setattr(tl, 'export_adapter', fake_exporter([], wrong=no_peft['names'][0]))
+    with pytest.raises(RuntimeError, match='lora_A shape'):
+        tl.main(train_args(tmp_path, 'bad'))
+
+
+def test_each_checkpoint_export_is_checked(tmp_path, monkeypatch, no_peft):
+    model = no_peft['model']
+    model.peft_config = {'default': type('C', (), {'r': 4, 'lora_alpha': 4})()}
+    tl._save_checkpoint(model, tmp_path, 5, 'tiny', model.fake_shapes)
+    assert no_peft['exports'] == [tmp_path / 'checkpoints' / 'step-5']
+    monkeypatch.setattr(tl, 'export_adapter', fake_exporter([], wrong=no_peft['names'][0]))
+    with pytest.raises(RuntimeError, match='lora_A shape'):
+        tl._save_checkpoint(model, tmp_path, 10, 'tiny', model.fake_shapes)
+
+
+def test_a_crash_in_training_exports_the_adapter_before_it_is_raised(tmp_path, monkeypatch, no_peft, capsys):
+    def boom(*args, **kwargs):
+        raise RuntimeError('CUDA out of memory')
+
+    monkeypatch.setattr(tl, 'train', boom)
+    with pytest.raises(RuntimeError, match='out of memory'):
+        tl.main(train_args(tmp_path))
+    crash = tmp_path / 'run' / 'adapter-crash'
+    assert no_peft['exports'] == [crash] and (crash / 'adapter_model.safetensors').exists()
+    assert str(crash) in capsys.readouterr().err
+
+
+def test_the_seed_fixes_torch_before_the_adapter_is_attached(tmp_path, no_peft):
+    tl.main(train_args(tmp_path, 'one', seed=7))
+    torch.rand(10)
+    tl.main(train_args(tmp_path, 'two', seed=7))
+    tl.main(train_args(tmp_path, 'three', seed=8))
+    one, two, three = no_peft['draws']
+    assert torch.equal(one, two) and not torch.equal(one, three)
+
+
+def test_two_attaches_with_the_same_seed_start_alike():
+    # Skips here, where PEFT is not installed; the rehearsal kernel runs it.
+    pytest.importorskip('peft')
+    starts = []
+    for _ in range(2):
+        model = tiny(k_eq_v=True, shared=2)
+        torch.manual_seed(3)
+        pm = tl.attach(model, tl.target_modules(model, model.config.get_text_config()), rank=4, alpha=4)
+        starts.append({n: p.detach().clone() for n, p in pm.named_parameters() if 'lora_A' in n})
+    assert starts[0].keys() == starts[1].keys() and starts[0]
+    assert all(torch.equal(starts[0][n], starts[1][n]) for n in starts[0])
+
+
+@pytest.mark.parametrize('leftover', ['steps.jsonl', 'checkpoints'])
+def test_train_refuses_an_output_folder_of_an_earlier_run(tmp_path, monkeypatch, leftover):
+    out = tmp_path / 'run'
+    out.mkdir()
+    (out / 'checkpoints').mkdir() if leftover == 'checkpoints' else (out / leftover).write_text('{}\n')
+    windows = [{'input_ids': list(range(5, 29)), 'spans': [[10, 24]]}]
+    with pytest.raises(ValueError, match=str(out)):
+        tl.train(tiny(k_eq_v=True, shared=0), windows, {}, out)
+    monkeypatch.setattr(tl, 'load_base', lambda *a, **k: pytest.fail('loaded the model for a used folder'))
+    with pytest.raises(ValueError, match=str(out)):
+        tl.main(train_args(tmp_path))
+
+
+def test_cut_window_refuses_windows_without_tokens():
+    with pytest.raises(ValueError):
+        tl.cut_window([], 8)
+    with pytest.raises(ValueError):
+        tl.cut_window([{'input_ids': [], 'spans': []}], 8)
+    assert len(tl.cut_window([{'input_ids': [1, 2, 3], 'spans': [[1, 3]]}], 8)['input_ids']) == 8
+
+
+@pytest.mark.parametrize('key,value', [('use_rslora', True), ('fan_in_fan_out', True), ('rank_pattern', {'x': 8}),
+                                       ('alpha_pattern', {'x': 8}), ('layers_pattern', 'layers'),
+                                       ('use_dora', True), ('modules_to_save', ['lm_head'])])
+def test_problems_name_a_config_value_unlike_the_sample(tmp_path, key, value):
+    out, shapes = reference_adapter(tmp_path, **{key: value})
+    problems = tl.adapter_problems(out, shapes, ap.adapter_config(4, 4, None))
+    assert len(problems) == 1 and key in problems[0]
+
+
+def test_layers_to_transform_must_cover_the_adapter_layers(tmp_path):
+    sample = ap.adapter_config(4, 4, [0])
+    out, shapes = reference_adapter(tmp_path, layers_to_transform=[0])
+    problems = tl.adapter_problems(out, shapes, sample)
+    assert len(problems) == 1 and 'layers_to_transform' in problems[0] and '1' in problems[0]
+    for layers in (None, [0, 1]):
+        out, shapes = reference_adapter(tmp_path, layers_to_transform=layers)
+        assert tl.adapter_problems(out, shapes, sample) == []
