@@ -11,9 +11,10 @@ A run is one version of the private dataset <owner>/devobot-teacher-runs (run.js
 of the CPU kernel notebooks/teacher/teacher.py, which mounts it beside <owner>/devobot-train. `run` refuses a task
 outside data/train/sound_plain.txt (sound_deps.txt with --arm deps) or data/train/pool.jsonl, a budget above 56
 dollars (amendment A4), an arm without its pins (A2: provider, quantization, reasoning) and a submission that
-tools/pack.py does not pass, and pushes only once the dataset serves the new run.json. The arms file is
-{"arms": [{name, model, price_in, price_out, provider, quantization, reasoning}, ...]}, with LiteLLM model strings
-and dollars per million tokens. `access` pushes notebooks/teacher/access_check.py under the kernel name, to see
+tools/pack.py does not pass, and pushes only once the dataset serves the new run.json, from a copy of the kernel
+whose EXPECTED_RUN_SHA256 holds the sha256 of that run.json, so the kernel refuses a stale mount before the key.
+The arms file is {"arms": [{name, model, price_in, price_out, provider, quantization, reasoning}, ...]}, with
+LiteLLM model strings and dollars per million tokens. `access` pushes notebooks/teacher/access_check.py under the kernel name, to see
 whether a pushed kernel reaches the router and reads the key secret. --key-dataset also mounts
 <owner>/devobot-teacher-key, for when the secret does not reach a pushed kernel. --arm deps (default plain) takes
 the tasks of the sweep arm deps: the kernel installs each task's install lines once, before its first session, and
@@ -35,6 +36,7 @@ tokenizer over the thought text, the text and the tool calls of each agent call.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import statistics
@@ -155,12 +157,17 @@ def kernel_metadata(name: str, code_file: str, key_dataset: bool) -> dict:
     return meta
 
 
-def prepare_kernel(dest: Path, name: str, code_file: str = 'teacher.py', key_dataset: bool = False) -> Path:
+def prepare_kernel(dest: Path, name: str, code_file: str = 'teacher.py', key_dataset: bool = False,
+                   run_sha: str | None = None) -> Path:
     meta = kernel_metadata(name, code_file, key_dataset)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    shutil.copyfile(KERNEL_DIR / code_file, dest / code_file)
+    if run_sha is None:
+        shutil.copyfile(KERNEL_DIR / code_file, dest / code_file)
+    else:
+        source = KERNEL_DIR / code_file
+        (dest / code_file).write_text(ke.stamp_run_sha(source.read_text(), run_sha, source))
     (dest / 'kernel-metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
     return dest
 
@@ -168,6 +175,7 @@ def prepare_kernel(dest: Path, name: str, code_file: str = 'teacher.py', key_dat
 def cmd_run(args: argparse.Namespace) -> None:
     label = check_label(args.label)
     name = ke.validate_kernel_name(args.kernel)
+    ke.check_run_sha_line((KERNEL_DIR / 'teacher.py').read_text(), KERNEL_DIR / 'teacher.py')
     arms = read_arms(Path(args.arms))
     task_ids = read_tasks(Path(args.tasks), args.arm)
     if not 0 < args.budget_usd <= BUDGET_CAP:
@@ -204,7 +212,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         ke.kaggle('datasets', 'create', '-p', str(upload), '--dir-mode', 'zip')
     ke.wait_dataset_ready(dataset=DATASET)
     ke.wait_dataset_serves(run_json, dataset=DATASET)
-    kernel_dir = prepare_kernel(run_dir / 'kernel', name, key_dataset=args.key_dataset)
+    kernel_dir = prepare_kernel(run_dir / 'kernel', name, key_dataset=args.key_dataset,
+                                run_sha=hashlib.sha256((upload / 'run.json').read_bytes()).hexdigest())
     # Until this push succeeds the label has no kernel, rather than one that holds another run.
     (run_dir / 'kernel.txt').unlink(missing_ok=True)
     ke.kaggle('kernels', 'push', '-p', str(kernel_dir))

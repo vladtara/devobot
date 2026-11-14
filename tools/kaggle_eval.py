@@ -20,11 +20,14 @@ task id of the session must be in the arm's sound list, and the kernel also moun
 that already has output, unless --force. A kernel keeps only its latest run, so
 `pull` downloads next to the label's output/, and moves the files in only when
 the kernel is COMPLETE and its run_meta.json carries the label (--force skips both).
+Every push goes out from a copy of notebooks/eval under results/kaggle/<label>/kernel, whose line
+EXPECTED_RUN_SHA256 = '' holds the sha256 of the uploaded run.json; the kernel refuses a mount that differs.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -57,6 +60,8 @@ AND_OVERRIDES = {
     'max-turns': ('max_turns', int),
     'timeout-seconds': ('timeout_seconds', int),
 }
+# The kernel's guard against a stale mount compares the mounted run.json with the hash a push writes here.
+RUN_SHA_LINE = "EXPECTED_RUN_SHA256 = ''"
 
 
 def validate_kernel_name(name: str) -> str:
@@ -69,11 +74,29 @@ def named_kernel_metadata(base: dict, owner: str, name: str) -> dict:
     return {**base, 'id': f'{owner}/{name}', 'title': name}
 
 
-def prepare_named_kernel(src: Path, dest: Path, owner: str, name: str, extra_datasets: tuple[str, ...] = ()) -> Path:
+def check_run_sha_line(text: str, where: Path) -> None:
+    count = text.split('\n').count(RUN_SHA_LINE)
+    if count != 1:
+        raise SystemExit(f'{where} holds the line {RUN_SHA_LINE!r} {count} times, expected once; nothing pushed')
+
+
+def stamp_run_sha(text: str, run_sha: str, where: Path) -> str:
+    """The kernel text with the sha256 of its run.json in the guard line."""
+    check_run_sha_line(text, where)
+    lines = text.split('\n')
+    lines[lines.index(RUN_SHA_LINE)] = f"EXPECTED_RUN_SHA256 = '{run_sha}'"
+    return '\n'.join(lines)
+
+
+def prepare_named_kernel(src: Path, dest: Path, owner: str, name: str, extra_datasets: tuple[str, ...] = (),
+                         run_sha: str | None = None) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    shutil.copy(src / 'eval.py', dest / 'eval.py')
+    if run_sha is None:
+        shutil.copy(src / 'eval.py', dest / 'eval.py')
+    else:
+        (dest / 'eval.py').write_text(stamp_run_sha((src / 'eval.py').read_text(), run_sha, src / 'eval.py'))
     base = json.loads((src / 'kernel-metadata.json').read_text())
     meta = named_kernel_metadata(base, owner, name)
     if extra_datasets:
@@ -256,6 +279,7 @@ def fresh_keys(args: argparse.Namespace, extra: list[tuple[dict, Path]]) -> dict
 def cmd_run(args: argparse.Namespace) -> None:
     label = args.label
     name = validate_kernel_name(args.kernel)
+    check_run_sha_line((KERNEL_DIR / 'eval.py').read_text(), KERNEL_DIR / 'eval.py')
     slug = f'{OWNER}/{name}'
     run_dir = RUNS_DIR / label
     extra = [parse_and(spec) for spec in args.and_runs or []]
@@ -315,10 +339,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     wait_dataset_ready()
     wait_dataset_serves((upload / 'run.json').read_text())
 
-    kernel_dir = KERNEL_DIR
-    if name != DEFAULT_KERNEL or fresh:
-        kernel_dir = prepare_named_kernel(KERNEL_DIR, run_dir / 'kernel', OWNER, name,
-                                          extra_datasets=(FRESH_DATASET,) if fresh else ())
+    kernel_dir = prepare_named_kernel(KERNEL_DIR, run_dir / 'kernel', OWNER, name,
+                                      extra_datasets=(FRESH_DATASET,) if fresh else (),
+                                      run_sha=hashlib.sha256((upload / 'run.json').read_bytes()).hexdigest())
     push = ['kernels', 'push', '-p', str(kernel_dir)]
     if ACCELERATOR:
         push += ['--accelerator', ACCELERATOR]

@@ -1,13 +1,18 @@
 import argparse
+import ast
+import hashlib
 import io
 import json
+import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
 
 import pytest
 
+import devset_kernel as dk
 import kaggle_eval as ke
 
 BASE = {'id': 'own/devobot-eval', 'title': 'devobot-eval', 'code_file': 'eval.py', 'enable_gpu': 'true'}
@@ -663,7 +668,8 @@ def test_fresh_run_writes_the_source_and_mounts_the_dataset(monkeypatch, tmp_pat
     base = ke.named_kernel_metadata(json.loads((ke.KERNEL_DIR / 'kernel-metadata.json').read_text()), ke.OWNER,
                                     'devobot-eval')
     assert meta == {**base, 'dataset_sources': base['dataset_sources'] + [ke.FRESH_DATASET]}
-    assert (kernel_dir / 'eval.py').read_bytes() == (ke.KERNEL_DIR / 'eval.py').read_bytes()
+    run_sha = hashlib.sha256((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_bytes()).hexdigest()
+    assert (kernel_dir / 'eval.py').read_text() == stamped((ke.KERNEL_DIR / 'eval.py').read_text(), run_sha)
 
 
 def test_paths_arm_sets_workspace_paths(monkeypatch, tmp_path):
@@ -709,13 +715,113 @@ def test_fresh_source_needs_an_arm_and_a_task_file(monkeypatch, tmp_path):
             ke.cmd_run(fresh_args(tmp_path, **over))
 
 
-def test_run_without_source_pushes_the_kernel_directory_itself(monkeypatch, tmp_path):
+GUARD_LINE = "EXPECTED_RUN_SHA256 = ''"
+
+
+def stamped(text: str, run_sha: str) -> str:
+    assert text.splitlines().count(GUARD_LINE) == 1
+    return text.replace(GUARD_LINE, f"EXPECTED_RUN_SHA256 = '{run_sha}'")
+
+
+@pytest.mark.parametrize('kernel', ['devobot-eval', 'smoke'])
+def test_every_push_goes_out_from_a_copy_that_names_the_hash_of_the_uploaded_run_json(monkeypatch, tmp_path, kernel):
     calls = []
     monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
     monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
-    ke.cmd_run(run_args(tmp_path, force=False))
+    source = (ke.KERNEL_DIR / 'eval.py').read_bytes()
+    args = run_args(tmp_path, force=False)
+    args.kernel = kernel
+    ke.cmd_run(args)
     push = next(c for c in calls if c[:2] == ('kernels', 'push'))
-    assert push[push.index('-p') + 1] == str(ke.KERNEL_DIR)
+    kernel_dir = Path(push[push.index('-p') + 1])
+    assert kernel_dir == tmp_path / 'runs' / 'lab' / 'kernel'
+    run_sha = hashlib.sha256((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_bytes()).hexdigest()
+    assert (kernel_dir / 'eval.py').read_text() == stamped(source.decode(), run_sha)
+    assert (ke.KERNEL_DIR / 'eval.py').read_bytes() == source
+    base = json.loads((ke.KERNEL_DIR / 'kernel-metadata.json').read_text())
+    assert json.loads((kernel_dir / 'kernel-metadata.json').read_text()) == ke.named_kernel_metadata(
+        base, ke.OWNER, kernel)
+
+
+@pytest.mark.parametrize('text', ['print(1)\n', f'{GUARD_LINE}\nprint(1)\n{GUARD_LINE}\n',
+                                  f"EXPECTED_RUN_SHA256 = '{'a' * 64}'\n", f'  {GUARD_LINE}\n'])
+def test_a_kernel_text_without_the_guard_line_once_is_refused_before_any_kaggle_call(monkeypatch, tmp_path, text):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    src = tmp_path / 'src'
+    src.mkdir()
+    (src / 'eval.py').write_text(text)
+    shutil.copy(ke.KERNEL_DIR / 'kernel-metadata.json', src / 'kernel-metadata.json')
+    monkeypatch.setattr(ke, 'KERNEL_DIR', src)
+    with pytest.raises(SystemExit, match='EXPECTED_RUN_SHA256'):
+        ke.cmd_run(run_args(tmp_path, force=False))
+    assert calls == [] and not (tmp_path / 'runs').exists()
+    assert (src / 'eval.py').read_text() == text
+
+
+def test_the_eval_kernel_holds_the_guard_line_once():
+    assert (ke.KERNEL_DIR / 'eval.py').read_text().splitlines().count(GUARD_LINE) == 1
+
+
+def eval_guard_space(tmp_path, run_text: str, expected: str) -> tuple[dict, ast.stmt, list]:
+    """The guard call of eval.py with its shared block and refuse_session, run against a stand-in run dataset."""
+    text = (ke.KERNEL_DIR / 'eval.py').read_text()
+    tree = ast.parse(text)
+    run_dir = tmp_path / 'datasets' / 'own' / 'devobot-runs'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'run.json').write_text(run_text)
+    logs = []
+    space = {'sys': sys, 'log': logs.append, 'RUN_DIR': run_dir, 'EXPECTED_RUN_SHA256': expected}
+    exec(dk.block_of(text, 'shared'), space)
+    refuse = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'refuse_session']
+    exec(compile(ast.Module(refuse, []), 'eval.py', 'exec'), space)
+    call = next(n for n in tree.body if isinstance(n, ast.Expr) and 'guard_run_file(' in ast.unparse(n))
+    return space, call, logs
+
+
+def run_guard(space: dict, call: ast.stmt) -> None:
+    exec(compile(ast.Module([call], []), 'eval.py', 'exec'), space)
+
+
+def test_eval_guard_runs_on_when_the_mounted_run_json_is_the_pushed_one(tmp_path):
+    run_text = '{\n "label": "lab"\n}'
+    space, call, logs = eval_guard_space(tmp_path, run_text, hashlib.sha256(run_text.encode()).hexdigest())
+    run_guard(space, call)
+    assert len(logs) == 1 and 'session refused' not in logs[0]
+
+
+def test_eval_guard_refuses_a_stale_mount_with_the_label_and_both_hashes(tmp_path):
+    run_text = '{\n "label": "earlier"\n}'
+    pushed = hashlib.sha256(b'{\n "label": "lab"\n}').hexdigest()
+    space, call, logs = eval_guard_space(tmp_path, run_text, pushed)
+    with pytest.raises(SystemExit):
+        run_guard(space, call)
+    mounted = hashlib.sha256(run_text.encode()).hexdigest()
+    assert len(logs) == 1 and logs[0].startswith('session refused, nothing run:')
+    assert "'earlier'" in logs[0] and mounted[:12] in logs[0] and pushed[:12] in logs[0]
+    assert mounted[:13] not in logs[0] and pushed[:13] not in logs[0]
+
+
+def test_eval_guard_with_an_empty_constant_logs_that_it_is_off_and_runs_on(tmp_path):
+    space, call, logs = eval_guard_space(tmp_path, '{"label": "lab"}', '')
+    run_guard(space, call)
+    assert len(logs) == 1 and 'guard off' in logs[0]
+
+
+def top_level_index(tree: ast.Module, needle: str) -> int:
+    return next(i for i, n in enumerate(tree.body) if needle in ast.unparse(n))
+
+
+def test_eval_guard_runs_on_the_mounted_run_json_before_anything_slow():
+    tree = ast.parse((ke.KERNEL_DIR / 'eval.py').read_text())
+    guard = top_level_index(tree, 'guard_run_file(RUN_DIR')
+    call = "guard_run_file(RUN_DIR / 'run.json', EXPECTED_RUN_SHA256, log, refuse_session)"
+    assert ast.unparse(tree.body[guard]) == call
+    assert top_level_index(tree, 'RUN_DIR = ') < guard
+    assert top_level_index(tree, 'def refuse_session') < guard
+    for slow in ("'pip', 'install'", 'import torch', 'import litellm', 'VllmServer(', 'run_cfg = json.loads('):
+        assert guard < top_level_index(tree, slow), slow
 
 
 def test_fresh_run_refuses_a_manifest_without_the_task_file_hash(monkeypatch, tmp_path):

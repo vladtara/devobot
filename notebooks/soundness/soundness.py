@@ -77,7 +77,7 @@ import json
 import re
 import shutil
 import tarfile
-from collections.abc import Container
+from collections.abc import Callable, Container
 from pathlib import Path
 
 FRESH_TASK_FILES = {'fresh-pr': 'tasks_pr.jsonl', 'fresh-issue': 'tasks_issue.jsonl'}
@@ -108,6 +108,31 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def guard_run_file(path: Path, expected: str, log: Callable[[str], None], refuse: Callable[[str], None]) -> None:
+    """Refuse a session whose mounted run file is not the one the push tool hashed into the kernel text.
+
+    The push tool waits until the service serves the new run file, but a kernel's mount can still hold the
+    previous version, and a session on it repeats an earlier run. An empty expected is a kernel pushed by hand.
+    """
+    if not expected:
+        log(f'stale mount guard off: this kernel text names no sha256 of {path.name}')
+        return
+    try:
+        mounted = file_sha256(path)
+    except OSError as e:
+        refuse(f'cannot read the mounted {path.name}: {type(e).__name__}: {e}')
+        return
+    if mounted != expected:
+        try:
+            label = json.loads(path.read_bytes()).get('label')
+        except (ValueError, AttributeError):
+            label = None
+        refuse(f'the mounted {path.name} is not the pushed one: label {label!r}, sha256 {mounted[:12]}, '
+               f'pushed {expected[:12]}')
+        return
+    log(f'the mounted {path.name} is the pushed one: sha256 {mounted[:12]}')
 
 
 def check_member(name: str, is_file: bool, ids: Container[str] | None, bundle: Path) -> None:

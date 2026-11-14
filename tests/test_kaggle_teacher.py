@@ -1,7 +1,9 @@
+import ast
 import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -312,6 +314,145 @@ def test_run_uploads_and_waits_until_the_teacher_dataset_serves_the_run(train_li
     assert meta['enable_internet'] == 'true' and meta['enable_gpu'] == 'false'
     assert meta['id'].endswith('/devobot-teacher') and kt.DATASET in meta['dataset_sources']
     assert (kt.RUNS_DIR / 'teacher-x' / 'kernel.txt').read_text() == 'devobot-teacher'
+
+
+GUARD_LINE = "EXPECTED_RUN_SHA256 = ''"
+TEACHER = ROOT / 'notebooks' / 'teacher' / 'teacher.py'
+
+
+def serving_kaggle(seen: list):
+    """Stands in for the kaggle CLI of a run whose dataset serves the uploaded run.json at once."""
+    def fake_kaggle(*args, check=True, capture=False):
+        seen.append(args)
+        out = ''
+        if args[:2] == ('kernels', 'status'):
+            out = 'cannot access kernel'
+        elif args[:2] == ('datasets', 'status'):
+            out = 'ready'
+        elif args[:2] == ('datasets', 'download'):
+            target = Path(args[args.index('-p') + 1])
+            (target / 'run.json').write_text((kt.RUNS_DIR / 'teacher-x' / 'upload' / 'run.json').read_text())
+        return subprocess.CompletedProcess(args, 0, out, '')
+    return fake_kaggle
+
+
+def test_run_pushes_a_copy_that_names_the_hash_of_the_uploaded_run_json(train_lists, monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(kt.ke, 'kaggle', serving_kaggle(seen))
+    source = TEACHER.read_bytes()
+    kt.main(run_args(train_lists, ['o__r0-0'], submission=zip_dir(SUBMISSION, tmp_path / 'submission.zip'), budget=0.5))
+    push = next(a for a in seen if a[:2] == ('kernels', 'push'))
+    kernel_dir = Path(push[push.index('-p') + 1])
+    run_sha = hashlib.sha256((kt.RUNS_DIR / 'teacher-x' / 'upload' / 'run.json').read_bytes()).hexdigest()
+    assert source.decode().splitlines().count(GUARD_LINE) == 1
+    assert (kernel_dir / 'teacher.py').read_text() == source.decode().replace(
+        GUARD_LINE, f"EXPECTED_RUN_SHA256 = '{run_sha}'")
+    assert TEACHER.read_bytes() == source
+
+
+@pytest.mark.parametrize('text', ['print(1)\n', f'{GUARD_LINE}\nprint(1)\n{GUARD_LINE}\n'])
+def test_run_refuses_a_teacher_text_without_the_guard_line_once_before_any_kaggle_call(train_lists, monkeypatch,
+                                                                                         tmp_path, text):
+    src = tmp_path / 'kernel-src'
+    src.mkdir()
+    (src / 'teacher.py').write_text(text)
+    shutil.copy(kt.KERNEL_DIR / 'kernel-metadata.json', src / 'kernel-metadata.json')
+    monkeypatch.setattr(kt, 'KERNEL_DIR', src)
+    with pytest.raises(SystemExit, match='EXPECTED_RUN_SHA256'):
+        kt.main(run_args(train_lists, ['o__r0-0'], submission=zip_dir(SUBMISSION, tmp_path / 'submission.zip')))
+    assert train_lists['calls'] == [] and not (kt.RUNS_DIR / 'teacher-x').exists()
+
+
+def teacher_guard_space(tmp_path, run_text: str, expected: str) -> tuple[dict, ast.stmt, list]:
+    """The guard call of teacher.py with its shared block and refuse, run against a stand-in run dataset."""
+    text = TEACHER.read_text()
+    tree = ast.parse(text)
+    run_dir = tmp_path / 'datasets' / 'own' / 'devobot-teacher-runs'
+    run_dir.mkdir(parents=True)
+    (run_dir / 'run.json').write_text(run_text)
+    logs = []
+    space = {'sys': sys, 'log': logs.append, 'RUN_DIR': run_dir, 'EXPECTED_RUN_SHA256': expected}
+    exec(dk.block_of(text, 'shared'), space)
+    refuse = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'refuse']
+    exec(compile(ast.Module(refuse, []), 'teacher.py', 'exec'), space)
+    call = next(n for n in tree.body if isinstance(n, ast.Expr) and 'guard_run_file(' in ast.unparse(n))
+    return space, call, logs
+
+
+def run_teacher_guard(space: dict, call: ast.stmt) -> None:
+    exec(compile(ast.Module([call], []), 'teacher.py', 'exec'), space)
+
+
+def test_teacher_guard_runs_on_when_the_mounted_run_json_is_the_pushed_one(tmp_path):
+    run_text = '{\n "label": "teacher-x"\n}'
+    space, call, logs = teacher_guard_space(tmp_path, run_text, hashlib.sha256(run_text.encode()).hexdigest())
+    run_teacher_guard(space, call)
+    assert len(logs) == 1 and 'refused' not in logs[0]
+
+
+def test_teacher_guard_refuses_a_stale_mount_with_the_label_and_both_hashes(tmp_path):
+    run_text = '{\n "label": "teacher-earlier"\n}'
+    pushed = hashlib.sha256(b'{\n "label": "teacher-x"\n}').hexdigest()
+    space, call, logs = teacher_guard_space(tmp_path, run_text, pushed)
+    with pytest.raises(SystemExit):
+        run_teacher_guard(space, call)
+    mounted = hashlib.sha256(run_text.encode()).hexdigest()
+    assert len(logs) == 1 and logs[0].startswith('run refused, nothing run:')
+    assert "'teacher-earlier'" in logs[0] and mounted[:12] in logs[0] and pushed[:12] in logs[0]
+
+
+def test_teacher_guard_with_an_empty_constant_logs_that_it_is_off_and_runs_on(tmp_path):
+    space, call, logs = teacher_guard_space(tmp_path, '{"label": "teacher-x"}', '')
+    run_teacher_guard(space, call)
+    assert len(logs) == 1 and 'guard off' in logs[0]
+
+
+def test_teacher_guard_runs_on_the_mounted_run_json_before_the_key_and_any_model_call():
+    text = TEACHER.read_text()
+    assert text.splitlines().count(GUARD_LINE) == 1
+    tree = ast.parse(text)
+    index = lambda needle: next(i for i, n in enumerate(tree.body) if needle in ast.unparse(n))  # noqa: E731
+    guard = index('guard_run_file(RUN_DIR')
+    assert ast.unparse(tree.body[guard]) == "guard_run_file(RUN_DIR / 'run.json', EXPECTED_RUN_SHA256, log, refuse)"
+    assert index("RUN_DIR = one_mount('devobot-teacher-runs')") < guard
+    for later in ('run_cfg = checked_run(', 'KEY, KEY_SOURCE = read_key()', 'unpack_submission(RUN_DIR',
+                  'for arm in ARMS'):
+        assert guard < index(later), later
+
+
+def test_a_stale_teacher_kernel_stops_before_the_key_and_any_model_call(tmp_path):
+    """The kernel script itself, stamped for another run.json, against a stand-in that counts model calls."""
+    owned = tmp_path / 'input' / 'datasets' / 'own'
+    runs = owned / 'devobot-teacher-runs'
+    runs.mkdir(parents=True)
+    (runs / 'run.json').write_text(json.dumps({'label': 'teacher-earlier'}))
+    (owned / 'devobot-train').mkdir()
+    (owned / 'devobot-teacher-key').mkdir()
+    (owned / 'devobot-teacher-key' / 'key.txt').write_text(KEY + '\n')
+    pushed = hashlib.sha256(b'{"label": "teacher-x"}').hexdigest()
+    script = tmp_path / 'kernel' / 'teacher.py'
+    script.parent.mkdir()
+    script.write_text(TEACHER.read_text().replace(GUARD_LINE, f"EXPECTED_RUN_SHA256 = '{pushed}'"))
+    stub = tmp_path / 'stub'
+    stub.mkdir()
+    (stub / 'sitecustomize.py').write_text(LOCAL_LITELLM_STUB)
+    class Counting(StandIn):
+        seen: list = []
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Counting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {k: v for k, v in os.environ.items() if k != 'TEACHER_API_KEY'}
+    env.update({'DEVOBOT_KAGGLE_INPUT': str(tmp_path / 'input'), 'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'),
+                'DEVOBOT_TMP': str(tmp_path / 'tmp'), 'PYTHONPATH': str(stub),
+                'DEVOBOT_TEACHER_API_BASE': f'http://127.0.0.1:{server.server_port}/api/v1'})
+    try:
+        run = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=300)
+    finally:
+        server.shutdown()
+    assert run.returncode == 1
+    assert 'run refused, nothing run:' in run.stdout and pushed[:12] in run.stdout and 'teacher-earlier' in run.stdout
+    assert 'key from' not in run.stdout and KEY not in run.stdout + run.stderr
+    assert Counting.seen == []
 
 
 def test_teacher_kernel_carries_the_tested_blocks():

@@ -770,6 +770,37 @@ def test_sweep_plan_puts_the_installable_tasks_in_arm_deps_and_keeps_the_arms_as
     assert dk.sweep_plan(['a', 'b'], manifest) == [('plain', 'a'), ('plain', 'b'), ('paths', 'b')]
 
 
+def guard_outcome(path: Path, expected: str) -> tuple[str, list[str]]:
+    logs = []
+
+    def refuse(reason: str) -> None:
+        logs.append(f'refused: {reason}')
+        raise SystemExit(1)
+    try:
+        dk.guard_run_file(path, expected, logs.append, refuse)
+    except SystemExit:
+        return 'refused', logs
+    return 'ran on', logs
+
+
+def test_run_file_guard_compares_the_bytes_of_the_mounted_file(tmp_path):
+    run_json = tmp_path / 'run.json'
+    run_json.write_bytes(b'{"label": "lab"}')
+    same = hashlib.sha256(b'{"label": "lab"}').hexdigest()
+    assert guard_outcome(run_json, same)[0] == 'ran on'
+    # One more newline is another file: the push tool hashes the exact text it uploads.
+    assert guard_outcome(run_json, hashlib.sha256(b'{"label": "lab"}\n').hexdigest())[0] == 'refused'
+    assert guard_outcome(run_json, '')[0] == 'ran on'
+
+
+def test_run_file_guard_refuses_a_missing_or_unparsable_run_file(tmp_path):
+    outcome, logs = guard_outcome(tmp_path / 'run.json', 'a' * 64)
+    assert outcome == 'refused' and 'run.json' in logs[-1]
+    (tmp_path / 'run.json').write_bytes(b'\xff not json')
+    outcome, logs = guard_outcome(tmp_path / 'run.json', 'a' * 64)
+    assert outcome == 'refused' and 'label None' in logs[-1] and 'aaaaaaaaaaaa' in logs[-1]
+
+
 def test_teacher_and_sweep_kernels_carry_the_deps_block_and_eval_does_not():
     assert dk.KERNELS['notebooks/soundness/soundness.py'] == ('shared', 'sweep', 'deps')
     assert dk.KERNELS['notebooks/teacher/teacher.py'] == ('shared', 'teacher', 'deps')

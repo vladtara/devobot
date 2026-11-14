@@ -21,6 +21,8 @@ probe_only (true stops after the probe, with no task run).
 Optional key runs: a list of {label, submission (zip name in the run dataset), and any of the keys
 above}. The model server starts once and the entries run in order; a key an entry lacks comes from
 the top level. Each entry writes what a single run writes, under /kaggle/working/<label>/.
+
+A session whose mounted run.json does not have the sha256 in EXPECTED_RUN_SHA256 is refused before the install.
 """
 
 import asyncio
@@ -81,10 +83,17 @@ FRESH_DIRS = [*sorted(Path('/kaggle/input/datasets').glob('*/devobot-fresh')),
               *sorted(Path('/kaggle/input').glob('devobot-fresh'))]
 FRESH_DIR = FRESH_DIRS[0] if FRESH_DIRS else None
 FRESH_WORK = Path('/tmp/fresh')
+# tools/kaggle_eval.py writes the sha256 of the uploaded run.json here in the copy it pushes.
+EXPECTED_RUN_SHA256 = ''
 
 
 def log(msg: str) -> None:
     print(f'[{time.time() - T_START:7.0f}s] {msg}', flush=True)
+
+
+def refuse_session(reason: str) -> None:
+    log(f'session refused, nothing run: {reason}')
+    sys.exit(1)
 
 
 # >>> devset:shared
@@ -93,7 +102,7 @@ import json
 import re
 import shutil
 import tarfile
-from collections.abc import Container
+from collections.abc import Callable, Container
 from pathlib import Path
 
 FRESH_TASK_FILES = {'fresh-pr': 'tasks_pr.jsonl', 'fresh-issue': 'tasks_issue.jsonl'}
@@ -124,6 +133,31 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def guard_run_file(path: Path, expected: str, log: Callable[[str], None], refuse: Callable[[str], None]) -> None:
+    """Refuse a session whose mounted run file is not the one the push tool hashed into the kernel text.
+
+    The push tool waits until the service serves the new run file, but a kernel's mount can still hold the
+    previous version, and a session on it repeats an earlier run. An empty expected is a kernel pushed by hand.
+    """
+    if not expected:
+        log(f'stale mount guard off: this kernel text names no sha256 of {path.name}')
+        return
+    try:
+        mounted = file_sha256(path)
+    except OSError as e:
+        refuse(f'cannot read the mounted {path.name}: {type(e).__name__}: {e}')
+        return
+    if mounted != expected:
+        try:
+            label = json.loads(path.read_bytes()).get('label')
+        except (ValueError, AttributeError):
+            label = None
+        refuse(f'the mounted {path.name} is not the pushed one: label {label!r}, sha256 {mounted[:12]}, '
+               f'pushed {expected[:12]}')
+        return
+    log(f'the mounted {path.name} is the pushed one: sha256 {mounted[:12]}')
 
 
 def check_member(name: str, is_file: bool, ids: Container[str] | None, bundle: Path) -> None:
@@ -389,6 +423,8 @@ def raw_turn(call, root_call, model: str) -> dict:
             'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
 # <<< devset:probe
 
+# A stale mount of the run dataset costs seconds here, before the install and the model load.
+guard_run_file(RUN_DIR / 'run.json', EXPECTED_RUN_SHA256, log, refuse_session)
 
 # The wheelhouse is built for CPython 3.12. A kernel that lost the starter's image pin
 # runs a newer Python and would only fail later, inside pip.
@@ -702,11 +738,6 @@ def read_budgets(cfg: dict, agent_dir: Path) -> tuple:
     return (int(section.get('timeout_seconds', 300)), int(section.get('max_tool_calls', 100)),
             float(section.get('max_time_minutes', 60.0)),
             int(section['max_turns']) if section.get('max_turns') is not None else None)
-
-
-def refuse_session(reason: str) -> None:
-    log(f'session refused, nothing run: {reason}')
-    sys.exit(1)
 
 
 def entry_source(cfg: dict) -> dict:
