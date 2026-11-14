@@ -13,6 +13,11 @@ fetches each base commit from the repository the pool names, refuses any other c
 and takes every row from the upstream parquet files that the exclusion report pins. A task whose fetch fails
 is listed under `skipped` in the manifest and left out of every other file.
 
+`subset` cuts a built pool down to the tasks whose snapshot is at most `--max-bytes`, from the files on disk and
+without network. It keeps the manifest of the full build in `--full`, records the left-out ids with their size and
+replaces the bundle only after the new one is checked; the snapshots folder is not touched, so a wider limit can be
+cut from it later.
+
 The dataset folder is read as data only. No repository code is run and no submodule is fetched.
 """
 
@@ -59,6 +64,7 @@ KAGGLE_DATASET = 'dmitriigluzdov/gemma-4-task-soundness-and-local-results'
 GITHUB_URL = 'https://github.com/{}.git'
 HEX40 = re.compile(r'[0-9a-f]{40}')
 SAFE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
+LIMIT_KEY = 'snapshot_limit_bytes'
 
 
 class BuildError(Exception):
@@ -456,6 +462,8 @@ def pool_notice_text(manifest: dict, revision: str) -> str:
         '- Gold patches are kept apart in `gold.jsonl`; both task files carry an empty `patch`. `FAIL_TO_PASS` '
         'and `PASS_TO_PASS` are left out of the task files.',
         '- Tasks whose base commit could not be fetched are left out and listed under `skipped` in `manifest.json`.',
+        *(['- Tasks whose snapshot is larger than the size limit in `manifest.json` are left out and listed there '
+           'under `over_limit`.'] if manifest.get('over_limit') else []),
         '',
     ])
 
@@ -498,6 +506,18 @@ def build_pool(args: argparse.Namespace) -> int:
         print('PROBLEM: no snapshot was built; nothing written')
         return 1
 
+    bundle_sha = make_bundle(snapshots, args.out / 'snapshots.bundle', list(built))
+    manifest = write_pool_files(args, pool, upstream, report, built, bundle_sha, {'skipped': skipped})
+    src_count = sum(info['has_src_dir'] for info in built.values())
+    print(f'{len(built)} snapshots at their base commits, {len(skipped)} skipped, '
+          f'{len(repository_lines(manifest))} repositories; {src_count} have a top-level src directory')
+    print(f'bundle {manifest["bundle"]["bytes"]} bytes, sha256 {bundle_sha}')
+    return 0
+
+
+def write_pool_files(args: argparse.Namespace, pool: list[dict], upstream: dict[str, dict], report: dict,
+                     built: dict[str, dict], bundle_sha: str, extra: dict) -> dict:
+    """Task files, manifest and notice of the built pool tasks, in pool order; the bundle is in place already."""
     rows = [{**upstream[r['instance_id']], 'hints_text': ''} for r in pool if r['instance_id'] in built]
     licences = {r['instance_id']: r['license'] for r in pool}
     statements = {r['instance_id']: pr_statement(r['pr_description']) for r in rows}
@@ -507,15 +527,13 @@ def build_pool(args: argparse.Namespace) -> int:
     write_jsonl(args.out / 'gold.jsonl', [{'instance_id': r['instance_id'], 'patch': r['patch']} for r in rows])
     write_jsonl(args.out / 'tasks_local.jsonl', [{**rec, 'patch': r['patch']} for rec, r in zip(pr_records, rows)])
     bundle = args.out / 'snapshots.bundle'
-    bundle_sha = make_bundle(snapshots, bundle, list(built))
-
     manifest = {
         'bundle': {'file': bundle.name, 'sha256': bundle_sha, 'bytes': bundle.stat().st_size},
         'files': {name: {'sha256': sha256_file(args.out / name)} for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl')},
         'upstream': {'revision': report.get('upstream_revision'),
                      **{f'{s}_sha256': sha256_file(args.upstream / f'{s}.parquet') for s in UPSTREAM_SPLITS}},
         'tasks': {},
-        'skipped': skipped,
+        **extra,
     }
     for r in rows:
         task_id, info = r['instance_id'], built[r['instance_id']]
@@ -533,10 +551,84 @@ def build_pool(args: argparse.Namespace) -> int:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / 'manifest.json').write_text(manifest_text, encoding='utf-8')
         (folder / 'NOTICE.md').write_text(notice, encoding='utf-8')
-    src_count = sum(info['has_src_dir'] for info in built.values())
-    print(f'{len(built)} snapshots at their base commits, {len(skipped)} skipped, '
-          f'{len({r["repo"] for r in rows})} repositories; {src_count} have a top-level src directory')
-    print(f'bundle {bundle.stat().st_size} bytes, sha256 {bundle_sha}')
+    return manifest
+
+
+def bundle_problems(bundle: Path, tasks: dict[str, dict]) -> list[str]:
+    """Members that are not exactly the snapshots of `tasks`, compared by name and sha256 without unpacking."""
+    problems, seen = [], set()
+    with tarfile.open(bundle) as tar:
+        for member in tar:
+            task_id = member.name.removesuffix('.tgz')
+            if not member.isreg() or not member.name.endswith('.tgz') or task_id not in tasks:
+                problems.append(f'{bundle.name}: unexpected member {member.name!r}')
+                continue
+            seen.add(task_id)
+            digest = hashlib.sha256()
+            with tar.extractfile(member) as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    digest.update(block)
+            if digest.hexdigest() != tasks[task_id]['snapshot_sha256']:
+                problems.append(f'{task_id}: snapshot in {bundle.name} has sha256 {digest.hexdigest()}, '
+                                f'the manifest records {tasks[task_id]["snapshot_sha256"]}')
+    problems += [f'{i}: missing from {bundle.name}' for i in tasks if i not in seen]
+    return problems
+
+
+def build_subset(args: argparse.Namespace) -> int:
+    lines = [line for line in args.ids.read_text().splitlines(keepends=True) if line.strip()]
+    pool = [json.loads(line) for line in lines]
+    report_path = args.ids.with_name('exclusion_report.json')
+    if not report_path.is_file():
+        print(f'PROBLEM: {report_path} is missing; it pins the upstream files the pool was drawn from')
+        return 1
+    report = json.loads(report_path.read_text())
+    upstream = load_upstream(args.upstream)
+    problems = pinned_problems(report, args.upstream) + pool_problems(pool, upstream)
+    # The first run finds the full build in --out and keeps its manifest; later runs read that copy.
+    source = args.full if args.full.is_file() else args.out / 'manifest.json'
+    full_text = source.read_text()
+    full = json.loads(full_text)
+    if LIMIT_KEY in full:
+        problems.append(f'{source} describes a subset, not the full build; --full must name the manifest of all tasks')
+    elif set(full['tasks']) | set(full.get('skipped', {})) != {r['instance_id'] for r in pool}:
+        problems.append(f'the full manifest describes another id set than {args.ids}')
+    snapshots = args.out / 'snapshots'
+    kept = {i: t for i, t in full['tasks'].items() if t['snapshot_bytes'] <= args.max_bytes}
+    problems += [f'{i}: snapshot missing in {snapshots}' for i in kept if not (snapshots / f'{i}.tgz').is_file()]
+    if not kept:
+        problems.append(f'no snapshot is at or under {args.max_bytes} bytes')
+    for p in problems:
+        print(f'PROBLEM: {p}')
+    if problems:
+        return 1
+
+    # The old bundle goes only once the new one is checked, so a failed check leaves a usable folder.
+    new = args.out / 'snapshots.bundle.new'
+    try:
+        bundle_sha = make_bundle(snapshots, new, list(kept))
+        problems = bundle_problems(new, kept)
+    except BaseException:
+        new.unlink(missing_ok=True)
+        new.with_name(new.name + '.part').unlink(missing_ok=True)
+        raise
+    if problems:
+        new.unlink()
+        for p in problems:
+            print(f'PROBLEM: {p}')
+        print('the old bundle is kept; nothing written')
+        return 1
+    new.replace(args.out / 'snapshots.bundle')
+    if not args.full.is_file():
+        args.full.write_text(full_text, encoding='utf-8')
+    over = {i: t['snapshot_bytes'] for i, t in full['tasks'].items() if i not in kept}
+    manifest = write_pool_files(args, pool, upstream, report, kept, bundle_sha,
+                                {'skipped': full.get('skipped', {}), LIMIT_KEY: args.max_bytes, 'over_limit': over})
+    args.ids.with_name('pool_sweep.jsonl').write_text(
+        ''.join(line for line, r in zip(lines, pool) if r['instance_id'] in kept), encoding='utf-8')
+    print(f'{len(kept)} of {len(full["tasks"])} snapshots at or under {args.max_bytes} bytes, '
+          f'{len(repository_lines(manifest))} repositories; {len(over)} left out')
+    print(f'bundle {manifest["bundle"]["bytes"]} bytes, sha256 {bundle_sha}')
     return 0
 
 
@@ -565,6 +657,18 @@ def main(argv: list[str] | None = None) -> None:
     pool.add_argument('--replace', action='store_true',
                       help='overwrite a build in --out or --versioned whose manifest holds another id set')
     pool.set_defaults(fn=build_pool)
+    subset = sub.add_parser('subset', help='cut a built pool down to the snapshots at or under a size limit, '
+                                           'without network; the snapshots folder is left as it is')
+    subset.add_argument('--ids', type=Path, required=True,
+                        help='pool list of the build; pool_sweep.jsonl is written beside it')
+    subset.add_argument('--upstream', type=Path, required=True, help='folder holding train.parquet and test.parquet')
+    subset.add_argument('--out', type=Path, required=True, help='output folder of the pool build')
+    subset.add_argument('--versioned', type=Path, default=None,
+                        help='folder that gets copies of manifest.json and NOTICE.md')
+    subset.add_argument('--full', type=Path, required=True,
+                        help='manifest of the full build; copied from --out on the first run')
+    subset.add_argument('--max-bytes', type=int, required=True, help='largest snapshot kept, in bytes')
+    subset.set_defaults(fn=build_subset)
     args = ap.parse_args(argv)
     sys.exit(args.fn(args))
 

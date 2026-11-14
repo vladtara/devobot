@@ -172,6 +172,12 @@ def mounted_set(mounted: Container[str]) -> tuple[str, str] | None:
     return found[0] if found else None
 
 
+def missing_gold(ids: list[str], gold: Container[str], gold_name: str) -> str | None:
+    """The exit message for tasks without a gold patch, naming the gold dataset of the mounted set."""
+    missing = [i for i in ids if i not in gold]
+    return f'no gold patch in {gold_name} for: {", ".join(missing)}' if missing else None
+
+
 def sweep_plan(ids: list[str], manifest: dict | None) -> list[tuple[str, str]]:
     """Every task in the plain arm, then the tasks with a top-level src directory in the paths arm."""
     plan = [('plain', i) for i in ids]

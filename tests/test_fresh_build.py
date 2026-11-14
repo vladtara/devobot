@@ -319,3 +319,75 @@ def test_pool_build_refuses_a_commit_that_is_not_the_base_commit(tmp_path, monke
     assert list(manifest['tasks']) == ['a__good-1']
     assert 'expected base commit' in manifest['skipped']['a__moved-1']
     assert not (tmp_path / 'out' / 'snapshots' / 'a__moved-1.tgz').exists()
+
+
+SIZES = {'a__small-1': 100, 'a__big-1': 500, 'a__mid-1': 200}
+
+
+def built_pool(tmp_path, monkeypatch):
+    """A full pool build of three tasks whose snapshots have the bytes of SIZES; returns the subset arguments."""
+    def sized(url, base_commit, tree, dest, work_root):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b'x' * SIZES[dest.name.removesuffix('.tgz')])
+        return {'snapshot_sha256': fb.sha256_file(dest), 'snapshot_bytes': dest.stat().st_size, 'files': 1,
+                'has_src_dir': False, 'tree': 'e' * 40}
+
+    monkeypatch.setattr(fb, 'build_snapshot', sized)
+    argv = make_pool(tmp_path, {'a/small': 'c' * 40, 'a/big': 'c' * 40, 'a/mid': 'c' * 40})
+    assert run_all(argv) == 0
+    return ['subset', *argv[1:], '--full', str(tmp_path / 'versioned' / 'manifest_full.json'), '--max-bytes', '200']
+
+
+def written(tmp_path):
+    return {p: p.read_bytes() for d in ('out', 'versioned') for p in (tmp_path / d).rglob('*')
+            if p.is_file() and 'snapshots' != p.parent.name}
+
+
+def test_subset_keeps_the_rows_at_or_under_the_limit_in_pool_order(tmp_path, monkeypatch):
+    argv = built_pool(tmp_path, monkeypatch)
+    full = (tmp_path / 'out' / 'manifest.json').read_bytes()
+    assert run_all(argv) == 0
+    kept = ['a__small-1', 'a__mid-1']
+    pool_lines = (tmp_path / 'versioned' / 'pool.jsonl').read_text().splitlines(keepends=True)
+    assert (tmp_path / 'versioned' / 'pool_sweep.jsonl').read_text() == pool_lines[0] + pool_lines[2]
+    manifest = json.loads((tmp_path / 'out' / 'manifest.json').read_text())
+    assert list(manifest['tasks']) == kept
+    for name in ('tasks_pr.jsonl', 'tasks_issue.jsonl', 'gold.jsonl', 'tasks_local.jsonl'):
+        assert [json.loads(l)['instance_id'] for l in (tmp_path / 'out' / name).read_text().splitlines()] == kept
+    with tarfile.open(tmp_path / 'out' / 'snapshots.bundle') as tar:
+        assert tar.getnames() == ['a__mid-1.tgz', 'a__small-1.tgz']
+    assert manifest['bundle']['sha256'] == fb.sha256_file(tmp_path / 'out' / 'snapshots.bundle')
+    assert (tmp_path / 'versioned' / 'manifest.json').read_bytes() == (tmp_path / 'out' / 'manifest.json').read_bytes()
+    notice = (tmp_path / 'out' / 'NOTICE.md').read_text()
+    assert '- a/small:' in notice and '- a/mid:' in notice and 'a/big' not in notice
+    assert (tmp_path / 'versioned' / 'NOTICE.md').read_text() == notice
+    assert (tmp_path / 'versioned' / 'manifest_full.json').read_bytes() == full
+    assert sorted(p.name for p in (tmp_path / 'out' / 'snapshots').iterdir()) == sorted(f'{i}.tgz' for i in SIZES)
+
+
+def test_subset_records_the_limit_and_the_left_out_ids_with_their_size(tmp_path, monkeypatch):
+    argv = built_pool(tmp_path, monkeypatch)
+    assert run_all(argv) == 0
+    manifest = json.loads((tmp_path / 'out' / 'manifest.json').read_text())
+    assert manifest['snapshot_limit_bytes'] == 200
+    assert manifest['over_limit'] == {'a__big-1': 500}
+
+
+def test_a_failed_bundle_check_leaves_the_old_bundle_in_place(tmp_path, monkeypatch, capsys):
+    argv = built_pool(tmp_path, monkeypatch)
+    before = written(tmp_path)
+    (tmp_path / 'out' / 'snapshots' / 'a__mid-1.tgz').write_bytes(b'y' * 200)
+    capsys.readouterr()
+    assert run_all(argv) == 1
+    assert 'a__mid-1' in capsys.readouterr().out
+    assert written(tmp_path) == before
+    assert sorted(p.name for p in (tmp_path / 'out').iterdir() if p.is_file()) == sorted(
+        p.name for p in before if p.parent == tmp_path / 'out')
+
+
+def test_a_second_subset_run_writes_identical_files(tmp_path, monkeypatch):
+    argv = built_pool(tmp_path, monkeypatch)
+    assert run_all(argv) == 0
+    first = written(tmp_path)
+    assert run_all(argv) == 0
+    assert written(tmp_path) == first

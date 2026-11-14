@@ -211,6 +211,12 @@ def mounted_set(mounted: Container[str]) -> tuple[str, str] | None:
     return found[0] if found else None
 
 
+def missing_gold(ids: list[str], gold: Container[str], gold_name: str) -> str | None:
+    """The exit message for tasks without a gold patch, naming the gold dataset of the mounted set."""
+    missing = [i for i in ids if i not in gold]
+    return f'no gold patch in {gold_name} for: {", ".join(missing)}' if missing else None
+
+
 def sweep_plan(ids: list[str], manifest: dict | None) -> list[tuple[str, str]]:
     """Every task in the plain arm, then the tasks with a top-level src directory in the paths arm."""
     plan = [('plain', i) for i in ids]
@@ -342,7 +348,8 @@ def mounted_source() -> tuple[dict, dict | None, dict[str, str] | None]:
     name = data.removeprefix('devobot-') + '-pr'
     manifest = json.loads((fresh_dirs[0] / 'manifest.json').read_text())
     gold = {row['instance_id']: row['patch'] for row in map(json.loads, gold_files[0].read_text().splitlines())}
-    return {**source, 'name': name, 'fresh_dir': fresh_dirs[0], 'gold_file': gold_files[0]}, manifest, gold
+    return ({**source, 'name': name, 'fresh_dir': fresh_dirs[0], 'gold_file': gold_files[0], 'gold_dataset': gold_name},
+            manifest, gold)
 
 
 SOURCE, MANIFEST, GOLD = mounted_source()
@@ -477,9 +484,9 @@ def load_source() -> tuple[dict, dict[str, str], list[tuple[str, str]]]:
     tasks = {t.instance_id: t for t in load_tasks(SOURCE['tasks_path'])}
     if MANIFEST is None:
         return tasks, {i: t.patch for i, t in tasks.items()}, sweep_plan(list(tasks), None)
-    no_gold = [i for i in tasks if i not in GOLD]
-    if no_gold:
-        sys.exit(f'no gold patch in devobot-fresh-gold for: {", ".join(no_gold)}')
+    problem = missing_gold(list(tasks), GOLD, SOURCE['gold_dataset'])
+    if problem:
+        sys.exit(problem)
     count = unpack_snapshots(SOURCE['fresh_dir'], FRESH_WORK, wanted=list(tasks))
     log(f'{count} snapshots unpacked into {SOURCE["snapshots_dir"]}')
     return tasks, GOLD, sweep_plan(list(tasks), MANIFEST)

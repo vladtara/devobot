@@ -733,3 +733,16 @@ def test_sweep_kernel_refuses_two_mounted_sets(tmp_path):
                          env=kernel_env(tmp_path, root), capture_output=True, text=True, timeout=600)
     assert run.returncode == 1 and 'devobot-fresh, devobot-train' in run.stderr
     assert not (tmp_path / 'working' / 'soundness.jsonl').exists()
+
+
+def test_sweep_kernel_names_the_gold_dataset_of_the_mounted_set_when_a_gold_patch_is_missing(tmp_path):
+    root = make_synthetic_input(tmp_path)
+    for name in ('devobot-fresh', 'devobot-fresh-gold'):
+        (root / 'datasets' / 'own' / name).rename(root / 'datasets' / 'own' / name.replace('fresh', 'train'))
+    gold = root / 'datasets' / 'own' / 'devobot-train-gold' / 'gold.jsonl'
+    gold.write_text(gold.read_text().splitlines(keepends=True)[0])
+    run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')],
+                         env=kernel_env(tmp_path, root), capture_output=True, text=True, timeout=600)
+    assert run.returncode == 1
+    assert 'no gold patch in devobot-train-gold for: synth__src-1' in run.stderr
+    assert 'devobot-fresh-gold' not in run.stderr
