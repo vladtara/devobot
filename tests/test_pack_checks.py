@@ -917,18 +917,20 @@ def test_regression_on_the_real_v3_run_a_slower_scored_run_at_4_5_min_sets_the_f
         pytest.skip('the dev timing file is not in this checkout')
     # The demonstration of the re-review: next to the two entries of the default file, one more scored run of the v3
     # config and limits at 4.5 min that took longer than the 11.3825 h the run at 4 min gives for that cap. The folder
-    # is the scored one with the cap at 4.5 min. Under 4.5 min the run at 4 min stays the nearest at or under the cap.
+    # is the scored one with the cap at 4.5 min. Under 4.5 min the cap that counts is 4, and less its half minute on
+    # 120 tasks NIGHT2 says slower - 1 h there, more than the 10.3825 h of 58288400: it sets the figure there too.
     keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'NIGHT2', 4.5, slower))
     measured = collect_measured(pack, monkeypatch)
     with pytest.raises(SystemExit) as exc:
         pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.4,4.5,4.55,5'])
     [(result, _, _)] = measured
-    assert shift_figures(result) == [(4.0, '58288400', hours(V3_NIGHT_H), 'paired bound'),
-                                     (4.4, '58288400', hours(V3_NIGHT_H + 0.8), 'cap-shift bound'),
+    at_4_4 = 'cap-shift bound' if slower - 0.2 <= 11.5 else None
+    assert shift_figures(result) == [(4.0, 'NIGHT2', hours(slower - 1.0), 'paired bound'),
+                                     (4.4, 'NIGHT2', hours(slower - 0.2), at_4_4),
                                      (4.5, 'NIGHT2', hours(slower), None),
                                      (4.55, 'NIGHT2', hours(slower + 0.1), None),
                                      (5.0, 'NIGHT2', hours(slower + 1.0), None)]
-    assert result.chosen == 4.4
+    assert result.chosen == (4.4 if at_4_4 else 4.0)
     out = capsys.readouterr().out
     assert exc.value.code == 1 and 'not the default' not in out
     [problem] = [line for line in out.splitlines() if line.startswith('PROBLEM: ')]
@@ -955,20 +957,107 @@ def test_regression_on_the_real_v3_run_a_slower_second_draw_at_4_min_sets_the_fi
 
 
 @pytest.mark.parametrize('lacking', [('config_sha256',), ('max_turns',), ('config_sha256', *timing.LIMIT_KEYS)])
-def test_regression_on_the_real_v3_run_a_second_draw_that_cannot_count_is_named_in_a_warning(pack, tmp_path, capsys,
-                                                                                             monkeypatch, lacking):
+def test_regression_on_the_real_v3_run_a_second_draw_that_cannot_count_closes_the_route(pack, tmp_path, capsys,
+                                                                                        monkeypatch, lacking):
     if not V3_TIMING.exists():
         pytest.skip('the dev timing file is not in this checkout')
-    # The same second draw with an entry that lacks its config hash or a limit: it is left out, the first night alone
-    # gives 11.3825 h at 4.5 min and the cap passes. The warning is what tells the reader that a run was left out.
+    # The same second draw with an entry that lacks its config hash or a limit. Left out, it would let the first night
+    # alone give 11.3825 h at 4.5 min and pass the cap, so it closes the route: no cap gets a figure, 4 min keeps its
+    # paired bound, and the folder at 4.5 min is refused with the entry named. The warning stays.
     keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'DRAW2', 4.0, 10.8, lacking))
     measured = collect_measured(pack, monkeypatch)
-    pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.5,5'])
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(v3_at(tmp_path, 4.5)), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4,4.5,5'])
     [(result, warnings, _)] = measured
-    assert shift_figures(result) == [(4.0, '58288400', hours(V3_NIGHT_H), 'paired bound'),
-                                     (4.5, '58288400', hours(V3_NIGHT_H + 1.0), 'cap-shift bound'),
-                                     (5.0, '58288400', hours(V3_NIGHT_H + 2.0), None)]
+    assert shift_figures(result) == [(4.0, None, None, 'paired bound'), (4.5, None, None, None),
+                                     (5.0, None, None, None)]
+    assert result.chosen == 4.0
     warning = f'entry DRAW2 cannot count for the cap-shift figure (no {", ".join(lacking)})'
+    closed = 'cap-shift route closed: scored entry DRAW2 lacks a key the route compares'
     out = capsys.readouterr().out
     assert [line for line in out.splitlines() if 'cannot count' in line] == [f'warning: {warning}']
-    assert warning in warnings and 'PROBLEM' not in out and 'not the default' not in out
+    assert warning in warnings and closed in warnings and f'warning: {closed}' in out
+    assert exc.value.code == 1 and 'not the default' not in out
+    [problem] = [line for line in out.splitlines() if line.startswith('PROBLEM: ')]
+    assert problem.startswith('PROBLEM: max_time_minutes 4.5 is not eligible') and problem.endswith(f'; {closed}')
+
+
+@pytest.mark.parametrize('tonight, folder, rows', [
+    # Case a: 11.7 h at 4.4 min says at least 11.7 - 0.8 = 10.9 h at 4 min, slower than 58288400.
+    (11.7, 4.39, [(4.0, 'TONIGHT', 10.9, 'paired bound'), (4.39, 'TONIGHT', 11.68, None),
+                  (4.4, 'TONIGHT', 11.7, None)]),
+    # Case b: 10.2 h at 4.4 min is quicker than 58288400 took at 4 min, so from 4.4 min on 58288400 counts. 4.4 and
+    # 4.5 min pass by the paired bound against TONIGHT, which this round does not touch.
+    (10.2, 5.0, [(4.4, '58288400', V3_NIGHT_H, 'paired bound'), (4.5, '58288400', 10.5825, 'paired bound'),
+                 (5.0, '58288400', 11.5825, None)]),
+    # Between the two, the runs agree, and the figures are those of the rule before this one.
+    (10.9, 5.0, [(4.39, '58288400', 11.1625, 'cap-shift bound'), (4.4, 'TONIGHT', 10.9, 'cap-shift bound'),
+                 (4.5, 'TONIGHT', 11.1, 'cap-shift bound'), (5.0, 'TONIGHT', 12.1, None)]),
+])
+def test_regression_on_the_real_v3_run_every_scored_run_of_the_config_is_read(pack, tmp_path, capsys, monkeypatch,
+                                                                              tonight, folder, rows):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # The cases of amendment 6: one more scored run of the v3 config and limits at 4.4 min next to the two entries of
+    # the default file. The folder is refused at its cap, and the PROBLEM line names the figure and its run.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'TONIGHT', 4.4, tonight))
+    measured = collect_measured(pack, monkeypatch)
+    caps = ','.join(f'{cap:g}' for cap, *_ in rows)
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(v3_at(tmp_path, folder)), '--no-zip', '--timing', str(V3_TIMING), '--caps', caps])
+    [(result, _, _)] = measured
+    assert shift_figures(result) == [(cap, ref, hours(figure), by) for cap, ref, figure, by in rows]
+    [(_, ref, figure, _)] = [row for row in rows if row[0] == folder]
+    out = capsys.readouterr().out
+    assert exc.value.code == 1 and 'not the default' not in out
+    [problem] = [line for line in out.splitlines() if line.startswith('PROBLEM: ')]
+    assert problem.startswith(f'PROBLEM: max_time_minutes {folder:g} is not eligible')
+    assert problem.endswith(f'; cap-shift bound {figure:.2f} h from {ref} is over 11.5 h')
+
+
+def test_regression_on_the_real_v3_run_a_cap_just_under_a_scored_cap_counts_from_the_cap_under_it(pack, capsys,
+                                                                                               monkeypatch):
+    if not V3_TIMING.exists():
+        pytest.skip('the dev timing file is not in this checkout')
+    # NIGHT2 took 11 h at 4.5 min. At 4.49 min the cap that counts is 4: NIGHT2 says 10 h there, under 10.3825 h, and
+    # 58288400 gives 10.3825 + 120 * 0.49 / 60 = 11.3625 h. At 4.5 min NIGHT2 gives 11 h.
+    keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, further_v3_run(pack, 'NIGHT2', 4.5, 11.0))
+    measured = collect_measured(pack, monkeypatch)
+    pack.main([str(ROOT / 'candidates' / 'v3-cap40'), '--no-zip', '--timing', str(V3_TIMING), '--caps', '4.49,4.5'])
+    [(result, _, _)] = measured
+    assert shift_figures(result) == [(4.49, '58288400', hours(11.3625), 'cap-shift bound'),
+                                     (4.5, 'NIGHT2', hours(11.0), 'cap-shift bound')]
+
+
+def test_a_cap_that_only_the_cap_shift_route_passes_is_refused_while_a_scored_entry_is_incomplete(pack, sub, tmp_path,
+                                                                                                capsys):
+    # r1 alone gives 11 h at 4.5 min and the cap packs (test_a_cap_that_fails_the_projection_packs_by_the_cap_shift_
+    # bound). r2 is a run of another config whose entry has no config hash and no limits, so the route is closed.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    complete = json.loads(shift_scored(tmp_path, sub).read_text())
+    scored = scored_file(tmp_path, complete + [dict(SCORED, ref='r2')])
+    with pytest.raises(SystemExit) as exc:
+        pack.main([str(sub), '--no-zip', '--scored-runs', str(scored), '--timing', str(meta), '--hidden-factor', '2.5'])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    closed = 'cap-shift route closed: scored entry r2 lacks a key the route compares'
+    assert ('PROBLEM: max_time_minutes 4.5 is not eligible under ADR-009 and ADR-011: failed projection; '
+            f'{closed}') in out.splitlines()
+    assert f'warning: {closed}' in out.splitlines() and 'cap-shift bound' not in out
+    lacking = 'no config_sha256, timeout_seconds, max_tool_calls, max_turns'
+    assert f'warning: entry r2 cannot count for the cap-shift figure ({lacking})' in out.splitlines()
+
+
+def test_a_gate_record_says_why_the_cap_shift_route_is_closed(pack, sub, tmp_path, capsys):
+    # The cap passes by its projection; the route is closed by r2 and the record has no figure and says why.
+    meta = write_timing_meta(tmp_path / 'a.json', sub)
+    complete = json.loads(shift_scored(tmp_path, sub).read_text())
+    scored = scored_file(tmp_path, complete + [dict(SCORED, ref='r2')])
+    out = tmp_path / 'out' / 'submission.zip'
+    pack.main([str(sub), '--out', str(out), '--scored-runs', str(scored), '--timing', str(meta)])
+    closed = 'cap-shift route closed: scored entry r2 lacks a key the route compares'
+    assert f'paired bound not available, {closed}, eligible by projection' in capsys.readouterr().out
+    record = json.loads((out.parent / 'submission.gate.json').read_text(encoding='utf-8'))
+    assert (record['cap_shift_bound_h'], record['cap_shift_reference'], record['eligible_by']) == (None, None,
+                                                                                                    'projection')
+    assert closed in record['warnings']

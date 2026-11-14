@@ -46,14 +46,16 @@ limits: the entry's config_sha256 is the submission's, and so are its timeout_se
 config_sha256 leaves those out with the rest of eval_config.yaml, and under one cap a higher limit lets a session run
 longer (the first message of a session names all three, harness/agent_runner.py:347-358). The harness enforces
 max_time_minutes per task in real time, so the same config under a higher cap takes at most the added cap time longer
-on every task. With several scored runs of the config, those at one cap count: the largest scored cap that is at most
-C, or the smallest scored cap when every one is above C. The run nearest to C is the evidence for it, so a run at
-another cap is not consulted: when a later run at a higher cap took longer than an older figure said, the older figure
-was the luckier night. Runs at one cap differ only by the night, so among them the longest interval is T_ref (ADR-012,
-amendment of 2026-11-13). The bound uses no dev run and no factor. An entry whose dev timing file is on file and
-records another config hash or another limit is refused, because the bound rests on what the entry types. An entry
-that lacks its config hash, its cap or a limit cannot count, and tools/pack.py names it in a warning: the run it leaves
-out may be the slower night.
+on every task. With several scored runs of the config, C_ref is the largest scored cap that is at most C, or the
+smallest scored cap when every one is above C. By the same model a night at a higher cap takes no less time, so each
+run says that its night took at least its interval less N times its cap above C_ref; T_ref is the largest of these over
+all the runs, at C_ref, under it and above it. A run at a higher cap that took more than a run under it plus the added
+cap time, or less than that run, shows that the nights differ, and the slower night counts (ADR-012, amendment of
+2026-11-13 and rulings 4 and 5). The bound uses no dev run and no factor. An entry whose dev timing file is on file
+and records another config hash or another limit is refused, because the bound rests on what the entry types. An
+entry that lacks its config hash, its cap or a limit could be the slower night, so while one is in the scored runs
+file the route gives no figure at any cap; a row that would have had one names the entry, as do a warning line of
+tools/pack.py and the gate record.
 The figure is one night's interval plus a worst-case shift, not an upper bound. It assumes that the scored night
 repeats: the scorer is as fast, a session that ended under the old cap ends there again, and a cut session runs as far
 past its deadline as it did then (the paired bound adds the 5 s of a command in flight on every task, this one does
@@ -212,6 +214,7 @@ class Row:
     paired_unavailable: list[tuple[str, str]] = field(default_factory=list)
     shift_h: float | None = None
     shift_ref: str | None = None
+    shift_closed: list[str] = field(default_factory=list)
 
     @property
     def paired_plain_h(self) -> float | None:
@@ -586,20 +589,44 @@ def _shift_bound(result: Result, cap: float, ref: Reference) -> float | None:
     return ref.interval_h + result.hidden_tasks * max(0.0, cap - ref.cap_minutes) / 60
 
 
-def _shift(row: Row, result: Result) -> None:
-    """The cap-shift bound from the scored runs of the candidate's config at one cap: the largest scored cap that is at
-    most the row's, else the smallest above it.
+def _closed_by(result: Result) -> list[str]:
+    """The scored runs whose entries lack a key of SHIFT_KEYS, in file order; any one of them closes the route.
 
-    The runs at that cap are the evidence nearest to the row's cap, so a run at another cap is not consulted: when a
-    later run at a higher cap took longer than an older figure said, the older figure was the luckier night. Runs at
-    one cap differ only by the night, so among them the longest interval counts (ADR-012, amendment of 2026-11-13)."""
+    scored_reference refuses such a key when it is present and null, so a field left empty is a key the entry lacks.
+    A candidate without a config hash gets no figure anyway, so nothing is closed for it."""
+    if result.config_sha256 is None:
+        return []
+    return [ref.ref for ref in result.references
+            if ref.config_sha256 is None or ref.cap_minutes is None or ref.limits is None]
+
+
+def _shift(row: Row, result: Result) -> None:
+    """The cap-shift figure from every scored run of the candidate's config and limits.
+
+    The cap that counts is the largest scored cap at most the row's, else the smallest above it. One night at a higher
+    cap takes no less time than at a lower one and at most the added cap time more, so a run's interval less the cap
+    time it had above the cap that counts is the least its night could have taken there. The largest of these, from
+    runs at, under and above that cap alike, is the slowest night on file, and the figure adds to it the cap time from
+    the cap that counts to the row's. On equal values a run at the cap that counts is named, then the first in the
+    file (ADR-012, amendment of 2026-11-13 and rulings 4 and 5).
+
+    An entry that lacks a key the route compares could be the slower night, so while one is on file no row gets a
+    figure, and a row that would have had one names the entries in shift_closed."""
     runs = [ref for ref in result.references if _shift_bound(result, row.cap, ref) is not None]
     if not runs:
         return
+    row.shift_closed = _closed_by(result)
+    if row.shift_closed:
+        return
     at_most = [ref.cap_minutes for ref in runs if ref.cap_minutes <= row.cap]
     scored_cap = max(at_most) if at_most else min(ref.cap_minutes for ref in runs)
-    longest = max((ref for ref in runs if ref.cap_minutes == scored_cap), key=lambda ref: ref.interval_h)
-    row.shift_h, row.shift_ref = _shift_bound(result, row.cap, longest), longest.ref
+
+    def at_scored_cap(ref: Reference) -> float:
+        return ref.interval_h - result.hidden_tasks * max(0.0, ref.cap_minutes - scored_cap) / 60
+
+    slowest = max(runs, key=lambda ref: (at_scored_cap(ref), ref.cap_minutes == scored_cap))
+    row.shift_h = at_scored_cap(slowest) + result.hidden_tasks * max(0.0, row.cap - scored_cap) / 60
+    row.shift_ref = slowest.ref
 
 
 def _scored_time(entry: dict, key: str, name: str) -> datetime:
@@ -748,8 +775,8 @@ def reference_warnings(references: Sequence[Reference]) -> list[str]:
 def shift_warnings(entries: list) -> list[str]:
     """Name each scored run that no cap-shift bound can use, with the keys its entry lacks.
 
-    The longest interval at the cap that counts gives the figure, so the run that is left out may be the slower
-    night: an entry without these keys is not the safe side. The entries are ones that hidden_factor_floor and
+    The slowest night on file gives the figure, so the run that is left out may be the slower night, and any such
+    entry closes the route (closed_route_warnings). The entries are ones that hidden_factor_floor and
     scored_reference accepted, so each has its ref and a key that is present is sound."""
     lacking = [(entry['ref'], [key for key in SHIFT_KEYS if key not in entry]) for entry in entries]
     return [f'entry {ref} cannot count for the cap-shift figure (no {", ".join(keys)})'
@@ -949,9 +976,21 @@ def _shift_text(row: Row) -> str:
     return f'cap-shift bound {row.shift_h:.2f} h from {row.shift_ref}'
 
 
+def _closed_text(refs: list[str]) -> str:
+    one = len(refs) == 1
+    return (f'cap-shift route closed: scored {"entry" if one else "entries"} {", ".join(refs)} '
+            f'{"lacks a key" if one else "lack keys"} the route compares')
+
+
+def closed_route_warnings(result: Result) -> list[str]:
+    """The line that names the entries closing the cap-shift route, for the output and the gate record."""
+    closed = _closed_by(result)
+    return [_closed_text(closed)] if closed else []
+
+
 def _shift_failure(row: Row) -> str:
     if row.shift_h is None:
-        return ''
+        return f'; {_closed_text(row.shift_closed)}' if row.shift_closed else ''
     return f'; {_shift_text(row)} is over {CAP_SHIFT_LIMIT_H:g} h'
 
 
@@ -966,7 +1005,11 @@ def format_cap(result: Result, cap: float) -> str:
     row = result.row(cap)
     if not row.measurable:
         return f'submission cap {cap:g} min: not measurable, the runs were taken at {result.measured_cap_minutes:g} min'
-    shift = '' if row.shift_h is None else f', {_shift_text(row)}'
+    shift = ''
+    if row.shift_h is not None:
+        shift = f', {_shift_text(row)}'
+    elif row.shift_closed:
+        shift = f', {_closed_text(row.shift_closed)}'
     return (f'submission cap {cap:g} min: projection {row.projection_h:.2f} h, hit share {row.hit_share:.2f}, '
             f'worst case {row.worst_h:.2f} h (mean t {row.mean_t:.1f} s, sd t {row.sd_t:.1f} s), '
             f'{_paired_text(row)}{shift}, {"eligible by " + row.eligible_by if row.eligible else "not eligible"}')

@@ -1456,9 +1456,9 @@ def test_a_slower_scored_run_at_the_candidate_cap_is_not_overruled_by_a_quicker_
         assert not above.eligible
 
 
-def test_a_scored_run_above_the_candidate_cap_is_not_consulted_when_one_at_or_under_it_exists():
+def test_a_quicker_scored_run_above_the_candidate_cap_does_not_lower_the_figure():
     # 'low' took 10 h at cap 4 and 'high' 10.2 h at cap 5. At 4.5 min the run under the cap gives 10 + 1 = 11 h. The
-    # 10.2 h of the run above would be the smaller figure, and it is another night.
+    # 10.2 h of the run above would be the smaller figure; less its cap time above 4 min it says 8.2 h, under 10 h.
     low = shift_reference(ref='low')
     high = shift_reference(ref='high', cap=5.0, done='2026-11-11T10:12:00Z')
     for refs in ([low, high], [high, low]):
@@ -1476,11 +1476,12 @@ def test_a_candidate_cap_under_every_scored_cap_takes_the_run_at_the_smallest_sc
         assert (row.shift_h, row.shift_ref) == (10.0, 'near')
 
 
-@pytest.mark.parametrize('cap, expected, ref', [(3.0, 10.4, 'b'), (4.0, 10.4, 'b'), (4.25, 10.9, 'b'), (4.5, 10.2, 'c'),
-                                                (5.0, 11.2, 'c')])
-def test_the_longest_interval_is_taken_among_the_runs_at_the_one_cap_that_counts(cap, expected, ref):
-    # 'a' took 10 h and 'b' 10.4 h at cap 4, 'c' 10.2 h and 'd' 10.1 h at cap 4.5. The longest run on file is 'b', and
-    # it does not count from 4.5 min on; the shortest figure at 4 min would come from 'd', and it does not count there.
+@pytest.mark.parametrize('cap, expected, ref', [(3.0, 10.4, 'b'), (4.0, 10.4, 'b'), (4.25, 10.9, 'b'), (4.5, 10.4, 'b'),
+                                                (5.0, 11.4, 'b')])
+def test_the_slowest_night_over_the_runs_at_every_scored_cap_sets_the_figure(cap, expected, ref):
+    # 'a' took 10 h and 'b' 10.4 h at cap 4, 'c' 10.2 h and 'd' 10.1 h at cap 4.5. Under 4.5 min the cap that counts is
+    # 4, and 'c' less its half minute on 120 tasks says 9.2 h. From 4.5 min on it is 4.5, and 'b' took 10.4 h at a
+    # lower cap, so its night was slower than that of 'c' at 4.5 min.
     runs = [shift_reference(ref='a'), shift_reference(ref='b', done='2026-11-11T10:24:00Z'),
             shift_reference(ref='c', cap=4.5, done='2026-11-11T10:12:00Z'),
             shift_reference(ref='d', cap=4.5, done='2026-11-11T10:06:00Z')]
@@ -1493,12 +1494,11 @@ def test_the_longest_interval_is_taken_among_the_runs_at_the_one_cap_that_counts
     ('another config', {'config': 'd' * 64}),
     ('another call limit', {'max_tool_calls': 40}),
     ('another count of hidden tasks', {'hidden_tasks': 100}),
-    ('no cap in its entry', {'cap': None}),
 ])
 def test_a_scored_run_that_cannot_give_a_bound_does_not_set_the_cap_that_counts(why, kwargs):
     # 'mine' took 10 h at cap 4. 'theirs' took 11.6 h at cap 4.5, the candidate's cap, but it is not a run of this
-    # config and these limits for these hidden tasks, or its entry names no cap to place it at. So the run at cap 4
-    # stays the nearest: 10 + 1 = 11 h.
+    # config and these limits for these hidden tasks. So the run at cap 4 stays the nearest: 10 + 1 = 11 h. An entry
+    # without a cap closes the route instead (test_an_incomplete_scored_entry_closes_the_cap_shift_route_at_every_cap).
     mine = shift_reference(ref='mine')
     theirs = shift_reference(ref='theirs', done='2026-11-11T11:36:00Z', **{'cap': 4.5, **kwargs})
     for refs in ([mine, theirs], [theirs, mine]):
@@ -1515,8 +1515,8 @@ def test_among_scored_runs_at_one_cap_the_longest_interval_sets_the_cap_shift_bo
         row = shift_row(4.5, refs)
         assert (row.shift_h, row.shift_ref) == (pytest.approx(11.4, abs=1e-12), 'slow')
         assert row.eligible_by == 'cap-shift bound'
-    # 'higher' took 10.6 h at cap 4.5. At cap 4.5 it is the run at the candidate's own cap and counts alone; at cap 4
-    # the two runs at cap 4 count, and 'slow' is the longer of them.
+    # 'higher' took 10.6 h at cap 4.5. At cap 4.5 it took longer than either run at cap 4; at cap 4 it says no more
+    # than 10.6 - 1 = 9.6 h, and 'slow' is the longer of the two runs there.
     higher = shift_reference(ref='higher', cap=4.5, done='2026-11-11T10:36:00Z')
     for refs in ([quick, slow, higher], [higher, slow, quick]):
         high, low = shift_row(4.5, refs), shift_row(4.0, refs)
@@ -1543,6 +1543,110 @@ def test_a_longer_scored_run_at_the_cap_counts_only_with_the_config_and_limits_o
     assert (row.shift_h, row.shift_ref) == (11.0, 'mine')
 
 
+@pytest.mark.parametrize('cap, expected, ref', [(3.5, 10.5, 'high'), (4.0, 10.5, 'high'), (4.2, 10.9, 'high'),
+                                                (4.4, 11.3, 'high')])
+def test_a_slower_run_above_the_cap_that_counts_raises_the_figure_under_its_own_cap(cap, expected, ref):
+    # 'low' took 10 h at cap 4 and 'high' 11.3 h at cap 4.4. One night at a higher cap takes at most the added cap
+    # time more, so 'high' says its night took at least 11.3 - 120 * 0.4 / 60 = 10.5 h at cap 4: slower than 'low'.
+    low = shift_reference(ref='low')
+    high = shift_reference(ref='high', cap=4.4, done='2026-11-11T11:18:00Z')
+    for refs in ([low, high], [high, low]):
+        row = shift_row(cap, refs)
+        assert (row.shift_h, row.shift_ref) == (pytest.approx(expected, abs=1e-9), ref)
+
+
+@pytest.mark.parametrize('cap, expected, eligible', [(4.4, 10.4, True), (4.5, 10.6, True), (5.0, 11.6, False)])
+def test_a_slower_run_under_the_cap_that_counts_sets_the_figure_over_a_quicker_one_at_it(cap, expected, eligible):
+    # 'low' took 10.4 h at cap 4 and 'high' 9 h at cap 4.4. A night at a higher cap takes no less time, so the night of
+    # 'high' was the quicker one: from 4.4 min on the 10.4 h of 'low' counts with the cap time from 4.4 min on. 'high'
+    # alone would give 10.2 h at 5 min and pass.
+    low = shift_reference(ref='low', done='2026-11-11T10:24:00Z')
+    high = shift_reference(ref='high', cap=4.4, done='2026-11-11T09:00:00Z')
+    for refs in ([low, high], [high, low]):
+        row = shift_row(cap, refs)
+        assert (row.shift_h, row.shift_ref) == (pytest.approx(expected, abs=1e-9), 'low')
+        assert row.eligible is eligible
+
+
+def test_on_equal_figures_a_run_at_the_cap_that_counts_is_named_first_and_then_the_first_in_the_file():
+    # 'low' took 10 h at cap 4 and 'high' 11 h at cap 4.5, which says 11 - 1 = 10 h at cap 4: the same night.
+    low = shift_reference(ref='low')
+    high = shift_reference(ref='high', cap=4.5, done='2026-11-11T11:00:00Z')
+    for refs in ([low, high], [high, low]):
+        row = shift_row(4.25, refs)
+        assert (row.shift_h, row.shift_ref) == (10.5, 'low')
+    # Two runs of 11 h at cap 4.5 next to a run of 9 h at cap 4: neither is at the cap that counts.
+    quick = shift_reference(ref='quick', done='2026-11-11T09:00:00Z')
+    one = shift_reference(ref='one', cap=4.5, done='2026-11-11T11:00:00Z')
+    two = shift_reference(ref='two', cap=4.5, done='2026-11-11T11:00:00Z')
+    assert shift_row(4.25, [quick, one, two]).shift_ref == 'one'
+    assert shift_row(4.25, [two, one, quick]).shift_ref == 'two'
+
+
+def test_a_candidate_just_under_a_scored_cap_counts_from_the_scored_cap_under_it():
+    # 'low' took 10 h at cap 4 and 'high' 10.6 h at cap 4.5. At 4.49 min the cap that counts is 4: 10 + 120 * 0.49 / 60
+    # = 10.98 h from 'low'. At 4.5 min it is 4.5, and 'high' gives 10.6 h.
+    low = shift_reference(ref='low')
+    high = shift_reference(ref='high', cap=4.5, done='2026-11-11T10:36:00Z')
+    for refs in ([low, high], [high, low]):
+        under, at = shift_row(4.49, refs), shift_row(4.5, refs)
+        assert (under.shift_h, under.shift_ref) == (pytest.approx(10.98, abs=1e-9), 'low')
+        assert (at.shift_h, at.shift_ref) == (pytest.approx(10.6, abs=1e-9), 'high')
+
+
+@pytest.mark.parametrize('lacking', timing.SHIFT_KEYS)
+def test_an_incomplete_scored_entry_closes_the_cap_shift_route_at_every_cap(lacking):
+    # 'mine' alone gives 10 h at cap 4 and 11 h at cap 4.5. 'other' is a run of another config whose entry lacks a key
+    # the route compares; any such entry could be the slower night, so no cap gets a figure.
+    mine = shift_reference(ref='mine')
+    other = shift_reference(ref='other', config='d' * 64, **{'cap' if lacking == 'cap_minutes' else lacking: None})
+    for refs in ([mine, other], [other, mine]):
+        for cap in (4.0, 4.5):
+            row = shift_row(cap, refs)
+            assert (row.shift_h, row.shift_ref, row.shift_closed) == (None, None, ['other'])
+            assert not row.shift_ok and not row.eligible and row.eligible_by is None
+    assert shift_row(4.5, [mine]).shift_closed == []
+
+
+def test_a_closed_cap_shift_route_is_named_with_its_entries_in_the_texts_of_the_row():
+    tasks = ids([task(100, setup_s=10)] * 3)
+    refs = [shift_reference(ref='58288400'), shift_reference(ref='DRAW2', max_turns=None)]
+    result = run_model([make_run(tasks, cap=7.0)], caps=[4.5], hidden_factor=3.0, references=refs,
+                       startup_minutes=10.0, **SUBMISSION)
+    closed = 'cap-shift route closed: scored entry DRAW2 lacks a key the route compares'
+    assert timing.closed_route_warnings(result) == [closed]
+    assert timing.format_cap(result, 4.5).endswith(f', paired bound not available, {closed}, not eligible')
+    assert f'  failed: projection; {closed}\n' in timing.format_table(result)
+    assert timing.judge_cap(result, 4.5) == [
+        f'max_time_minutes 4.5 is not eligible under ADR-009 and ADR-011: failed projection; {closed}']
+    two = refs + [shift_reference(ref='r3', config=None)]
+    result = run_model([make_run(tasks, cap=7.0)], caps=[4.5], hidden_factor=3.0, references=two,
+                       startup_minutes=10.0, **SUBMISSION)
+    assert timing.closed_route_warnings(result) == [
+        'cap-shift route closed: scored entries DRAW2, r3 lack keys the route compares']
+
+
+def test_a_closed_cap_shift_route_leaves_the_projection_and_the_paired_bound_as_they_were():
+    incomplete = shift_reference(ref='other', config=None)
+    by_projection = shift_row(4.5, [shift_reference(), incomplete], hidden_factor=1.1)
+    assert by_projection.shift_closed == ['other'] and by_projection.eligible_by == 'projection'
+    # T_ref 6 h with the candidate's own tasks as the reference dev run: paired 6.17 h.
+    tasks = ids([task(100, setup_s=10)] * 3)
+    result = run_model([make_run(tasks, cap=7.0)], caps=[3.0], hidden_factor=3.0, startup_minutes=10.0,
+                       references=[reference(tasks, cap=3.0, **ENTRY), incomplete], **SUBMISSION)
+    row = result.row(3.0)
+    assert row.shift_h is None and row.paired_ok and row.eligible_by == 'paired bound'
+    assert timing.format_cap(result, 3.0).endswith(
+        ', cap-shift route closed: scored entry other lacks a key the route compares, eligible by paired bound')
+
+
+def test_the_cap_shift_route_is_not_closed_for_a_candidate_that_has_no_config_hash():
+    # Without a config hash the route gives no figure anyway, so there is nothing to close and nothing to say.
+    result = run_model([make_run(ids([task(100, setup_s=10)] * 3), cap=7.0)], caps=[4.5],
+                       references=[shift_reference(config=None)])
+    assert result.row(4.5).shift_closed == [] and timing.closed_route_warnings(result) == []
+
+
 def test_scored_entries_that_carry_what_the_cap_shift_bound_compares_get_no_warning():
     assert timing.shift_warnings([]) == []
     assert timing.shift_warnings([shift_entry(), shift_entry(ref='r2', cap=4.5)]) == []
@@ -1560,10 +1664,11 @@ def test_a_scored_entry_is_warned_about_with_everything_it_lacks_in_one_order():
 @pytest.mark.parametrize('lacking', [('config_sha256',), ('cap_minutes',), ('timeout_seconds',), ('max_tool_calls',),
                                      ('max_turns',), ('config_sha256', 'max_turns'),
                                      ('config_sha256', *timing.LIMIT_KEYS)])
-def test_a_slower_second_draw_counts_only_with_a_complete_entry_and_is_named_when_it_cannot(lacking):
+def test_a_slower_second_draw_counts_only_with_a_complete_entry_and_closes_the_route_when_it_cannot(lacking):
     # 'first' took 10 h and 'draw2' 10.8 h, both at cap 4: at cap 4.5 the longer one gives 11.8 h, over the limit. An
-    # entry of 'draw2' that lacks a key the bound compares is left out, and the first night alone passes with 11 h.
-    # That is the luckier night, so the entry is named with what it lacks, and no other entry is.
+    # entry of 'draw2' that lacks a key the bound compares would leave the first night alone to pass with 11 h, the
+    # luckier night, so it closes the route: no figure, and the row is not eligible. The entry is named with what it
+    # lacks, and no other entry is.
     def row_at_4_5(entries):
         return shift_row(4.5, [timing.scored_reference(entry, k, None, None) for k, entry in enumerate(entries, 1)])
 
@@ -1574,7 +1679,7 @@ def test_a_slower_second_draw_counts_only_with_a_complete_entry_and_is_named_whe
     short = {key: value for key, value in draw2.items() if key not in lacking}
     for entries in ([first, short], [short, first]):
         row = row_at_4_5(entries)
-        assert (row.shift_h, row.shift_ref) == (11.0, 'first') and row.eligible_by == 'cap-shift bound'
+        assert (row.shift_h, row.shift_ref, row.shift_closed) == (None, None, ['draw2']) and not row.eligible
         assert timing.shift_warnings(entries) == [
             f'entry draw2 cannot count for the cap-shift figure (no {", ".join(lacking)})']
 

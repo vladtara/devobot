@@ -333,6 +333,7 @@ def measure(args: argparse.Namespace, submission: Path) -> tuple[timing.Result, 
     print(f'packing {submission.name}: submission {full[:8]}, config {config[:8]}')
     warnings.extend(timing.reference_warnings(result.references))
     warnings.extend(timing.shift_warnings(entries))
+    warnings.extend(timing.closed_route_warnings(result))
     if not is_default_scored_runs(args.scored_runs):
         warnings.append(f'scored runs file {args.scored_runs} is not the default data/scored_runs.json, so the '
                         'hidden-factor floor and the paired reference, and the cap-shift one, may not be the '
