@@ -35,3 +35,7 @@ The owner agreed that the bonus track comes first. The condition "at least 3.2 q
 ## Note on the date risk (2026-11-14 16:30 UTC)
 
 A web search of today returns, as text of the competition's own page on the bonus prize, "Same submission deadlines apply as the main track prizes", and ties 12 November only to the paper track (a third-party article). I did not open the page itself, so this is a search result, not a reading of the rules. It lowers the risk named above; it does not remove it.
+
+## Second amendment to the push condition (2026-11-14 17:17 UTC, before any run): E-1 waits for the refresh
+
+Quota at 17:17 UTC: 1.18 hours left with F2 still running, about 1.0 after it. My estimate of 15:45 UTC ("about 20 minutes per arm") was too low: our scored small-model entry (thinking 1,024, cap 4.25 minutes) took 7.1 to 7.3 hours on the scorer, which is about 3.4 minutes per task (ran, `candidates/RESULTS.md`). Thinking off shortens that by an unknown amount. One arm of 40 tasks at concurrency 3 is therefore 20 to 45 minutes plus 6 of start-up, 0.8 to 1.5 quota-hours, and may not fit; a session cut by its limit gives no reading. E-1 is pushed after the refresh of 2026-11-21 00:00 UTC, both arms, with a kernel limit of twice an estimate that is taken from the first sessions' measured time. The hour that is left this week is kept for a loading probe of an adapter on the small model (about 0.35 quota-hours), which the bonus adapter needs before its training run, and as reserve.
