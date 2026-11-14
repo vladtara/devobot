@@ -188,6 +188,25 @@ def wait_dataset_ready(timeout: int = 900) -> None:
     raise SystemExit('dataset version did not become ready in time')
 
 
+def wait_dataset_serves(run_json: str, timeout: int = 900, pause: int = 15) -> None:
+    """Waits until the dataset serves this run.json.
+
+    A kernel mounts the newest processed version, and `datasets status` still says ready, for the
+    previous version, while a large upload is processed: a session pushed then runs the previous run.
+    """
+    t0 = time.time()
+    while True:
+        with tempfile.TemporaryDirectory(prefix='served-') as tmp:
+            kaggle('datasets', 'download', DATASET, '-f', 'run.json', '-p', tmp, '--force', check=False, capture=True)
+            served = Path(tmp) / 'run.json'
+            if served.is_file() and served.read_text() == run_json:
+                return
+        if time.time() - t0 >= timeout:
+            raise SystemExit('the dataset does not serve the new run.json; nothing pushed')
+        print('the dataset still serves an earlier run.json ... waiting')
+        time.sleep(pause)
+
+
 def check_kernel_free(slug: str) -> None:
     res = kaggle('kernels', 'status', slug, check=False, capture=True)
     text = res.stdout + res.stderr
@@ -294,6 +313,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     else:
         kaggle('datasets', 'create', '-p', str(upload), '--dir-mode', 'zip')
     wait_dataset_ready()
+    wait_dataset_serves((upload / 'run.json').read_text())
 
     kernel_dir = KERNEL_DIR
     if name != DEFAULT_KERNEL or fresh:

@@ -79,10 +79,22 @@ def test_prepare_named_kernel_dir(tmp_path):
     assert meta == {'id': 'own/smoke', 'title': 'smoke', 'code_file': 'eval.py'}
 
 
-def fake_kaggle(calls, status_out='', status_err='', output=None, push_fails=False):
-    """Stands in for the kaggle CLI; `output` writes what `kernels output` would download into its -p directory."""
+def fake_kaggle(calls, status_out='', status_err='', output=None, push_fails=False, served=None):
+    """Stands in for the kaggle CLI; `output` writes what `kernels output` would download into its -p directory.
+
+    `datasets download` serves the run.json of the last upload, after the texts of `served` (None: no file).
+    """
+    stale = list(served or [])
+    uploads = []
+
     def fake(*args, check=True, capture=False):
         calls.append(args)
+        if args[:2] in (('datasets', 'version'), ('datasets', 'create')):
+            uploads.append(Path(args[args.index('-p') + 1]))
+        if args[:2] == ('datasets', 'download'):
+            text = stale.pop(0) if stale else (uploads[-1] / 'run.json').read_text()
+            if text is not None:
+                (Path(args[args.index('-p') + 1]) / 'run.json').write_text(text)
         if args[:2] == ('kernels', 'status'):
             return subprocess.CompletedProcess(args, 0, status_out, status_err)
         if args[:2] == ('kernels', 'output') and output is not None:
@@ -795,3 +807,28 @@ def test_a_run_without_the_flag_has_no_probe_key(monkeypatch, tmp_path):
     monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
     ke.cmd_run(run_args(tmp_path, force=False))
     assert 'probe_only' not in json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())
+
+
+def test_run_waits_until_the_dataset_serves_its_run_json(monkeypatch, tmp_path):
+    calls, naps = [], []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE, served=['{"label": "earlier"}', None]))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    monkeypatch.setattr(ke.time, 'sleep', naps.append)
+    ke.cmd_run(run_args(tmp_path, force=False))
+    heads = [c[:2] for c in calls]
+    assert heads.count(('datasets', 'download')) == 3
+    assert heads.index(('kernels', 'push')) > max(i for i, h in enumerate(heads) if h == ('datasets', 'download'))
+    assert len(naps) == 2
+
+
+def test_run_does_not_push_when_the_dataset_keeps_an_earlier_run_json(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE, served=['{"label": "earlier"}'] * 3))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    monkeypatch.setattr(ke.time, 'sleep', lambda s: None)
+    clock = iter([0, 100, 1000, 2000])
+    monkeypatch.setattr(ke.time, 'time', lambda: next(clock))
+    with pytest.raises(SystemExit, match='does not serve'):
+        ke.cmd_run(run_args(tmp_path, force=False))
+    assert ('kernels', 'push') not in [c[:2] for c in calls]
+    assert not (tmp_path / 'runs' / 'lab' / 'kernel.txt').exists()
