@@ -112,3 +112,23 @@ Kept by `tools/train_select.py build --beside-text strip`, at most 2 sessions pe
 | Large model (31B template) | thoughts kept, 40 calls | 331 | 80 | 438 | 4.98 million | DeepSeek 330, Gemma 1 |
 
 The 400 line of the rule is missed by 20 sessions for the small-model frame. By the rule written before the second pass no further teacher run follows; a paid run would also need the owner's yes.
+
+## First GPU session of the trainer (`e4b-gpu1c`, read 2026-11-15 14:55 UTC)
+
+Kernel `devobot-train-gpu3` on Kaggle, 4 NVIDIA L4 (one used), E4B in bf16, internet off, pins from the wheels kernel. The log holds the guard line (`the mounted run.json is the pushed one: sha256 e447d18d7a70`). The session took 4.2 minutes and 0.15 quota-hours (0.52 left).
+
+| Stage | Result |
+|---|---|
+| Load | 96 s, 15.02 GiB of weights on the card |
+| Targets | 258 modules, 34,881,536 trainable parameters (rank 16) |
+| Measure, 2,048 tokens | error: the cut held no labelled token (a fault of the measure stage, not of training) |
+| Measure, 8,192 tokens | 19.71 s, 415.7 tokens per second, peak 20.29 GB |
+| Measure, 16,384 tokens | out of memory on one card |
+| Training, 20 steps at crop 2,048 | 3.4 s a step, peak 18.5 GB, loss 1.19 at step 1 and 0.89 at step 20 (different windows each step) |
+| Export | 516 tensors, 69.8 MB, 0 problems against the sample |
+| Canary | 5 prompts, most likely first token unchanged, largest shift 4.96 on the first request |
+| Held-out loss, 6 windows at crop 2,048 | base 1.81, adapter 0.996 |
+
+The verdict line reads FAIL for the two measure lengths; every other stage passed. What it settles: the GPU path of the trainer works on the served E4B weights (bf16, CUDA, PEFT 0.21.1, export). What it leaves open: training on whole windows. The small-model windows have a median of 9,463 tokens and a maximum of 17,852, and the system prompt and task sit in their first 3,100 tokens, so a crop to 8,192 would train two thirds of them without the text the served model always sees. Task T9 moves the per-layer token table (a lookup, about a third of the weights) to a second card to make room.
+
+Kaggle facts found on the way: the 4 L4 machine starts only for a kernel with the competition attached (without it the session stayed queued for two hours and used no quota), and Kaggle refuses such a kernel with internet on, so the pins come from a wheels kernel.
