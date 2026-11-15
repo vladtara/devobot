@@ -74,3 +74,17 @@ Paired with the reference: `dsv41f1017` b 7, c 2, margin 5; `qwen27` b 2, c 0, m
 What the pilot shows beyond the rule: the teachers mostly solve the tasks the reference solves, in about half the calls and half the generated tokens (DeepSeek's verified sessions: median 11 calls and 2,237 tokens, against 27 calls and about 4,800 for the reference). That is the case the rule was written for: a teacher near Gemma's level supplies shorter sessions, not many new tasks. Of DeepSeek's 7 tasks beyond the reference, 3 pass every filter.
 
 Kernel facts: the log says the mounted run.json is the pushed one; 40 of 40 installs worked (1,178 s in all, longest 62 s); no session skipped, none failed on a model call, no call priced by fallback. Spend: the kernel counted 1.71 dollars; the router's key page reads 1.98 for everything so far.
+
+## Trainer rehearsal on the served small model (read 2026-11-15 11:55 UTC)
+
+Kernel `devobot-train-rehearsal` version 3 (free CPU, E2B, code of commit f75f82e): verdict PASS in 452 seconds, every check true (load, targets, loss check, train, export, compare, canary, held-out, reload, the kernel's own pytest with 41 passed, weights deleted).
+
+- Versions: python 3.12.13, torch 2.10.0+cu128, transformers 5.22.2, peft 0.21.1, compressed-tensors 0.15.0.1, accelerate 1.15.0, safetensors 0.8.0.
+- Load 47 s; text model in float32 (8.71 GiB) with the per-layer table in bf16 (5.26 GiB); peak resident memory 15.4 GB.
+- 205 target modules, 24,158,208 trainable parameters, as computed from the config.
+- Loss on one window of 128 tokens repeated 10 times at a learning rate of 1e-3: 3.89 to 0.0003 (about 23 s a step in float32). This shows the gradient reaches the adapter; it says nothing about generalization.
+- Export: 410 tensors, 48.4 MB, BF16; `tools/train_lora.py check` against the organizers' sample adapter: 0 problems.
+- Reload of the exported adapter on a fresh base equals the trained adapter rounded to bf16 (difference 0.0); the rounding itself moves a log-probability by at most 0.0027.
+- Held-out loss on 2 windows: base 4.887, adapter 4.601 (an adapter overfitted to one window; not a quality figure).
+
+Run 2 had been cut at Kaggle's 12-hour limit: a backward pass in bf16 on a CPU is about 100 times slower than in float32 (measured: 25.8 s against 0.28 s). The CPU rehearsal therefore trains in float32; GPU training stays in bf16.
