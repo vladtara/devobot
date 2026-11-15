@@ -12,7 +12,7 @@ tools/rent_gpu.py then works on the pod over SSH. See .docs/research/2026-11-15-
   python tools/rent_pod.py deadman --name NAME [--identity PATH]
   python tools/rent_pod.py forget --name NAME
 
-The API key is the value of the `key:` line of ~/.config/devobot/gpu_key, read for each request, never written and
+The API key is the value of the `key=` line of ~/.config/devobot/gpu_key, read for each request, never written and
 never printed. create refuses a name with a record, a record in doubt (a create whose outcome is not known), any
 pod of the account not TERMINATED, an account that spends already, a GPU without an on-demand price now, a cost at
 H hours above D, D above the balance minus 5 dollars, and H above 12 or D above 60 (ceilings in the code, no flag
@@ -70,7 +70,8 @@ DEADMAN_LOG = '/workspace/deadman.log'
 SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', '-o', 'StrictHostKeyChecking=accept-new')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 POD_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
-KEY_LINE = re.compile(r'\s*key\s*:\s*(.*?)\s*')
+# The owner's file writes the line as `key=...`; `key: ...` is accepted too.
+KEY_LINE = re.compile(r'\s*key\s*[:=]\s*(.*?)\s*')
 KEY_VALUE = re.compile(r'[A-Za-z0-9_-]{8,256}')
 HOST = re.compile(r'[A-Za-z0-9.:-]{1,255}')
 BALANCE_QUERY = 'query { myself { clientBalance currentSpendPerHr spendLimit } }'
@@ -109,8 +110,8 @@ def number(value) -> float | None:
 
 
 def read_key() -> str:
-    """The value of the first `key:` line. The lines before it (storage credentials, comments) are passed over and
-    not kept, and the file is not read past it."""
+    """The value of the first `key=` or `key:` line. The lines before it (storage credentials, comments) are passed
+    over and not kept, and the file is not read past it."""
     try:
         with KEY_FILE.open() as f:
             for line in f:
@@ -121,7 +122,7 @@ def read_key() -> str:
                     return match.group(1)
     except OSError as exc:
         raise SystemExit(f'{KEY_FILE}: cannot be read ({type(exc).__name__})') from None
-    raise SystemExit(f'{KEY_FILE}: no line starting with "key:"')
+    raise SystemExit(f'{KEY_FILE}: no line starting with "key=" or "key:"')
 
 
 def scrub(text: str, key: str | None = None) -> str:

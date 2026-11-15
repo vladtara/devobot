@@ -211,13 +211,19 @@ def test_the_key_is_the_value_of_the_key_line_and_only_it_is_sent(lab):
     assert S3_SECRET not in json.dumps(call['headers']) and S3_SECRET not in call['raw'].decode()
 
 
-@pytest.mark.parametrize('text, what', [('s3_secret: x\n', 'no line starting with "key:"'),
+@pytest.mark.parametrize('text, what', [('s3_secret: x\n', 'no line starting with "key=" or "key:"'),
                                         ('key: rpa_bad key with spaces\n', 'characters a key does not have'),
                                         ('key: "rpa_quoted0123456789"\n', 'characters a key does not have')])
 def test_a_key_file_without_a_clean_key_line_is_refused_before_any_request(lab, text, what):
     rp.KEY_FILE.write_text(text)
     message = failed(['balance'])
     assert what in message and 'rpa_' not in message and lab['cloud'].calls == []
+
+
+@pytest.mark.parametrize('line', ['key={}\n', 'key = {}\n', 'key: {}\n', '  key={}  \n'])
+def test_the_key_line_may_use_an_equals_sign_or_a_colon(lab, line):
+    rp.KEY_FILE.write_text('# storage\naccessKey=user_x\nsecretAccessKey=rps_y\n\n' + line.format(KEY))
+    assert rp.read_key() == KEY
 
 
 def test_a_missing_key_file_is_refused(lab):
