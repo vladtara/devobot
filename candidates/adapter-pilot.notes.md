@@ -88,3 +88,27 @@ Kernel `devobot-train-rehearsal` version 3 (free CPU, E2B, code of commit f75f82
 - Held-out loss on 2 windows: base 4.887, adapter 4.601 (an adapter overfitted to one window; not a quality figure).
 
 Run 2 had been cut at Kaggle's 12-hour limit: a backward pass in bf16 on a CPU is about 100 times slower than in float32 (measured: 25.8 s against 0.28 s). The CPU rehearsal therefore trains in float32; GPU training stays in bf16.
+
+## Teacher data, final count (2026-11-15 14:09 UTC)
+
+Runs on Kaggle CPU kernels with the submission `v3-k40-cap45`, 2 samples per task, on the 483 sound pool tasks, then a second pass on the 243 tasks that could still add a session. The router account (15 dollars in all) ran empty at about 12:00 UTC during the second pass; calls after that were refused and cost nothing.
+
+| Run | Arm | Sessions with calls | Resolved | Dollars |
+|---|---|---|---|---|
+| `teacher-pilot` (40 tasks) | hosted Gemma, DeepSeek, Qwen | 120 | 12, 20, 14 | 1.71 |
+| `teacher-data-dsv-a`, `-b`, `-p` | DeepSeek | 966 | 523 | 5.28 |
+| `teacher-data2-dsv-d` | DeepSeek | 197 of 410 | 66 | 1.41 |
+| `teacher-data2-qwen-d` | Qwen | 161 of 410 | 22 | 4.23 |
+| `teacher-data2-both-p` | DeepSeek, Qwen | 76, 67 | 32, 10 | 0.42, 1.42 |
+
+Spent in all: 15.18 dollars by the router's credits page. Qwen cost 5.65 dollars in the second pass and added 29 kept sessions; DeepSeek cost 1.83 there and added about 35. The Qwen arm was poor value.
+
+Kept by `tools/train_select.py build --beside-text strip`, at most 2 sessions per task and 16 per repository, 2,049 sessions read:
+
+| Frame | Options | Kept | Repositories | Train windows | Train tokens | By arm |
+|---|---|---|---|---|---|---|
+| Small model (E4B template) | thoughts dropped, 30 calls | 380 | 87 | 517 | 5.00 million | DeepSeek 350, Qwen 29, Gemma 1 |
+| Large model (31B template) | thoughts dropped, 40 calls | 411 | 96 | 1,021 | 7.56 million | DeepSeek 380, Qwen 30, Gemma 1 |
+| Large model (31B template) | thoughts kept, 40 calls | 331 | 80 | 438 | 4.98 million | DeepSeek 330, Gemma 1 |
+
+The 400 line of the rule is missed by 20 sessions for the small-model frame. By the rule written before the second pass no further teacher run follows; a paid run would also need the owner's yes.
