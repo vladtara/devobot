@@ -1,0 +1,15 @@
+{
+ "arms": [
+  {
+   "name": "qwen27",
+   "model": "openrouter/qwen/qwen3.8-27b",
+   "price_in": 0.2,
+   "price_out": 2.5,
+   "provider": "deepinfra/bf16",
+   "quantization": "bf16",
+   "reasoning": {
+    "effort": "low"
+   }
+  }
+ ]
+}
