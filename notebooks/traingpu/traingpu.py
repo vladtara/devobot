@@ -7,6 +7,9 @@ Inputs (attached to the kernel):
   run dataset     /kaggle/input/datasets/<owner>/devobot-train-set  (run.json, train.jsonl, canary.jsonl,
                   [heldout.jsonl], expected.json, sample_adapter_config.json), written by tools/kaggle_train.py
   model weights   /kaggle/input/models/google/gemma-4/other/<model>/2
+  wheels          the output of the kernel devobot-train-wheels (a folder of *.whl somewhere under /kaggle/input).
+                  The 4 L4 machine needs the competition attached and Kaggle refuses such a kernel with internet
+                  on, so the pins install from these files with no index.
 
 tools/kaggle_train.py pushes a copy whose EXPECTED_RUN_SHA256 holds the sha256 of the uploaded run.json, and a
 session whose mounted run.json differs is refused before the install. Every stage prints lines prefixed 'traingpu:';
@@ -213,6 +216,12 @@ def drop_torchao() -> None:
     say(f'torchao {version} was present and is uninstalled')
 
 
+def wheel_dir() -> Path | None:
+    """The mounted folder that holds the peft wheel, wherever Kaggle mounts a kernel's output."""
+    found = sorted(INPUT.rglob('peft-*.whl'))
+    return found[0].parent if found else None
+
+
 def install(run: dict) -> bool:
     """The code files at the sha256 the push named (a stale code dataset is refused before the pins install), the
     pins, torchao dropped, and the versions."""
@@ -222,8 +231,12 @@ def install(run: dict) -> bool:
         assert got == want, (f'{name} of {CODE_DATASET} has sha256 {got[:12]}, the push named {want[:12]}; version '
                              f'{CODE_DATASET} from the pushed tree first')
     RECORD['code_sha256'] = {name: file_sha256(code / name) for name in CODE_FILES}
-    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', str(code / 'train_requirements.txt')],
-                   check=True)
+    wheels = wheel_dir()
+    RECORD['wheels'] = str(wheels) if wheels else None
+    say(f'pins from {wheels} with no index' if wheels else 'pins from the index (no wheels are mounted)')
+    offline = ['--no-index', '--find-links', str(wheels)] if wheels else []
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *offline, '-r',
+                    str(code / 'train_requirements.txt')], check=True)
     drop_torchao()
     CODE.mkdir(parents=True, exist_ok=True)
     for name in CODE_FILES:

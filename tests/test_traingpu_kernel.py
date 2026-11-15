@@ -31,7 +31,10 @@ def test_the_metadata_runs_on_four_l4_cards_with_both_models_and_the_rehearsal_i
     rehearsal = json.loads((ROOT / 'notebooks' / 'train' / 'kernel-metadata.json').read_text())
     evaluation = json.loads((ROOT / 'notebooks' / 'eval' / 'kernel-metadata.json').read_text())
     assert meta['id'] == 'surtrootsurtroot/devobot-train-gpu' and meta['code_file'] == 'traingpu.py'
-    assert (meta['enable_gpu'], meta['enable_internet'], meta['machine_shape']) == ('true', 'true', 'NvidiaL4')
+    # Kaggle refuses the competition, which the 4 L4 machine needs, on a kernel with internet on.
+    assert (meta['enable_gpu'], meta['enable_internet'], meta['machine_shape']) == ('true', 'false', 'NvidiaL4')
+    assert meta['competition_sources'] == evaluation['competition_sources']
+    assert meta['kernel_sources'] == ['surtrootsurtroot/devobot-train-wheels']
     assert meta['docker_image'] == rehearsal['docker_image'] and meta['is_private'] == 'true'
     assert meta['dataset_sources'] == ['surtrootsurtroot/devobot-train-code', 'surtrootsurtroot/devobot-train-set']
     assert sorted(meta['model_sources']) == sorted(evaluation['model_sources'])
@@ -387,3 +390,44 @@ def test_a_code_dataset_unlike_the_pushed_tree_stops_before_the_pins(kernel, mon
     want = hashlib.sha256(b'a newer train_lora.py').hexdigest()
     with pytest.raises(AssertionError, match='version devobot-train-code'):
         kernel.install({'code_sha256': {'train_lora.py': want}})
+
+
+def code_dataset(kernel) -> dict:
+    code = kernel.INPUT / 'datasets' / 'own' / kernel.CODE_DATASET
+    code.mkdir(parents=True)
+    for name in (*kernel.CODE_FILES, 'train_requirements.txt'):
+        (code / name).write_text(name)
+    return {name: hashlib.sha256(name.encode()).hexdigest() for name in ('train_lora.py', 'adapter_probe.py')}
+
+
+def pip_calls(kernel, monkeypatch) -> list:
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        raise RuntimeError('stop after the pins')
+    monkeypatch.setattr(kernel.subprocess, 'run', run)
+    return calls
+
+
+def test_the_pins_install_from_mounted_wheels_with_no_index(kernel, monkeypatch):
+    hashes = code_dataset(kernel)
+    wheels = kernel.INPUT / 'notebooks' / 'own' / 'devobot-train-wheels' / 'wheels'
+    wheels.mkdir(parents=True)
+    (wheels / 'peft-0.21.1-py3-none-any.whl').write_text('')
+    calls = pip_calls(kernel, monkeypatch)
+    with pytest.raises(RuntimeError, match='stop after the pins'):
+        kernel.install({'code_sha256': hashes})
+    [cmd] = calls
+    at = cmd.index('--no-index')
+    assert cmd[at:at + 3] == ['--no-index', '--find-links', str(wheels)]
+    assert kernel.RECORD['wheels'] == str(wheels)
+
+
+def test_without_mounted_wheels_the_pins_come_from_the_index(kernel, monkeypatch):
+    hashes = code_dataset(kernel)
+    calls = pip_calls(kernel, monkeypatch)
+    with pytest.raises(RuntimeError, match='stop after the pins'):
+        kernel.install({'code_sha256': hashes})
+    [cmd] = calls
+    assert '--no-index' not in cmd and kernel.RECORD['wheels'] is None
