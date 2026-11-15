@@ -5,7 +5,7 @@ that remote_setup.sh downloaded in ./model).
   remote_run.py probe --out DIR [--lengths 8000,16000,30000] [--warmup-tokens 1024] [--token-passes 10e6]
                       [--sessions 20] [--steps 100] [--lr 1e-4] [--crop 4096] [--time-limit-minutes M]
   remote_run.py train --out DIR [--epochs 2] [--accum 8] [--max-token-passes 15e6] [--crop N] [--save-every 200]
-                      [--train-minutes T] [--time-limit-minutes M]
+                      [--train-minutes T] [--time-limit-minutes M] [--eval-every N [--eval-windows M]]
 
 probe: load the served weights dequantized on one card, check the targets against config.json, attach rank 16 alpha
 16, measure a training pass at each length after one unrecorded warm-up pass, then overfit the windows of the first
@@ -14,7 +14,10 @@ sessions in a fixed number of steps (pass: the mean loss of the last 10 steps is
 the full run fits the budget: 'rate: <length>=<tokens per second> ...' and 'projected hours for <N> token passes:
 <h>'.
 train: the full run with the recipe's settings, a checkpoint every --save-every steps, no step that would end past
---train-minutes; then export, compare, canary and the held-out loss with the adapter off and on.
+--train-minutes; then export, compare, canary and the held-out loss with the adapter off and on. With --eval-every N,
+also the held-out loss of the base before the first step and with the adapter at every Nth step and the last one,
+each beside a kept checkpoint; when the lowest point is not the last step, its adapter goes to OUT/adapter_best with
+its own compare and canary_peft_best.json.
 
 Every stage prints lines prefixed 'rent:'; a failed stage is recorded, an out-of-memory error frees the cache, and the
 later stages run where they can. No stage starts past --time-limit-minutes. OUT/rent.json is rewritten after every
@@ -24,11 +27,13 @@ stage, OUT/steps.jsonl after every step; the verdict line always prints.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import importlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 import time
@@ -310,24 +315,242 @@ def deadline_of(args) -> float:
     return min(ends)
 
 
-def train_guard(planned: int, deadline: float):
+def train_guard(planned: int, deadline: float, curve: HeldoutCurve | None = None):
     """on_step for tl.train: keep the record, and stop before a step that would end past DEADLINE, judged by the
-    time of the step just done. The last step always ends the plan itself."""
+    time of the step just done. The last step always ends the plan itself. With CURVE, the evaluation of this step
+    runs first, so its time is spent before the clock is read, and the next step must leave room for one more
+    evaluation, since any step may turn out to be the last and the last is always evaluated."""
 
     def on_step(row: dict) -> bool:
         keep_record()
-        return row['step'] < planned and time.time() + row['seconds'] > deadline
+        if curve is None:
+            return row['step'] < planned and time.time() + row['seconds'] > deadline
+        curve.after_step(row['step'])
+        return row['step'] < planned and time.time() + row['seconds'] + curve.reserve() > deadline
 
     return on_step
 
 
-def train_steps(name: str, tl, peft_model, windows: list[dict], shapes: dict, settings: dict, args) -> list[dict]:
+def fmt(value: float | None) -> str:
+    return 'none' if value is None else f'{value:.4f}'
+
+
+def timed(fn, *args):
+    """(value, error, seconds) of FN; the cache is freed after the except clause has dropped the traceback."""
+    began, value, error = time.time(), None, None
+    try:
+        value = fn(*args)
+    except Exception as exc:
+        error = f'{type(exc).__name__}: {str(exc)[:300]}'
+        traceback.print_exc()
+    if error is not None:
+        free_cuda()
+    return value, error, time.time() - began
+
+
+def heldout_mean(tl, model, windows: list[dict], chunk: int, adapter: bool = True) -> float:
+    """Mean loss per labelled token of WINDOWS, adapter on or off, between two training steps: every module's mode,
+    every requires_grad and the random state are put back as they were, also when it raises, so the training that
+    follows runs as it would have without it."""
+    import torch
+    modes = [(m, m.training) for m in model.modules()]
+    wants = [(p, p.requires_grad) for p in model.parameters()]
+    cpu_state = torch.random.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    # A model without PEFT has no adapter to switch off; only the tests build one.
+    off = getattr(model, 'disable_adapter', None)
+    total, count = 0.0, 0
+    model.eval()
+    try:
+        with torch.no_grad(), (contextlib.nullcontext() if adapter or off is None else off()):
+            for w in windows:
+                loss, n = tl.window_loss(model, w['input_ids'], w['spans'], chunk)
+                total, count = total + loss.item(), count + n
+    finally:
+        for module, mode in modes:
+            module.training = mode
+        for p, wanted in wants:
+            p.requires_grad_(wanted)
+        torch.random.set_rng_state(cpu_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+    if not count:
+        raise ValueError(f'the {len(windows)} held-out windows hold no labelled token')
+    if not math.isfinite(total / count):
+        raise ValueError(f'the held-out loss is {total / count}')
+    return total / count
+
+
+def best_row(rows: list[dict]) -> dict | None:
+    """The evaluated step of the lowest held-out loss with the adapter; ties go to the earlier step."""
+    done = [r for r in rows if r['step'] > 0 and 'error' not in r and 'loss' in r]
+    return min(done, key=lambda r: (r['loss'], r['step'])) if done else None
+
+
+class HeldoutCurve:
+    """--eval-every N: the held-out loss of the base once before the first step, then with the adapter at every Nth
+    step and at the last one, each beside a checkpoint that is kept; the trainable weights of the lowest point stay in
+    memory for adapter_best/. The --save-every checkpoints are written here too, since train_lora's rotation would
+    delete the evaluation ones. Nothing here raises into the training: an error is a row and the run goes on."""
+
+    def __init__(self, tl, model, heldout: list[dict], shapes: dict, args):
+        self.tl, self.model, self.shapes, self.args = tl, model, shapes, args
+        picked = heldout[:args.eval_windows] if args.eval_windows else heldout
+        if args.crop:
+            picked = [w for w in (tl.crop_window(w, int(args.crop)) for w in picked) if w]
+        self.windows = picked
+        self.base = None
+        self.done: set[int] = set()
+        self.costs: list[float] = []
+        self.saved: list[int] = []
+        self.best_weights, self.best_step = None, None
+        self.rows = RECORD['heldout_curve'] = []
+        RECORD.update(eval_every=args.eval_every, eval_windows=len(picked),
+                      eval_tokens=sum(len(w['input_ids']) for w in picked))
+
+    def measure_base(self) -> None:
+        loss, error, seconds = timed(heldout_mean, self.tl, self.model, self.windows, self.args.chunk, False)
+        if error is None:
+            self.base = loss
+            self.costs.append(seconds)
+            RECORD['heldout_base'] = {'step': 0, 'loss': loss, 'seconds': round(seconds, 1)}
+            say(f'heldout step=0 loss={loss:.4f} seconds={seconds:.1f}')
+        else:
+            RECORD['heldout_base'] = {'step': 0, 'error': error, 'seconds': round(seconds, 1)}
+            say(f'heldout step=0 ERROR {error} seconds={seconds:.1f}')
+        keep_record()
+
+    def checkpoint(self, step: int) -> dict:
+        """The adapter of STEP under checkpoints/step-STEP by the checked export; the fields of its row."""
+        a = self.args
+        stats, error, seconds = timed(self.tl.checked_export, self.model, OUT / 'checkpoints' / f'step-{step}',
+                                      a.base_name, a.rank, a.alpha, self.shapes)
+        if error is not None:
+            RECORD.setdefault('checkpoint_errors', []).append({'step': step, 'error': error})
+            say(f'checkpoint step={step} ERROR {error}')
+            return {'checkpoint_error': error}
+        return {'checkpoint': f'checkpoints/step-{step}', 'checkpoint_sha256': stats['sha256'],
+                'checkpoint_seconds': round(seconds, 1)}
+
+    def evaluate(self, step: int) -> None:
+        if step in self.done:
+            return
+        self.done.add(step)
+        if step in self.saved:
+            self.saved.remove(step)
+        began = time.time()
+        row = {'step': step, **self.checkpoint(step)}
+        loss, error, seconds = timed(heldout_mean, self.tl, self.model, self.windows, self.args.chunk)
+        if error is not None:
+            row.update(error=error, seconds=round(seconds, 1))
+            say(f'heldout step={step} ERROR {error} seconds={seconds:.1f}')
+        else:
+            ratio = loss / self.base if self.base else None
+            row.update(loss=loss, base=self.base, ratio=ratio, seconds=round(seconds, 1))
+            say(f'heldout step={step} loss={loss:.4f} base={fmt(self.base)} ratio={fmt(ratio)} seconds={seconds:.1f}')
+            best = best_row(self.rows)
+            if best is None or loss < best['loss']:
+                weights, error, _ = timed(self.trainable_copy)
+                if error is None:
+                    self.best_weights, self.best_step = weights, step
+                else:
+                    row['error'] = f'weights not kept: {error}'
+                    say(f'heldout step={step} ERROR weights not kept: {error}')
+            self.costs.append(time.time() - began)
+        self.rows.append(row)
+        keep_record()
+
+    def trainable_copy(self) -> dict:
+        return {n: p.detach().to('cpu', copy=True) for n, p in self.model.named_parameters() if p.requires_grad}
+
+    def save(self, step: int) -> None:
+        """A --save-every checkpoint: the latest two that are no evaluation's are kept, as train_lora keeps its own."""
+        if 'checkpoint' not in self.checkpoint(step):
+            return
+        self.saved.append(step)
+        keep = getattr(self.tl, 'KEEP_CHECKPOINTS', 2)
+        for old in self.saved[:-keep]:
+            shutil.rmtree(OUT / 'checkpoints' / f'step-{old}', ignore_errors=True)
+        self.saved = self.saved[-keep:]
+
+    def after_step(self, step: int, last: bool = False) -> None:
+        try:
+            if last or step % self.args.eval_every == 0:
+                self.evaluate(step)
+            elif self.args.save_every and step % self.args.save_every == 0:
+                self.save(step)
+        except Exception as exc:
+            say(f'heldout step={step} ERROR {type(exc).__name__}: {str(exc)[:300]}')
+            traceback.print_exc()
+
+    def reserve(self) -> float:
+        """Seconds kept free for one more evaluation: the quickest one so far, so a single slow one does not stop
+        the training early."""
+        return min(self.costs) if self.costs else 0.0
+
+    def finish(self, last_step: int) -> None:
+        """Evaluate the last step if no Nth step did, pick the lowest point, and judge the curve. It also runs while a
+        training error is on its way up, so it must not raise in its place."""
+        if last_step:
+            self.after_step(last_step, last=True)
+        try:
+            self.judge(last_step)
+        except Exception as exc:
+            CHECKS['heldout_curve'] = False
+            REASONS['heldout_curve'] = f'{type(exc).__name__}: {str(exc)[:120]}'
+            say(f'heldout_curve ERROR {type(exc).__name__}: {str(exc)[:300]}')
+            traceback.print_exc()
+            keep_record()
+
+    def judge(self, last_step: int) -> None:
+        best = best_row(self.rows)
+        RECORD['heldout_best'] = best and {'step': best['step'], 'loss': best['loss'], 'ratio': best['ratio']}
+        base = RECORD.get('heldout_base', {})
+        failed = [f'step 0: {base["error"][:120]}'] if 'error' in base else []
+        failed += [f'step {r["step"]}: {r["error"][:120]}' for r in self.rows if 'error' in r]
+        if not any('loss' in r and 'error' not in r for r in self.rows):
+            failed.append('no evaluation with the adapter succeeded')
+        CHECKS['heldout_curve'] = not failed
+        if failed:
+            REASONS['heldout_curve'] = '; '.join(failed)
+        errors = RECORD.get('checkpoint_errors', [])
+        CHECKS['checkpoints'] = not errors
+        if errors:
+            REASONS['checkpoints'] = '; '.join(f'step {e["step"]}: {e["error"][:120]}' for e in errors)
+        kept = sorted((p for p in (OUT / 'checkpoints').glob('step-*') if p.name[5:].isdigit()),
+                      key=lambda p: int(p.name[5:]))
+        RECORD['folders'] = {'adapter': last_step, **{f'checkpoints/{p.name}': int(p.name[5:]) for p in kept}}
+        if best is None:
+            say('best none (no held-out evaluation with the adapter succeeded)')
+        else:
+            say(f'best step={best["step"]} loss={best["loss"]:.4f} ratio={fmt(best["ratio"])}')
+        keep_record()
+
+    def restore_best(self, step: int) -> None:
+        """Put the weights of STEP, the lowest point, back into the model, for the export to adapter_best/."""
+        import torch
+        if self.best_weights is None or self.best_step != step:
+            raise RuntimeError(f'the weights of step {step} were not kept (kept: step {self.best_step})')
+        params = dict(self.model.named_parameters())
+        missing = sorted(set(self.best_weights) - set(params))
+        if missing:
+            raise RuntimeError(f'{len(missing)} kept weights have no parameter, first {missing[0]}')
+        with torch.no_grad():
+            for name, weight in self.best_weights.items():
+                params[name].copy_(weight.to(params[name].device))
+
+
+def train_steps(name: str, tl, peft_model, windows: list[dict], shapes: dict, settings: dict, args,
+                deadline: float | None = None, curve: HeldoutCurve | None = None) -> list[dict]:
     """tl.train under the time guard; the rows of steps.jsonl. A stop by the guard is the reason of NAME."""
     planned = planned_steps(tl, windows, settings)
     say(f'{name} windows={len(windows)} planned_steps={planned} settings={settings}')
+    if curve is not None:
+        settings = {**settings, 'save_every': 0}
     try:
         RECORD[name] = tl.train(peft_model, windows, settings, OUT, shapes,
-                                on_step=train_guard(planned, deadline_of(args)))
+                                on_step=train_guard(planned, deadline_of(args) if deadline is None else deadline,
+                                                    curve))
     except BaseException:
         # The next stage exports what the steps so far trained; the partial gradients only take memory.
         peft_model.zero_grad(set_to_none=True)
@@ -365,42 +588,86 @@ def overfit(tl, peft_model, windows: list[dict], shapes: dict, args) -> None:
     CHECKS['overfit'] = ok
 
 
-def run_training(tl, peft_model, windows: list[dict], shapes: dict, args) -> None:
+def run_training(tl, peft_model, windows: list[dict], shapes: dict, args, curve: HeldoutCurve | None = None) -> None:
     settings = {**{k: getattr(args, k) for k in TRAIN_KEYS}, 'base_name': args.base_name, 'time_limit_hours': None}
-    rows = train_steps('train', tl, peft_model, windows, shapes, settings, args)
+    # Taken before the base evaluation, so that its time counts toward --train-minutes too.
+    deadline = deadline_of(args)
+    if curve is not None:
+        curve.measure_base()
+    try:
+        rows = train_steps('train', tl, peft_model, windows, shapes, settings, args, deadline, curve)
+    except Exception:
+        if curve is not None:
+            curve.finish(RECORD.get('train_steps', 0))
+        raise
+    if curve is not None:
+        curve.finish(RECORD.get('train_steps', 0))
     losses = [r['loss'] for r in rows]
     CHECKS['train'] = RECORD['train']['stop'] == 'plan' and bool(losses) and all(math.isfinite(x) for x in losses)
 
 
-def export(tl, peft_model, shapes: dict, args, sample: dict) -> None:
-    """The checked export to OUT/adapter, compared with the organizers' sample; then the trained weights are rounded
-    to the exported values, so the canary and the held-out loss measure the export."""
-    adapter = OUT / 'adapter'
+def export(tl, peft_model, shapes: dict, args, sample: dict, folder: str = 'adapter') -> None:
+    """The checked export to OUT/FOLDER, compared with the organizers' sample; then the trained weights are rounded
+    to the exported values, so the canary and the held-out loss measure the export. The names of the checks, the
+    record and the lines end in _best for adapter_best."""
+    end = '' if folder == 'adapter' else '_best'
+    adapter = OUT / folder
     stats = tl.checked_export(peft_model, adapter, args.base_name, args.rank, args.alpha, shapes)
-    RECORD['export'] = stats
-    CHECKS['export'] = stats['parameters'] == RECORD.get('targets', {}).get('trainable')
-    say(f'export tensors={stats["tensors"]} parameters={stats["parameters"]} bytes={stats["bytes"]} '
-        f'sha256={stats["sha256"]} {"ok" if CHECKS["export"] else "FAIL"}')
+    RECORD[f'export{end}'] = stats
+    CHECKS[f'export{end}'] = stats['parameters'] == RECORD.get('targets', {}).get('trainable')
+    say(f'export{end} tensors={stats["tensors"]} parameters={stats["parameters"]} bytes={stats["bytes"]} '
+        f'sha256={stats["sha256"]} {"ok" if CHECKS[f"export{end}"] else "FAIL"}')
     problems = tl.adapter_problems(adapter, shapes, sample)
-    RECORD['problems'] = problems
-    CHECKS['compare'] = not problems
+    RECORD[f'problems{end}'] = problems
+    CHECKS[f'compare{end}'] = not problems
     if problems:
-        REASONS['compare'] = f'{len(problems)} problems against the sample'
-    say('compare problems=0 ok' if not problems else f'compare problems={len(problems)}: ' + ' | '.join(problems[:3]))
+        REASONS[f'compare{end}'] = f'{len(problems)} problems against the sample'
+    say(f'compare{end} problems=0 ok' if not problems
+        else f'compare{end} problems={len(problems)}: ' + ' | '.join(problems[:3]))
     tl.round_adapter(peft_model)
 
 
-def canary(tl, peft_model, prompts: list[dict]) -> None:
+def canary(tl, peft_model, prompts: list[dict], folder: str = 'adapter') -> None:
     """canary_peft.json as train_lora.py canary writes it, with r and lora_alpha of the exported config, which
-    adapter_gate.py g3 holds against the served adapter."""
-    config = json.loads((OUT / 'adapter' / 'adapter_config.json').read_text())
+    adapter_gate.py g3 holds against the served adapter; canary_peft_best.json for adapter_best."""
+    end = '' if folder == 'adapter' else '_best'
+    config = json.loads((OUT / folder / 'adapter_config.json').read_text())
     settings = {'r': config.get('r'), 'lora_alpha': config.get('lora_alpha')}
     rows = [{**row, **settings} for row in tl.canary(peft_model, prompts)]
-    (OUT / 'canary_peft.json').write_text(json.dumps(rows, indent=1) + '\n')
+    (OUT / f'canary_peft{end}.json').write_text(json.dumps(rows, indent=1) + '\n')
     for r in rows:
-        say(f'canary {r["name"]} tokens={r.get("tokens")} base_top1={r["base"]["ids"][0]} '
+        say(f'canary{end} {r["name"]} tokens={r.get("tokens")} base_top1={r["base"]["ids"][0]} '
             f'adapter_top1={r["adapter"]["ids"][0]} shift_max={r["shift_max"]:.4f}')
-    CHECKS['canary'] = bool(rows) and len(rows) == len(prompts)
+    CHECKS[f'canary{end}'] = bool(rows) and len(rows) == len(prompts)
+
+
+def export_best(tl, peft_model, curve: HeldoutCurve, shapes: dict, args, sample: dict) -> bool:
+    """The adapter of the lowest held-out point to OUT/adapter_best when that is not the last step; True when the
+    folder was written. Its export must equal the checkpoint of the same step byte for byte."""
+    best, last = RECORD.get('heldout_best'), RECORD.get('train_steps')
+    if best is None:
+        CHECKS['best'] = False
+        REASONS['best'] = 'no held-out evaluation with the adapter succeeded'
+        return False
+    if best['step'] == last:
+        say(f'best step={last} is the last step: adapter/ holds it, no adapter_best/')
+        CHECKS['best'] = True
+        return False
+    curve.restore_best(best['step'])
+    export(tl, peft_model, shapes, args, sample, 'adapter_best')
+    RECORD.setdefault('folders', {})['adapter_best'] = best['step']
+    row = next(r for r in curve.rows if r['step'] == best['step'])
+    if 'checkpoint_sha256' in row:
+        same = row['checkpoint_sha256'] == RECORD['export_best']['sha256']
+        say(f'best adapter_best/ holds step {best["step"]}: sha256 '
+            f'{"equal to" if same else "DIFFERENT from"} {row["checkpoint"]}')
+        if not same:
+            CHECKS['export_best'] = False
+            REASONS['export_best'] = f'sha256 differs from {row["checkpoint"]}'
+    else:
+        say(f'best adapter_best/ holds step {best["step"]}: no checkpoint of it to compare with')
+    CHECKS['best'] = True
+    return True
 
 
 def heldout(tl, peft_model, windows: list[dict], args) -> None:
@@ -443,6 +710,8 @@ def expected_stages(args, ctx: dict | None) -> list[str]:
     names += ['overfit' if args.mode == 'probe' else 'train', 'export', 'compare', 'canary']
     if ctx is not None and ctx['heldout'] is not None:
         names.append('heldout')
+    if getattr(args, 'eval_every', 0):
+        names += ['heldout_curve', 'best']
     return names
 
 
@@ -462,14 +731,20 @@ def session(args, ctx: dict) -> None:
     peft_model, shapes = attached
     if args.lengths:
         stage('measure', measure, tl, peft_model, ctx['train'], args)
+    curve = None
     if args.mode == 'probe':
         stage('overfit', overfit, tl, peft_model, ctx['train'], shapes, args)
     else:
-        stage('train', run_training, tl, peft_model, ctx['train'], shapes, args)
+        if args.eval_every:
+            curve = guarded('heldout_curve', HeldoutCurve, tl, peft_model, ctx['heldout'], shapes, args)
+        stage('train', run_training, tl, peft_model, ctx['train'], shapes, args, curve)
     stage('export', export, tl, peft_model, shapes, args, ctx['sample'])
     stage('canary', canary, tl, peft_model, ctx['prompts'])
     if ctx['heldout'] is not None:
         stage('heldout', heldout, tl, peft_model, ctx['heldout'], args)
+    # After the stages that measure the last step, since this loads the weights of the best one into the model.
+    if curve is not None and stage('best', export_best, tl, peft_model, curve, shapes, args, ctx['sample']):
+        stage('canary_best', canary, tl, peft_model, ctx['prompts'], 'adapter_best')
 
 
 def finish(args, ctx: dict | None) -> str:
@@ -480,7 +755,10 @@ def finish(args, ctx: dict | None) -> str:
             REASONS.setdefault(name, 'did not run')
     RECORD['verdict'] = verdict_line(CHECKS, REASONS)
     keep_record(finished=True)
-    say(f'{RECORD["verdict"]} minutes={minutes():.1f} {card_memory()}')
+    best = ''
+    if getattr(args, 'eval_every', 0):
+        best = f' best={RECORD["heldout_best"]["step"] if RECORD.get("heldout_best") else "none"}'
+    say(f'{RECORD["verdict"]}{best} minutes={minutes():.1f} {card_memory()}')
     return RECORD['verdict']
 
 
@@ -529,7 +807,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     t.add_argument('--steps', type=int, default=None)
     t.add_argument('--crop', type=int, default=None, help='keep the last N tokens of each window')
     t.add_argument('--save-every', type=int, default=200)
+    t.add_argument('--eval-every', type=int, default=0,
+                   help='held-out loss and a kept checkpoint every N optimizer steps and at the last; 0: only at the '
+                        'end, as before')
+    t.add_argument('--eval-windows', type=int, default=None,
+                   help='the first M held-out windows in file order for --eval-every (default: all)')
     args = ap.parse_args(argv)
+    if args.mode == 'train':
+        if args.eval_every < 0:
+            ap.error(f'--eval-every {args.eval_every}: expected 0 or a positive step count')
+        if args.eval_windows is not None and (args.eval_windows < 1 or not args.eval_every):
+            ap.error(f'--eval-windows {args.eval_windows}: expected a positive count, with --eval-every')
     args.heldout_given = args.heldout is not None
     if args.heldout is None:
         args.heldout = str(HERE / 'heldout.jsonl')
@@ -551,6 +839,10 @@ def main(argv: list[str] | None = None) -> int:
     left = used(OUT)
     if left:
         say(f'verdict FAIL out ({OUT} already holds {" and ".join(left)} of an earlier run; give a new --out)')
+        return 1
+    if getattr(args, 'eval_every', 0) and (args.no_heldout or not Path(args.heldout).exists()):
+        why = '--no-heldout is given' if args.no_heldout else f'{args.heldout} does not exist'
+        say(f'verdict FAIL eval_every (--eval-every {args.eval_every} measures the held-out loss, and {why})')
         return 1
     ctx = None
     try:

@@ -111,6 +111,51 @@ no stage starts after minute 40 of the run. Together they leave time for the exp
    held-out loss with the adapter at least 5 percent below the base. That gate and the serving canary run on Kaggle;
    they are not covered here.
 
+### The held-out curve and the best step (`--eval-every`)
+
+The end of a run can be past its best point. `--eval-every N` measures the held-out loss during the run, so the
+adapter of the lowest point can be kept.
+
+- `--eval-every N`: the held-out loss every N optimizer steps and at the last step, also when the time guard stops
+  the run. `0`, the default, keeps the run as it was. The run is refused when it has no held-out file.
+- `--eval-windows M`: the first M held-out windows in file order. The default is all of them. `--crop` applies to
+  them as it does to the training windows.
+- For the small model, 2 epochs with accumulation 4 on its 517 windows is 260 steps. Add
+  `--accum 4 --eval-every 20 --base-name google/gemma-4-e4b-it-qat-w4a16-ct`. That is 14 passes over the 24
+  held-out windows (209,781 tokens): one for the base, then steps 20, 40 and so on up to 260. On the Kaggle L4 the
+  forward pass ran at about 2,000 tokens per second, so each pass takes about 2 minutes and the 14 take about
+  25 minutes. `--train-minutes` already counts the evaluations: give it the training time plus these
+  25 minutes, or the guard stops the run before its last steps.
+
+The lines to read:
+
+- `rent: heldout step=0 loss=<base> seconds=<t>`: the base model with the adapter off, once, before step 1.
+- `rent: heldout step=<S> loss=<L> base=<B> ratio=<L/B> seconds=<t>`: the adapter at step S. A ratio below 1 means
+  the adapter beats the base on these windows. Gate G3 needs 0.95 or lower. An evaluation that fails prints
+  `heldout step=<S> ERROR ...` and the training goes on.
+- `rent: best step=<S> loss=<L> ratio=<R>`: the lowest point. On a tie the earlier step wins.
+- Then either `rent: best step=<S> is the last step: adapter/ holds it, no adapter_best/`, or `export_best ... ok`,
+  `compare_best problems=0 ok`, `best adapter_best/ holds step <S>: sha256 equal to checkpoints/step-<S>` and five
+  `canary_best` rows.
+- The verdict line ends in `best=<S>`.
+
+Which adapter goes on: **the adapter of the best step**. That is `adapter_best/` when it exists, with
+`canary_peft_best.json` as its canary. When the best step is the last one, it is `adapter/`. If `export_best`,
+`compare_best` or `canary_best` failed, or the run ended before `adapter_best/` was written (for example when
+the best stage was skipped past the time limit), `adapter_best/` is not used: take `checkpoints/step-<S>/`,
+which holds the same export of that step and which `rent.json` names under `folders`, run
+`train_lora.py check` on it, and make its canary with `train_lora.py canary` before the machine is removed.
+`adapter/` holds the last step and goes on only when the last step is the best one.
+
+Every evaluation leaves a kept checkpoint under `checkpoints/step-<S>/`. `--save-every` checkpoints keep their
+rotation: the latest two that are not evaluation checkpoints stay. A step that is both is one folder, and it is
+kept. One checkpoint of rank 16 takes 69.9 MB for the small model (258 modules). For the 31B model it is about
+229 MB for the 380 modules its config gives, and about 247 MB for 410. A small-model run evaluated every 20 steps
+keeps 13 checkpoints, about 0.9 GB.
+
+`rent.json` holds `eval_every`, `eval_windows`, `heldout_base`, `heldout_curve` (one row per evaluation, with its
+checkpoint, or `error` when it failed), `heldout_best` and `folders` (which folder holds which step).
+
 ## When a step fails
 
 | Where | What it prints | What to do |
