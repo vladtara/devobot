@@ -30,7 +30,8 @@ def main() -> None:
         for p in sorted(q for q in root.iterdir() if q.is_file()):
             size = p.stat().st_size
             small = p.suffix != '.safetensors' and size < SMALL
-            print(f'modelfiles: {root.relative_to(INPUT)}/{p.name} {size} {sha256(p) if small else "not hashed"}')
+            # The weights are hashed too: a rented machine takes them from another host, and they must be the same.
+            print(f'modelfiles: {root.relative_to(INPUT)}/{p.name} {size} {sha256(p)}', flush=True)
             if small:
                 shutil.copy2(p, target / p.name)
 

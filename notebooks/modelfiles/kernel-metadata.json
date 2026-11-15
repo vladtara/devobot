@@ -10,5 +10,8 @@
   "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [],
-  "model_sources": ["google/gemma-4/other/gemma-4-e4b-it-qat-w4a16-ct/2"]
+  "model_sources": [
+    "google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+    "google/gemma-4/other/gemma-4-e4b-it-qat-w4a16-ct/2"
+  ]
 }

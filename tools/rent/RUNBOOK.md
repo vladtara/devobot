@@ -137,3 +137,18 @@ no stage starts after minute 40 of the run. Together they leave time for the exp
 2. `wipe`: it stops the remote runs that are still alive and removes the work folder, which holds the weights, the
    data, the virtual environment and the caches. It prints the size it removed and `removed /workspace/devobot`.
 3. Tell the owner to stop the machine and delete its volume at the provider.
+
+## Hashes the downloaded model must have
+
+Read on 2026-11-15 15:24 UTC: a Kaggle CPU kernel (`notebooks/modelfiles`) hashed the model files the competition mounts, and the public file list of Hugging Face gives the same sha256 and size for the weights and the tokenizer. Compare the `sha256  name` rows that setup prints with these before any probe or training; a different weight file means training on weights the scorer does not serve.
+
+| Model | File | Bytes | sha256 |
+|---|---|---|---|
+| `google/gemma-4-31B-it-qat-w4a16-ct` | `model.safetensors` | 23,265,352,448 | `1b9b1d622a93f02c0d33f98e502f233b5d707443af6ddc464ed0bf5498506c20` |
+| `google/gemma-4-E4B-it-qat-w4a16-ct` | `model.safetensors` | 11,513,861,828 | `19d89d2a4b3e401a3eae75ec08ab112810421a036c91d8c8226b686be7fe0c5d` |
+| both | `tokenizer.json` | 32,169,626 | `cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f` |
+| 31B | `config.json` | 18,711 | `b100d85e571c25b688e82919d819253063a1defb0e6cee3b9b1c1fbad99bd0c2` |
+
+The chat template and `tokenizer_config.json` of Hugging Face differ from the mounted ones (18,683 against 16,934 bytes for the 31B template). That does not touch training: the windows are rendered on this machine with the template copied out of the kernel, and the rented machine receives token ids.
+
+The probe hour is capped at 12 dollars (gate G3, item 2 of the plan).
