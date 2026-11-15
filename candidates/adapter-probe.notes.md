@@ -109,3 +109,18 @@ What this fixes for the later phases:
 - KV cache: 37,344 tokens with one adapter, 36,400 with three. Below 48,000, so the paired runs of Phase 4 use concurrency 2 or 1.
 
 Not shown by this gate: a session of the agent that works through an adapter of normal strength (the only adapter sessions ran with the garbling one). The first trained adapter's canary shows that.
+
+## Probe on the small model (E4B), rule written 2026-11-15 05:11 UTC, before the session
+
+Why now: the large-model adapter is stopped by G1 (`candidates/adapter-pilot.notes.md`), and teacher sessions are being collected for a small-model adapter. Whether our kernel and the scorer's build serve a LoRA on E4B is not established (bonus plan, "Not established"). If they do not, the collection stops.
+
+Session: one `--probe-only` session on `devobot-eval-b`, entry `results/candidates/e4b-probe/submission.zip` (config `candidates/e4b-t0v3`, agent names `r16a1`), two random-weight adapters built by `tools/adapter_probe.py build` from the E4B config of the Kaggle model source (config.json sha256 7f0cd2d1...93d3, 42 layers, global layers 5, 11, 17, 23, 29, 35, 41): `r16a1` and `r16a4` (rank 16, alpha 1 and 4), layers 0, 1, 20, 39, 40, all sliding, because the trained adapter leaves the attention of the global layers out. Their shapes agree with `train_lora.config_shapes` on the same config. This is also the first run of E4B on our kernel.
+
+Estimate 10 minutes, about 0.35 quota-hours; kernel limit 0.34 hours (about 0.68 quota-hours); quota left 0.99.
+
+Reading, by the terms of the third amendment above:
+
+- **Pass:** the server starts with the adapters and at least one adapter is effective (effect above 1.5 times the noise floor on at least three of the five prompts, not too strong by the reader) and stable (own noise at most 3 times the floor on at least three prompts). The slowdown at one stream is recorded and sets the small model's time figures.
+- **One repeat, only from the quota refresh on 11-21:** the server does not start and the log names an adapter file or a shape (a format error of ours), or both adapters are too strong or too weak (a repeat at another alpha).
+- **Stop the small-model adapter:** the server starts and neither adapter moves the output (a silent no-op), or the build refuses adapters on this model class. The data runs in flight are left to finish (their caps sum to 10 dollars); no further teacher money is spent.
+- A failure that has nothing to do with adapters (E4B itself does not start, a kernel fault) is not read; it is fixed and repeated after the refresh.
