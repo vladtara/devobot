@@ -812,6 +812,14 @@ def keep_the_scored_runs_of_2026_11_13(pack, monkeypatch, *further: dict) -> Non
                         lambda path: [e for e in load(path) if e['ref'] in ('58218140', '58288400')] + list(further))
 
 
+def keep_the_scored_runs_of_2026_11_14(pack, monkeypatch) -> None:
+    """The three runs on file that day. The run of 2026-11-15 at 4.7 min moves the cap that counts for caps above it,
+    so the 12 h boundary this test pins is no longer the one the live file gives."""
+    load = pack.load_scored_runs
+    refs = ('58218140', '58288400', '58324823')
+    monkeypatch.setattr(pack, 'load_scored_runs', lambda path: [e for e in load(path) if e['ref'] in refs])
+
+
 def further_v3_run(pack, ref: str, cap: float, hours: float, without: tuple[str, ...] = ()) -> dict:
     """One more scored run of the v3 config and limits: the entry of 58288400 with another ref, cap and interval, less
     the keys in `without`."""
@@ -1040,9 +1048,10 @@ def test_regression_on_the_real_scored_runs_the_v3_k40_folder_is_eligible_up_to_
                                                                                      eligible):
     if not V3_TIMING.exists():
         pytest.skip('the dev timing file is not in this checkout')
-    # All three entries of the default file count. 58324823 at 4.4 min is the cap that counts and its night the
+    # The three entries on file on 2026-11-14 count. 58324823 at 4.4 min is the cap that counts and its night the
     # slowest: 11.9367 h at 4.8 min is under the limit of 12 h (ADR-012, amendment of 2026-11-14), 12.0367 h at
     # 4.85 min is over it.
+    keep_the_scored_runs_of_2026_11_14(pack, monkeypatch)
     sub = tmp_path / 'v3-k40'
     shutil.copytree(ROOT / 'candidates' / 'v3-k40-cap45', sub)
     set_budget(sub, max_time_minutes=minutes)
