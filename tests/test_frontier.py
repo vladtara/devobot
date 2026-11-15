@@ -59,6 +59,16 @@ def test_kept_needs_last_edit_within_call_limit_and_cap():
     assert cell([both, inside], cap=2.0, calls=7).lost[0]['cut_by'] == 'time+calls'
 
 
+def test_kept_ids_are_the_resolved_tasks_the_cell_did_not_lose():
+    base = dict(agent_s=300.0, duration_s=310.0, responses=ten_calls())
+    tasks = [task('a', edit=(50.0, 3), **base), task('b', edit=(100.0, 8), **base),
+             task('c', edit=(130.0, 6), **base), task('d', resolved=False, edit=(50.0, 3), **base)]
+    out = cell(tasks, cap=2.0, calls=7)
+    assert frontier.kept_ids(tasks, out) == {'a'} and len(frontier.kept_ids(tasks, out)) == out.kept
+    full = cell(tasks, cap=5.0, calls=10)
+    assert frontier.kept_ids(tasks, full) == {'a', 'b', 'c'} == {t.id for t in tasks if t.resolved}
+
+
 def test_edit_at_the_cap_is_not_kept():
     t = task(edit=(120.0, 3), responses=ten_calls())
     assert cell([t, t], cap=2.0, calls=10).kept == 0

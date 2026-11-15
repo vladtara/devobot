@@ -4,6 +4,7 @@ import pytest
 
 import adapter_gate as ag
 import devset_kernel as dk
+import frontier
 import train_render as tr
 
 
@@ -775,3 +776,313 @@ def test_plain_tool_calls_are_the_served_call_form_not_any_word_call(tmp_path):
                 'Now <|tool_call>', 'call: maybe']
     write_trace(tmp_path, 'a__b-1', [trace_step(m, 'text') for m in messages])
     assert ag.trace_stats('on', tmp_path)['plain_tool_calls'] == 2
+
+
+def arm_task(tid, agent_s, edit=None, resolved=None):
+    """A replayable task 10 s longer than its agent time; resolved by default when it has a last source edit."""
+    return frontier.Task(tid, edit is not None if resolved is None else resolved, agent_s, agent_s + 10.0,
+                         [] if edit is None else [edit + 1.0], [], None if edit is None else frontier.Edit(edit, 1))
+
+
+def arm(tasks, cap=8.0, calls=40):
+    return frontier.Run('arm', tasks, 300.0, cap, calls, 60)
+
+
+def same_arm(agent_s, edits=(100.0,) * 4):
+    return arm([arm_task(f't{i}', agent_s, e) for i, e in enumerate(edits)])
+
+
+def test_g4_reads_an_equally_fast_adapter_at_the_base_cap():
+    draw = ag.equal_time(same_arm(200.0), same_arm(200.0), 4.0, 0.8, 500.0, 500.0)
+    assert draw['c_b'] == 5.0 and draw['c_a'] == 5.0 and draw['startup_per_task_s'] == 0.0
+    assert draw['b'] == draw['c'] == [] and draw['margin'] == 0 and draw['sign_p'] == 1.0
+
+
+def test_g4_gives_a_slower_adapter_a_lower_cap():
+    # Base mean 210 s at 4 min; the adapter's 260 s sessions fit 210 only when cut at 200 s, so at 3.30 min (198 s).
+    draw = ag.equal_time(same_arm(200.0), same_arm(260.0), 4.0, 1.0, 0.0, 0.0)
+    assert draw['base_mean_s'] == 210.0 and draw['c_a'] == pytest.approx(3.30)
+    assert draw['adapter_mean_s'] == pytest.approx(208.0)
+
+
+def test_g4_gives_an_adapter_with_a_longer_start_up_a_lower_cap():
+    # 1,200 s more start-up is 10 s per task of 120: the adapter's sessions must fit 200 s, so 3.15 min (189 s).
+    draw = ag.equal_time(same_arm(200.0), same_arm(200.0), 4.0, 1.0, 300.0, 1500.0)
+    assert draw['startup_per_task_s'] == 10.0 and draw['c_a'] == pytest.approx(3.15)
+
+
+def test_g4_reads_an_adapter_no_cap_can_save_as_unable_to_match():
+    draw = ag.equal_time(same_arm(200.0), same_arm(200.0), 4.0, 1.0, 0.0, 120 * 300.0)
+    assert draw['c_a'] is None and draw['margin'] is None and draw['b'] == draw['c'] == []
+    assert draw['lowest_cap_tried'] == pytest.approx(1.0)
+    assert ag.first_draw_row(draw['margin'], 30.0) == ag.STOP_FOR_GOOD
+    assert ag.both_draws_row(draw['margin'], 9) == ag.NO_GAIN
+
+
+def test_g4_counts_b_and_c_at_the_two_caps():
+    base = arm([arm_task('t0', 200.0, 100.0), arm_task('t1', 200.0, 199.0), arm_task('t2', 200.0, resolved=False),
+                arm_task('t3', 200.0, 150.0)])
+    # The slower adapter is read at 3.30 min (198 s): its edit of t1 at 199 s is cut, t2 it resolves.
+    adapter = arm([arm_task('t0', 260.0, 100.0), arm_task('t1', 260.0, 199.0), arm_task('t2', 260.0, 50.0),
+                   arm_task('t3', 260.0, 150.0)])
+    draw = ag.equal_time(base, adapter, 4.0, 1.0, 0.0, 0.0)
+    assert draw['b'] == ['t2'] and draw['c'] == ['t1'] and draw['margin'] == 0
+    assert draw['base_full'] == {'cap_min': 8.0, 'kept': 3} and draw['adapter_full'] == {'cap_min': 8.0, 'kept': 4}
+
+
+@pytest.mark.parametrize('margin, quota, reading', [
+    (4, None, ag.SECOND_DRAW), (3, None, ag.IF_QUOTA), (1, None, ag.IF_QUOTA), (3, 7.0, ag.SECOND_DRAW),
+    (1, 6.9, ag.STOP), (0, None, ag.STOP_FOR_GOOD), (0, 30.0, ag.STOP_FOR_GOOD), (-2, None, ag.STOP_FOR_GOOD),
+    (None, None, ag.STOP_FOR_GOOD)])
+def test_g4_first_draw_table(margin, quota, reading):
+    assert ag.first_draw_row(margin, quota) == reading
+
+
+@pytest.mark.parametrize('first, second, reading', [
+    (4, 3, ag.STEP), (5, 2, ag.STEP), (3, 3, ag.SMALL), (2, 1, ag.SMALL), (1, 1, ag.NO_GAIN), (2, 0, ag.NO_GAIN),
+    (6, 1, ag.NO_GAIN), (1, 6, ag.NO_GAIN), (5, 1, ag.SMALL), (4, -1, ag.NO_GAIN), (7, 0, ag.NO_GAIN),
+    (None, 4, ag.NO_GAIN)],
+    ids=['sum 7', 'sum 7 draw 2', 'sum 6', 'sum 3', 'sum 2', 'sum 2 draw 0', 'sum 7 a draw below 2',
+         'sum 7 the first draw below 2', 'sum 6 a draw of 1', 'sum 3 a draw below 1', 'sum 7 a draw of 0',
+         'cannot match'])
+def test_g4_both_draws_table(first, second, reading):
+    assert ag.both_draws_row(first, second) == reading
+
+
+def test_sign_test_matches_the_notes():
+    assert ag.sign_test(4, 1) == 0.375 and round(ag.sign_test(7, 1), 3) == 0.07
+    assert ag.sign_test(0, 0) == 1.0 and ag.sign_test(3, 3) == 1.0 and ag.sign_test(1, 4) == 0.375
+
+
+PATCH = 'diff --git a/pkg/mod.py b/pkg/mod.py\n--- a/pkg/mod.py\n+++ b/pkg/mod.py\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+UNKNOWN_TOOL = {'status': 'error', 'error_message': "Tool 'grep' not found. Available tools: run_command"}
+MISSING_ARGUMENT = {'status': 'error', 'error_message': 'Invoking `edit_file()` failed as the following mandatory '
+                                                        'input parameters are not present: filepath'}
+
+
+def write_arm(root, name, tasks, cap=8.0, calls=40, startup=400.0, no_calls=(), turns=60):
+    """A pulled run that tools/report.py and frontier.load_run both read. tasks: (id, agent_s, edit issue or None,
+    resolved or None for 'has an edit') or dicts with those keys and optional patch (bool), errors (tool name and
+    result of extra failed calls)."""
+    out = root / name / 'output'
+    results = out / 'results'
+    (results / 'traces').mkdir(parents=True)
+    (results / 'patches').mkdir()
+    lines, per_task, rows = [], [], []
+    budgets = {'timeout_seconds': 120, 'max_tool_calls': calls, 'max_time_minutes': cap, 'max_turns': turns}
+    for k, t in enumerate(tasks):
+        if not isinstance(t, dict):
+            t = dict(zip(('id', 'agent_s', 'edit', 'resolved'), t))
+        resolved = t['edit'] is not None if t.get('resolved') is None else t['resolved']
+        steps = [{'step_id': 1, 'source': 'user', 'message': 'task',
+                  'extra': {'event_type': 'task_prompt', 'timestamp': 1000.0}}]
+        calls_made = [('read_file', {'filepath': 'pkg/mod.py'}, 1.0, {'status': 'ok'})]
+        calls_made += [(tool, {}, 2.0 + i, e) for i, (tool, e) in enumerate(t.get('errors', ()))]
+        if t['edit'] is not None:
+            calls_made.append(('edit_file', {'filepath': 'pkg/mod.py', 'old_string': 'a', 'new_string': 'b'},
+                               t['edit'], {'status': 'ok'}))
+        for i, (tool, args, issue, result) in enumerate(calls_made, start=2):
+            steps.append({'step_id': i, 'source': 'agent',
+                          'tool_calls': [{'function_name': tool, 'arguments': args,
+                                          'extra': {'timestamp': 1000.0 + issue}}],
+                          'observation': {'content': json.dumps(result),
+                                          'extra': {'tool_name': tool, 'timestamp': 1000.0 + issue + 0.5}}})
+        (results / 'traces' / f'trace_{t["id"]}.json').write_text(json.dumps({'steps': steps}))
+        patched = t.get('patch', True)
+        if patched:
+            (results / 'patches' / f'{t["id"]}.patch').write_text(PATCH)
+        lines.append(json.dumps({'instance_id': t['id'], 'resolved': resolved, 'task_index': k,
+                                 'agent_patch_size': len(PATCH) if patched else 0,
+                                 'duration_seconds': t['agent_s'] + 10.0,
+                                 'total_llm_calls': 0 if t['id'] in no_calls else 3, 'tool_calls': len(calls_made)}))
+        per_task.append({'id': t['id'], 'agent_s': t['agent_s'], 'agent_error': None, 'patch_submitted': True})
+        rows.append({'id': t['id'], 'resolved': resolved, 'agent_s': t['agent_s'], 'duration_s': t['agent_s'] + 10.0})
+    (results / 'task_results.jsonl').write_text('\n'.join(lines) + '\n')
+    (results / 'run_meta.json').write_text(json.dumps({
+        'label': name, 'run_cfg': {'concurrency': 3, 'task_ids': [r['id'] for r in rows]}, 'vllm_startup_s': startup,
+        'budgets': budgets, 'recording': {'agent_hook': True}, 'per_task': per_task}))
+    (results / 'llm_calls.json').write_text(json.dumps([{'completion_tokens': 100, 'latency_s': 4.0}]))
+    (out / 'report.json').write_text(json.dumps({'tasks': rows}))
+    (out / 'timing_meta.json').write_text(json.dumps({'label': name, 'vllm_startup_s': startup, 'pre_vllm_s': 0.0,
+                                                      'budgets': budgets}))
+    return out
+
+
+def plain_tasks(gained=0, lost=0, agent_s=200.0):
+    """Ten tasks: t0 to t3 resolved by both arms, then GAINED tasks only this arm resolves and LOST tasks it fails."""
+    tasks = [(f't{i}', agent_s, 100.0) for i in range(4)]
+    tasks += [(f'g{i}', agent_s, 100.0 if i < gained else None) for i in range(4)]
+    tasks += [(f'l{i}', agent_s, None if i < lost else 100.0) for i in range(2)]
+    return tasks
+
+
+def g4(tmp_path, base, adapter, *extra, cap='4.0', factor='1.0'):
+    argv = ['g4', '--base', str(base), '--adapter', str(adapter), '--entered-cap-min', cap, '--stream-factor', factor,
+            '--startup-base', '400', '--startup-adapter', '400', *extra]
+    with pytest.raises(SystemExit) as stop:
+        ag.main(argv)
+    return stop.value.code
+
+
+def test_g4_cli_reads_a_draw_and_writes_json(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks(gained=4))
+    dest = tmp_path / 'g4.json'
+    assert g4(tmp_path, base, adapter, '--json', str(dest)) == ag.G4_EXIT_CODES[ag.SECOND_DRAW]
+    out = capsys.readouterr().out
+    assert 'C_b = 4 / 1 = 4.000 min' in out and 'C_a = 4.000 min' in out and 'b 4 ' in out and 'b - c = 4' in out
+    assert 'Health: healthy' in out and 'first draw (E1): b - c 4: second draw' in out and 'G4: second draw' in out
+    saved = json.loads(dest.read_text())
+    assert saved['reading'] == ag.SECOND_DRAW and saved['draws'][0]['b'] == ['g0', 'g1', 'g2', 'g3']
+
+
+def test_g4_cli_states_the_quota_condition_or_applies_it(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks(gained=3, lost=1))
+    assert g4(tmp_path, base, adapter) == ag.G4_EXIT_CODES[ag.IF_QUOTA]
+    assert '7 quota-hours are free' in capsys.readouterr().out
+    assert g4(tmp_path, base, adapter, '--free-quota-hours', '6.5') == ag.G4_EXIT_CODES[ag.STOP]
+    assert g4(tmp_path, base, adapter, '--free-quota-hours', '7') == ag.G4_EXIT_CODES[ag.SECOND_DRAW]
+
+
+def test_g4_cli_reads_both_draws(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks(gained=4))
+    second = write_arm(tmp_path, 'adapter2', plain_tasks(gained=3))
+    code = g4(tmp_path, base, adapter, '--draw2-base', str(base), '--draw2-adapter', str(second),
+              '--draw2-stream-factor', '1.0', '--draw2-startup-base', '400', '--draw2-startup-adapter', '400')
+    out = capsys.readouterr().out
+    assert code == ag.G4_EXIT_CODES[ag.STEP] and 'draw 2' in out and 'b - c 4 and 3, sum 7: step candidate' in out
+
+
+def test_g4_cli_refuses_half_a_second_draw(tmp_path):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    code = g4(tmp_path, base, base, '--draw2-base', str(base))
+    assert code not in ag.G4_EXIT_CODES.values() and '--draw2-adapter' in code
+
+
+def refused(code, out, *words):
+    return code == 1 and 'no G4 reading' in out and 'G4:' not in out and all(w in out for w in words)
+
+
+def test_g4_cli_refuses_arms_with_other_task_ids(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks()[:-1])
+    assert refused(g4(tmp_path, base, adapter), capsys.readouterr().out, 'same task ids', 'only in the base l1')
+
+
+def test_g4_cli_refuses_a_run_its_replay_does_not_reproduce(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', [*plain_tasks()[:-1], ('l1', 200.0, None, True)])
+    assert refused(g4(tmp_path, base, adapter), capsys.readouterr().out, 'self-check failed', 'l1')
+
+
+def test_g4_cli_refuses_an_unhealthy_arm_and_prints_both_verdicts(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks(), no_calls=('t0',))
+    out_code = g4(tmp_path, base, adapter)
+    out = capsys.readouterr().out
+    assert refused(out_code, out, 'adapter adapter is not healthy', 'no_model_call: t0')
+    assert 'Health: healthy' in out and 'Health: unhealthy' in out
+
+
+def test_g4_cli_refuses_an_entered_cap_above_the_run_cap(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks(), cap=6.0)
+    out_code = g4(tmp_path, base, adapter, cap='4.0', factor='0.6')
+    out = capsys.readouterr().out
+    assert refused(out_code, out, 'adapter adapter: C_b = 6.667 min is above the cap it ran at, 6 min')
+    assert 'base base: C_b' not in out
+    assert g4(tmp_path, base, adapter, cap='4.0', factor='0.5') == 1
+    assert 'base base: C_b = 8.000' not in capsys.readouterr().out
+    assert g4(tmp_path, base, adapter, cap='4.0', factor='0.45') == 1
+    assert 'base base: C_b = 8.889 min is above the cap it ran at, 8 min' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('limits, words', [
+    ({'calls': 60}, ('call limit', 'base 40', 'adapter 60')), ({'turns': 80}, ('turn cap', 'base 60', 'adapter 80'))])
+def test_g4_cli_refuses_arms_run_at_other_call_limits_or_turn_caps(tmp_path, capsys, limits, words):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    adapter = write_arm(tmp_path, 'adapter', plain_tasks(gained=4), **limits)
+    assert refused(g4(tmp_path, base, adapter), capsys.readouterr().out, *words)
+
+
+def test_g4_reading_codes_are_not_the_usage_error_code(tmp_path):
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g4', '--base', str(tmp_path), '--no-such-flag'])
+    assert stop.value.code == 2 and 2 not in ag.G4_EXIT_CODES.values()
+    assert len(set(ag.G4_EXIT_CODES.values())) == len(ag.G4_EXIT_CODES) and 1 not in ag.G4_EXIT_CODES.values()
+
+
+def report_task(tid, resolved=False, no_edit=False, agent_s=100.0, schema=0):
+    return {'id': tid, 'resolved': resolved, 'no_edit': no_edit, 'agent_s': agent_s, 'unknown_tool_calls': schema,
+            'tool_errors': {}}
+
+
+def g4e_arms(b=3, c=0, empty=(0, 0), schema=(0, 0), seconds=(100.0, 100.0)):
+    """Report tasks of two arms over 12 tasks with the given b, c, empty patches, rejected calls and seconds."""
+    base, adapter = [], []
+    for i in range(12):
+        base.append(report_task(f't{i}', resolved=b <= i < b + c, no_edit=i < empty[0], agent_s=seconds[0],
+                                schema=schema[0] if i == 11 else 0))
+        adapter.append(report_task(f't{i}', resolved=i < b, no_edit=i < empty[1], agent_s=seconds[1],
+                                   schema=schema[1] if i == 11 else 0))
+    return base, adapter
+
+
+def g4e_readings(**kw):
+    return {r['rule']: r['reading'] for r in ag.g4e_rows(*g4e_arms(**kw))['rows']}
+
+
+@pytest.mark.parametrize('kw, rule, reading', [
+    ({'b': 3, 'c': 0}, 'margin', 'pass'), ({'b': 4, 'c': 2}, 'margin', 'fail'),
+    ({'empty': (1, 3)}, 'empty patches', 'pass'), ({'empty': (1, 4)}, 'empty patches', 'fail'),
+    ({'schema': (2, 3)}, 'schema-rejected calls', 'pass'), ({'schema': (2, 4)}, 'schema-rejected calls', 'fail'),
+    ({'schema': (0, 0)}, 'schema-rejected calls', 'pass'), ({'schema': (0, 1)}, 'schema-rejected calls', 'fail'),
+    ({'seconds': (100.0, 130.0)}, 'mean agent seconds', 'pass'),
+    ({'seconds': (100.0, 130.5)}, 'mean agent seconds', 'fail'),
+    # 132.08 / 101.6 is 1.3 exactly, 1.3000000000000005 in floating point.
+    ({'seconds': (101.6, 132.08)}, 'mean agent seconds', 'pass')])
+def test_g4e_conditions_at_their_boundaries(kw, rule, reading):
+    assert g4e_readings(**kw)[rule] == reading
+
+
+def test_g4e_refuses_a_counter_report_py_could_not_decide():
+    base, adapter = g4e_arms()
+    adapter[2]['no_edit'] = None
+    with pytest.raises(ValueError, match='adapter t2'):
+        ag.g4e_rows(base, adapter)
+
+
+def test_schema_rejected_calls_are_unknown_tools_and_missing_arguments():
+    task = {'unknown_tool_calls': 2, 'tool_errors': {'edit_file': {'missing argument': 3, 'ValueError: x': 4}}}
+    assert ag.schema_rejected(task) == 5 and ag.schema_rejected({'unknown_tool_calls': None}) is None
+
+
+def g4e(base, adapter, *extra):
+    with pytest.raises(SystemExit) as stop:
+        ag.main(['g4e', '--base', str(base), '--adapter', str(adapter), *extra])
+    return stop.value.code
+
+
+def test_g4e_cli_enters_and_counts_rejected_calls_from_the_traces(tmp_path, capsys):
+    rejected = {'id': 't0', 'agent_s': 200.0, 'edit': 100.0, 'errors': [('grep', UNKNOWN_TOOL),
+                                                                    ('edit_file', MISSING_ARGUMENT)]}
+    base = write_arm(tmp_path, 'base', [rejected, *plain_tasks()[1:]])
+    adapter = write_arm(tmp_path, 'adapter', [rejected, *plain_tasks(gained=3)[1:]])
+    dest = tmp_path / 'g4e.json'
+    assert g4e(base, adapter, '--json', str(dest)) == 0
+    out = capsys.readouterr().out
+    assert 'G4-E: enter' in out and 'adapter 2, base 2' in out and 'b: g0, g1, g2' in out
+    assert json.loads(dest.read_text())['schema'] == {'base': 2, 'adapter': 2}
+
+
+def test_g4e_cli_reads_out_and_refuses_like_g4(tmp_path, capsys):
+    base = write_arm(tmp_path, 'base', plain_tasks())
+    empty = [{'id': t, 'agent_s': s, 'edit': e, 'patch': False} if t.startswith('t') else (t, s, e)
+             for t, s, e in plain_tasks(gained=3)]
+    assert g4e(base, write_arm(tmp_path, 'empty', empty)) == 3 and 'G4-E: out' in capsys.readouterr().out
+    assert g4e(base, write_arm(tmp_path, 'short', plain_tasks()[:-1])) == 1
+    assert 'no G4-E reading' in capsys.readouterr().out
+    assert g4e(base, write_arm(tmp_path, 'sick', plain_tasks(), no_calls=('t1',))) == 1
+    assert 'not healthy' in capsys.readouterr().out

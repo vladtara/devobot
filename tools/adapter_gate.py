@@ -40,12 +40,41 @@ Exit code 0 when every row passes; 2 for the one retry G3 allows, with lora_alph
 a file is missing, the probe has no canary to read, either side is not 5 prompts with one named first_request, the
 served tokenizer is not the one train_render.py encodes with, or the two sides name another r or lora_alpha (after
 a rescale, train_lora.py canary runs again on the rescaled adapter).
+
+  adapter_gate.py g4 --base RUN_DIR --adapter RUN_DIR --entered-cap-min C --stream-factor F --startup-base S
+                     --startup-adapter S [--draw2-base RUN_DIR --draw2-adapter RUN_DIR --draw2-stream-factor F
+                     --draw2-startup-base S --draw2-startup-adapter S] [--free-quota-hours Q] [--json OUT]
+
+g4 applies gate G4 to the two arms of a paired session (output directories of tools/kaggle_eval.py pull). The base
+is read by replay (tools/frontier.py) at C_b = C / F at its own call limit; the adapter at the largest cap C_a not
+above C_b, on a grid of 0.05 minutes down to 1 minute, at which its replayed mean task seconds plus
+(startup_adapter - startup_base) / 120 is not above the base's at C_b. No such cap reads as b - c of 0 or less. b
+counts the tasks only the adapter keeps at C_a, c those only the base keeps at C_b. The row of the first-draw table
+is printed, and with the five --draw2 arguments both draws and the row of the both-draws table, as the plan words
+it: a sum of 7 or more with a draw of 1 is no gain shown, since the small-gain band is a sum of 3 to 6. No reading,
+and exit code 1, when the arms do not hold the same task ids, ran at another call limit or turn cap, a replay does
+not reproduce its run (frontier.self_check), an arm is not healthy by tools/report.py, or C / F is above the cap an
+arm ran at. Exit codes, one per reading: 0 second draw, 8 second draw only if 7 quota-hours are free
+(--free-quota-hours not given; not 2, which argparse gives a usage error), 3 stop for good, 4 stop (b - c of 1 to 3
+and fewer than 7 quota-hours free), 5 step candidate, 6 small gain, 7 no gain shown; with a second draw the code is
+that of the both-draws row.
+
+  adapter_gate.py g4e --base RUN_DIR --adapter RUN_DIR [--json OUT]
+
+g4e applies G4-E of the bonus plan to the runs as they ran (no replay): b - c of 3 or more on the resolved task ids;
+empty patches (report.py no_edit) at most the base's plus 2; schema-rejected calls at most 1.5 times the base's;
+mean agent seconds (report.py agent_s, over the tasks where both arms have it) at most 1.3 times the base's. A
+schema-rejected call is one the harness answered before any tool ran because it does not fit the declared tools:
+report.py's unknown_tool_calls plus its tool_errors labelled 'missing argument'. Against a base of 0 the limit is 0,
+so one such call reads out. Exit code 0 for enter, 3 for out, 1 for the refusals of g4 on task ids and health, or a
+counter report.py could not decide for some task.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -103,6 +132,31 @@ FIRST_REQUEST = 'first_request'
 ADAPTER_SETTINGS = ('r', 'lora_alpha')
 G3_READINGS = ('pass', 'retry', 'stop')
 G3_EXIT_CODES = {'pass': 0, 'retry': 2, 'stop': 3}
+# G4: the start-up difference is spread over the tasks of one scorer run; C_a is searched on this grid down to the
+# floor; the first-draw row of b - c of 1 to 3 needs this many free quota-hours for a second draw.
+STARTUP_TASKS = 120
+CAP_STEP = 0.05
+CAP_FLOOR = 1.0
+SECOND_DRAW_QUOTA = 7.0
+SECOND_DRAW, IF_QUOTA = 'second draw', 'second draw if 7 quota-hours are free'
+STOP_FOR_GOOD, STOP = 'stop for good', 'stop'
+STEP, SMALL, NO_GAIN = 'step candidate', 'small gain', 'no gain shown'
+G4_EXIT_CODES = {SECOND_DRAW: 0, IF_QUOTA: 8, STOP_FOR_GOOD: 3, STOP: 4, STEP: 5, SMALL: 6, NO_GAIN: 7}
+G4_ACTIONS = {
+    SECOND_DRAW: 'second draw E2 (same arms, new session)',
+    IF_QUOTA: "second draw E2 only if 7 quota-hours are free after the config track's reserved runs; otherwise stop",
+    STOP: "stop: fewer than 7 quota-hours are free after the config track's reserved runs",
+    STOP_FOR_GOOD: 'stop for good',
+    STEP: 'time gate, exact-zip run, entries; run 2 may be funded',
+    SMALL: 'no more money; eligible for a slot through the six gates on a day without another new gated candidate',
+    NO_GAIN: 'stop for good',
+}
+# G4-E of the bonus plan.
+G4E_MARGIN = 3
+G4E_EMPTY_EXTRA = 2
+G4E_SCHEMA_RATIO = 1.5
+G4E_SECONDS_RATIO = 1.3
+G4E_EXIT_CODES = {'enter': 0, 'out': 3}
 
 
 def row(rule: str, reading: str, detail: str) -> dict:
@@ -688,6 +742,291 @@ def cmd_g3(args: argparse.Namespace) -> int:
     return G3_EXIT_CODES[result]
 
 
+def sign_test(b: int, c: int) -> float:
+    """Two-sided sign test of b against c discordant pairs."""
+    n, k = b + c, min(b, c)
+    if n == 0:
+        return 1.0
+    return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n)
+
+
+def replay_at(run: frontier.Run, cap: float) -> frontier.Cell:
+    # Imported here, because kaggle_eval imports this module and report imports kaggle_eval.
+    import frontier
+    # The hidden factor only scales the projection, which G4 does not read.
+    return frontier.replay(run.tasks, run.startup_s, cap, run.max_calls, 1.0)
+
+
+def equal_time(base: frontier.Run, adapter: frontier.Run, entered_cap: float, stream_factor: float,
+               startup_base: float, startup_adapter: float) -> dict:
+    """One draw of G4 by the equal-time rule. c_a and margin are None when no cap down to CAP_FLOOR fits; then
+    adapter_mean_s is the adapter's mean at the lowest cap tried."""
+    import frontier
+    c_b = entered_cap / stream_factor
+    base_cell = replay_at(base, c_b)
+    per_task = (startup_adapter - startup_base) / STARTUP_TASKS
+    steps = max(0, math.floor((c_b - CAP_FLOOR) / CAP_STEP + 1e-9))
+    c_a, cap, cell = None, c_b, None
+    for i in range(steps + 1):
+        cap = round(c_b - i * CAP_STEP, 9)
+        cell = replay_at(adapter, cap)
+        # Two runs with equal times must not be told apart by a rounding residue of their means.
+        if cell.mean_s + per_task <= base_cell.mean_s + 1e-9:
+            c_a = cap
+            break
+    base_kept = frontier.kept_ids(base.tasks, base_cell)
+    adapter_kept = frontier.kept_ids(adapter.tasks, cell) if c_a is not None else set()
+    b = sorted(adapter_kept - base_kept) if c_a is not None else []
+    c = sorted(base_kept - adapter_kept) if c_a is not None else []
+    return {'entered_cap_min': entered_cap, 'stream_factor': stream_factor, 'c_b': c_b, 'c_a': c_a,
+            'lowest_cap_tried': cap, 'base_mean_s': base_cell.mean_s, 'adapter_mean_s': cell.mean_s,
+            'startup_base_s': startup_base, 'startup_adapter_s': startup_adapter, 'startup_per_task_s': per_task,
+            'base_kept': len(base_kept), 'adapter_kept': len(adapter_kept) if c_a is not None else None,
+            'b': b, 'c': c, 'margin': len(b) - len(c) if c_a is not None else None,
+            'sign_p': sign_test(len(b), len(c)) if c_a is not None else None,
+            'base_full': {'cap_min': base.cap_min, 'kept': replay_at(base, base.cap_min).kept},
+            'adapter_full': {'cap_min': adapter.cap_min, 'kept': replay_at(adapter, adapter.cap_min).kept}}
+
+
+def first_draw_row(margin: int | None, free_quota: float | None) -> str:
+    """The row of the first-draw table; a margin of None is an adapter that cannot match the base's time."""
+    if margin is None or margin <= 0:
+        return STOP_FOR_GOOD
+    if margin >= 4:
+        return SECOND_DRAW
+    if free_quota is None:
+        return IF_QUOTA
+    return SECOND_DRAW if free_quota >= SECOND_DRAW_QUOTA else STOP
+
+
+def both_draws_row(first: int | None, second: int | None) -> str:
+    if first is None or second is None:
+        return NO_GAIN
+    total, low = first + second, min(first, second)
+    if total >= 7 and low >= 2:
+        return STEP
+    if 3 <= total <= 6 and low >= 1:
+        return SMALL
+    return NO_GAIN
+
+
+def load_arm(run_dir: Path) -> tuple[frontier.Run, dict]:
+    """The run as frontier.py replays it and its health verdict as tools/report.py decides it."""
+    import frontier
+    import report
+    try:
+        run = frontier.load_run(Path(run_dir))
+        health = report.build_report(Path(run_dir), None, [])['health']
+    except frontier.FrontierError as e:
+        raise SystemExit(f'no reading: {e}')
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f'no reading: cannot build the report of {run_dir}: {type(e).__name__} {e}')
+    return run, health
+
+
+def same_ids_problem(base: list[str], adapter: list[str]) -> str | None:
+    only_base, only_adapter = sorted(set(base) - set(adapter)), sorted(set(adapter) - set(base))
+    if not only_base and not only_adapter:
+        return None
+    return (f'the arms do not hold the same task ids: only in the base {", ".join(only_base) or "none"}; only in '
+            f'the adapter {", ".join(only_adapter) or "none"}')
+
+
+def health_problem(name: str, health: dict) -> str | None:
+    if health['verdict'] == 'healthy':
+        return None
+    return f'{name} is not healthy by tools/report.py: {"; ".join(health["reasons"])}'
+
+
+def g4_problems(arms: dict[str, tuple[frontier.Run, dict]], c_b: float) -> list[str]:
+    """Why a draw gives no reading; arms maps 'base' and 'adapter' to load_arm's result."""
+    import frontier
+    (base, _), (adapter, _) = arms['base'], arms['adapter']
+    problem = same_ids_problem([t.id for t in base.tasks], [t.id for t in adapter.tasks])
+    problems = [problem] if problem else []
+    for name, (run, health) in arms.items():
+        check = frontier.self_check(run, 1.0)
+        if check:
+            problems.append(f'{name} {run.label}: {check}')
+        problem = health_problem(f'{name} {run.label}', health)
+        if problem:
+            problems.append(problem)
+        if c_b > run.cap_min + 1e-9:
+            problems.append(f'{name} {run.label}: C_b = {c_b:.3f} min is above the cap it ran at, {run.cap_min:g} min')
+    # Each arm is replayed at its own limits, so arms of two configs would be compared at two call limits.
+    for what, field in (('call limit', 'max_calls'), ('turn cap', 'max_turns')):
+        if getattr(base, field) != getattr(adapter, field):
+            problems.append(f'the arms ran at another {what}: base {getattr(base, field)}, adapter '
+                            f'{getattr(adapter, field)}')
+    return problems
+
+
+def draw_lines(draw: dict) -> list[str]:
+    import report
+    lines = [f'C_b = {draw["entered_cap_min"]:g} / {draw["stream_factor"]:g} = {draw["c_b"]:.3f} min: base mean task '
+             f'seconds {draw["base_mean_s"]:.2f}, kept {draw["base_kept"]}',
+             f'start-up difference per task: ({draw["startup_adapter_s"]:g} - {draw["startup_base_s"]:g}) / '
+             f'{STARTUP_TASKS} = {draw["startup_per_task_s"]:.2f} s']
+    total = draw['adapter_mean_s'] + draw['startup_per_task_s']
+    if draw['c_a'] is None:
+        lines.append(f'the adapter cannot match the base\'s time: at {draw["lowest_cap_tried"]:.3f} min its mean '
+                     f'{draw["adapter_mean_s"]:.2f} + {draw["startup_per_task_s"]:.2f} = {total:.2f} s is above '
+                     f'{draw["base_mean_s"]:.2f} s; read as b - c of 0 or less')
+    else:
+        lines += [f'C_a = {draw["c_a"]:.3f} min: adapter mean task seconds {draw["adapter_mean_s"]:.2f} + '
+                  f'{draw["startup_per_task_s"]:.2f} = {total:.2f}, not above {draw["base_mean_s"]:.2f}; kept '
+                  f'{draw["adapter_kept"]}',
+                  f'b {len(draw["b"])} (only the adapter keeps at C_a): {report.names(draw["b"])}',
+                  f'c {len(draw["c"])} (only the base keeps at C_b): {report.names(draw["c"])}',
+                  f'b - c = {draw["margin"]}']
+    p = '-' if draw['sign_p'] is None else f'{draw["sign_p"]:.3f}'
+    lines.append(f'for the record: sign test p {p} (two-sided, b against c); kept at the full caps: base '
+                 f'{draw["base_full"]["kept"]} at {draw["base_full"]["cap_min"]:g} min, adapter '
+                 f'{draw["adapter_full"]["kept"]} at {draw["adapter_full"]["cap_min"]:g} min')
+    return lines
+
+
+def positive(value: float, flag: str) -> float:
+    if not math.isfinite(value) or value <= 0:
+        raise SystemExit(f'no reading: {flag} must be a positive number, not {value:g}')
+    return value
+
+
+def g4_draws(args: argparse.Namespace) -> list[tuple]:
+    """(base dir, adapter dir, stream factor, start-up of the base, of the adapter) of each draw asked for."""
+    draws = [(args.base, args.adapter, args.stream_factor, args.startup_base, args.startup_adapter)]
+    second = {'--draw2-base': args.draw2_base, '--draw2-adapter': args.draw2_adapter,
+              '--draw2-stream-factor': args.draw2_stream_factor, '--draw2-startup-base': args.draw2_startup_base,
+              '--draw2-startup-adapter': args.draw2_startup_adapter}
+    missing = [flag for flag, value in second.items() if value is None]
+    if len(missing) < len(second):
+        if missing:
+            raise SystemExit(f'no reading: the second draw needs all five --draw2 arguments; missing '
+                             f'{", ".join(missing)}')
+        draws.append(tuple(second.values()))
+    for _, _, factor, _, _ in draws:
+        positive(factor, 'the stream factor')
+    return draws
+
+
+def cmd_g4(args: argparse.Namespace) -> int:
+    import report
+    positive(args.entered_cap_min, '--entered-cap-min')
+    loaded = []
+    for base_dir, adapter_dir, factor, startup_base, startup_adapter in g4_draws(args):
+        loaded.append(({'base': load_arm(base_dir), 'adapter': load_arm(adapter_dir)}, factor, startup_base,
+                       startup_adapter))
+    problems = []
+    for number, (arms, factor, _, _) in enumerate(loaded, 1):
+        for name, (run, health) in arms.items():
+            print(f'draw {number} {name} {run.label}: {len(run.tasks)} tasks, ran at {run.cap_min:g} min and '
+                  f'{run.max_calls} calls; {report.health_line(health)}')
+        problems += [f'draw {number}: {p}' for p in g4_problems(arms, args.entered_cap_min / factor)]
+    if problems:
+        print('no G4 reading: ' + '; '.join(problems))
+        return 1
+    draws = []
+    for number, (arms, factor, startup_base, startup_adapter) in enumerate(loaded, 1):
+        draw = equal_time(arms['base'][0], arms['adapter'][0], args.entered_cap_min, factor, startup_base,
+                          startup_adapter)
+        draws.append(draw)
+        print(f'\ndraw {number}')
+        print('\n'.join(f'  {line}' for line in draw_lines(draw)))
+    first = first_draw_row(draws[0]['margin'], args.free_quota_hours)
+    margin = draws[0]['margin']
+    quota = '' if args.free_quota_hours is None else f', {args.free_quota_hours:g} quota-hours free'
+    print(f'\nfirst draw (E1): b - c {"of 0 or less" if margin is None else margin}{quota}: {first}: '
+          f'{G4_ACTIONS[first]}')
+    both = None
+    if len(draws) == 2:
+        both = both_draws_row(draws[0]['margin'], draws[1]['margin'])
+        margins = [d['margin'] for d in draws]
+        total = '-' if None in margins else sum(margins)
+        shown = ' and '.join('cannot match' if m is None else str(m) for m in margins)
+        print(f'both draws: b - c {shown}, sum {total}: {both}: {G4_ACTIONS[both]}')
+    result = both or first
+    print(f'\nG4: {result}')
+    if args.json:
+        Path(args.json).write_text(json.dumps({'reading': result, 'first_draw': first, 'both_draws': both,
+                                               'free_quota_hours': args.free_quota_hours, 'draws': draws},
+                                              indent=1) + '\n')
+    return G4_EXIT_CODES[result]
+
+
+def schema_rejected(task: dict) -> int | None:
+    """Calls the harness answered before any tool ran: an unknown tool, or a call without a mandatory argument."""
+    if task.get('unknown_tool_calls') is None or task.get('tool_errors') is None:
+        return None
+    missing = sum(labels.get('missing argument', 0) for labels in task['tool_errors'].values())
+    return task['unknown_tool_calls'] + missing
+
+
+def g4e_rows(base_tasks: list[dict], adapter_tasks: list[dict]) -> dict:
+    """The four conditions of G4-E on the tasks of report.py's two reports; ValueError when a counter is unknown."""
+    arms = {'base': {t['id']: t for t in base_tasks}, 'adapter': {t['id']: t for t in adapter_tasks}}
+    unknown = [f'{name} {tid} ({what})' for name, tasks in arms.items() for tid, t in tasks.items()
+               for what, value in (('empty patch', t.get('no_edit')), ('schema-rejected calls', schema_rejected(t)))
+               if value is None]
+    if unknown:
+        raise ValueError(f'report.py could not decide: {", ".join(unknown[:5])}')
+    resolved = {name: {tid for tid, t in tasks.items() if t['resolved']} for name, tasks in arms.items()}
+    b, c = sorted(resolved['adapter'] - resolved['base']), sorted(resolved['base'] - resolved['adapter'])
+    empty = {name: sum(t['no_edit'] is True for t in tasks.values()) for name, tasks in arms.items()}
+    schema = {name: sum(schema_rejected(t) for t in tasks.values()) for name, tasks in arms.items()}
+    paired = [tid for tid in arms['base'] if arms['base'][tid].get('agent_s') is not None
+              and (arms['adapter'].get(tid) or {}).get('agent_s') is not None]
+    if not paired:
+        raise ValueError('no task has agent seconds in both arms')
+    seconds = {name: sum(tasks[tid]['agent_s'] for tid in paired) / len(paired) for name, tasks in arms.items()}
+    ratio = seconds['adapter'] / seconds['base'] if seconds['base'] else math.inf
+    # A ratio of exactly 1.3 in decimal can land a few ulps above it in floating point.
+    checks = [
+        ('margin', len(b) - len(c) >= G4E_MARGIN,
+         f'b {len(b)}, c {len(c)}, b - c {len(b) - len(c)}; at least {G4E_MARGIN}'),
+        ('empty patches', empty['adapter'] <= empty['base'] + G4E_EMPTY_EXTRA,
+         f'adapter {empty["adapter"]}, base {empty["base"]}; at most the base\'s plus {G4E_EMPTY_EXTRA}'),
+        ('schema-rejected calls', schema['adapter'] <= G4E_SCHEMA_RATIO * schema['base'],
+         f'adapter {schema["adapter"]}, base {schema["base"]}; at most {G4E_SCHEMA_RATIO:g} times the base\'s, '
+         f'{G4E_SCHEMA_RATIO * schema["base"]:g}'),
+        ('mean agent seconds', ratio <= G4E_SECONDS_RATIO + 1e-9,
+         f'adapter {seconds["adapter"]:.1f}, base {seconds["base"]:.1f} over {len(paired)} tasks, ratio {ratio:.3f}; '
+         f'at most {G4E_SECONDS_RATIO:g}'),
+    ]
+    rows = [{'rule': rule, 'reading': 'pass' if ok else 'fail', 'detail': detail} for rule, ok, detail in checks]
+    return {'rows': rows, 'b': b, 'c': c, 'empty': empty, 'schema': schema, 'seconds': seconds}
+
+
+def cmd_g4e(args: argparse.Namespace) -> int:
+    import report
+    reports = {}
+    for name, run_dir in (('base', args.base), ('adapter', args.adapter)):
+        try:
+            reports[name] = report.build_report(Path(run_dir), None, [])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f'no reading: cannot build the report of {run_dir}: {type(e).__name__} {e}')
+        rep = reports[name]
+        print(f'{name} {rep["run"]["label"]}: {len(rep["tasks"])} tasks, {rep["run"]["resolved"]} resolved; '
+              f'{report.health_line(rep["health"])}')
+    problems = [same_ids_problem(*[[t['id'] for t in reports[n]['tasks']] for n in ('base', 'adapter')])]
+    problems += [health_problem(f'{n} {reports[n]["run"]["label"]}', reports[n]['health']) for n in reports]
+    try:
+        found = g4e_rows(reports['base']['tasks'], reports['adapter']['tasks']) if not any(problems) else None
+    except ValueError as e:
+        problems.append(str(e))
+    problems = [p for p in problems if p]
+    if problems:
+        print('no G4-E reading: ' + '; '.join(problems))
+        return 1
+    for r in found['rows']:
+        print(f'{r["rule"]:22s} {r["reading"]:4s}  {r["detail"]}')
+    print(f'b: {", ".join(found["b"]) or "none"}\nc: {", ".join(found["c"]) or "none"}')
+    result = 'enter' if all(r['reading'] == 'pass' for r in found['rows']) else 'out'
+    print(f'\nG4-E: {result}')
+    if args.json:
+        Path(args.json).write_text(json.dumps({'reading': result, **found}, indent=1) + '\n')
+    return G4E_EXIT_CODES[result]
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -718,6 +1057,26 @@ def main(argv: list[str] | None = None) -> None:
     g3.add_argument('--training', required=True, help='summary.json of the training run')
     g3.add_argument('--retried', action='store_true', help='the adapter already had its one retry at half alpha')
     g3.set_defaults(fn=cmd_g3)
+    g4 = sub.add_parser('g4', help='apply gate G4 to the two arms of a paired session')
+    g4.add_argument('--base', required=True, help='output directory of arm base')
+    g4.add_argument('--adapter', required=True, help='output directory of arm adapter')
+    g4.add_argument('--entered-cap-min', type=float, required=True, help='the cap the entry would carry, in minutes')
+    g4.add_argument('--stream-factor', type=float, required=True, help='the session\'s stream factor f')
+    g4.add_argument('--startup-base', type=float, required=True, help='server start-up seconds without the adapter')
+    g4.add_argument('--startup-adapter', type=float, required=True, help='server start-up seconds with the adapter')
+    for flag in ('base', 'adapter'):
+        g4.add_argument(f'--draw2-{flag}', help=f'output directory of arm {flag} of the second draw')
+    for flag in ('stream-factor', 'startup-base', 'startup-adapter'):
+        g4.add_argument(f'--draw2-{flag}', type=float, help=f'--{flag} of the second draw')
+    g4.add_argument('--free-quota-hours', type=float,
+                    help='quota-hours free after the config track\'s reserved runs; decides b - c of 1 to 3')
+    g4.add_argument('--json', help='also write the draws and the readings to this file')
+    g4.set_defaults(fn=cmd_g4)
+    g4e = sub.add_parser('g4e', help='apply G4-E of the bonus plan to the two arms of a paired session')
+    g4e.add_argument('--base', required=True, help='output directory of arm base')
+    g4e.add_argument('--adapter', required=True, help='output directory of arm adapter')
+    g4e.add_argument('--json', help='also write the rows to this file')
+    g4e.set_defaults(fn=cmd_g4e)
     args = parser.parse_args(argv)
     sys.exit(args.fn(args))
 

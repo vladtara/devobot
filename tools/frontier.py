@@ -244,6 +244,12 @@ def replay(tasks: Sequence[Task], startup_s: float, cap_min: float, calls: int, 
                 projected < limit_h, lost, turns, by_turns / len(tasks))
 
 
+def kept_ids(tasks: Sequence[Task], cell: Cell) -> set[str]:
+    """The ids of the tasks a cell keeps, for the TASKS it was replayed on: the resolved tasks it did not lose."""
+    lost = {x['id'] for x in cell.lost}
+    return {t.id for t in tasks if t.resolved and t.id not in lost}
+
+
 def frontier(cells: Sequence[Cell]) -> list[Cell]:
     best: dict[int, Cell] = {}
     for c in cells:
