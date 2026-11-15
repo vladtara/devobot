@@ -905,3 +905,149 @@ def test_the_sweep_kernel_refuses_a_task_id_outside_the_task_file(tmp_path):
     run = subprocess.run([sys.executable, str(ROOT / 'notebooks' / 'soundness' / 'soundness.py')], env=env,
                          capture_output=True, text=True, timeout=600)
     assert run.returncode == 1 and 'x__y-1' in run.stderr
+
+
+def token_id_response(ids_logprobs: dict, prompt_tokens: int = 7) -> dict:
+    """A chat response of max_tokens 1 whose tokens are written token_id:N, as return_tokens_as_token_ids asks."""
+    top = [{'token': f'token_id:{i}', 'logprob': lp} for i, lp in ids_logprobs.items()]
+    return {'choices': [{'logprobs': {'content': [{'token': top[0]['token'], 'top_logprobs': top}]}}],
+            'usage': {'prompt_tokens': prompt_tokens, 'completion_tokens': 1}}
+
+
+def test_first_table_reads_token_ids():
+    assert dk.first_table(token_id_response({17: -0.1, 4: -2.5})) == {17: -0.1, 4: -2.5}
+    top = [{'token': 'a', 'logprob': -0.1}]
+    words = {'choices': [{'logprobs': {'content': [{'token': 'a', 'top_logprobs': top}]}}]}
+    with pytest.raises(ValueError, match='token_id'):
+        dk.first_table(words)
+
+
+def test_canary_tables_send_every_body_to_every_model():
+    sent = []
+
+    def call(path, body):
+        sent.append((path, body))
+        if body['model'] == 'broken':
+            raise OSError('connection reset')
+        return token_id_response({5: -0.2 if body['model'] == 'base' else -0.9, 6: -1.7}), 0.05
+
+    bodies = [{'messages': [{'role': 'user', 'content': 'one'}], 'chat_template_kwargs': {'enable_thinking': False}},
+              {'messages': [{'role': 'user', 'content': 'two'}], 'tools': [dk.RAW_TURN_TOOL]}]
+    rows = dk.canary_tables(call, ['base', 'trained', 'broken'], bodies)
+    assert [(r['body'], r['model']) for r in rows] == [(b, m) for b in (0, 1) for m in ('base', 'trained', 'broken')]
+    assert rows[0]['tables'] == [{5: -0.2, 6: -1.7}] * 2 and rows[1]['tables'][0] == {5: -0.9, 6: -1.7}
+    assert rows[0]['prompt_tokens'] == 7
+    assert 'tables' not in rows[2] and 'connection reset' in rows[2]['error']
+    assert len(sent) == 2 * 2 * 2 + 2
+    path, body = sent[0]
+    assert path == '/chat/completions' and body['messages'] == bodies[0]['messages']
+    assert body['chat_template_kwargs'] == {'enable_thinking': False}
+    assert {k: body[k] for k in ('max_tokens', 'temperature', 'seed', 'logprobs', 'top_logprobs',
+                                 'return_tokens_as_token_ids')} == {
+        'max_tokens': 1, 'temperature': 0, 'seed': 0, 'logprobs': True, 'top_logprobs': 20,
+        'return_tokens_as_token_ids': True}
+    # The failing model is asked once per body, so the second body starts at the sixth request.
+    assert sent[5][1]['tools'] == [dk.RAW_TURN_TOOL] and 'model' not in bodies[0]
+
+
+def test_raw_turn_sends_the_thinking_switch():
+    asked = []
+
+    def root_call(path, body):
+        asked.append((path, body))
+        return ({'tokens': [2, 3], 'count': 2} if path == '/tokenize' else {'prompt': '<bos>p'}), 0.01
+
+    def call(path, body):
+        asked.append((path, body))
+        return {'choices': [{'text': 'out', 'finish_reason': 'stop'}]}, 1.0
+
+    turns = [dk.raw_turn(call, root_call, 'm', thinking) for thinking in (False, True)]
+    tokenize = [body for path, body in asked if path == '/tokenize']
+    assert [b['chat_template_kwargs'] for b in tokenize] == [{'enable_thinking': False}, {'enable_thinking': True}]
+    assert [t['thinking'] for t in turns] == [False, True] and turns[1]['text'] == 'out'
+
+
+def test_render_requests_write_token_ids(tmp_path, monkeypatch):
+    import urllib.request
+    from types import SimpleNamespace
+
+    tree = ast.parse(EVAL.read_text())
+    render = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'render_requests')
+    req_dir = tmp_path / 'requests'
+    req_dir.mkdir()
+    saved = {'messages': [{'role': 'user', 'content': 'hi'}], 'tools': None,
+             'params': {'extra_body': {'chat_template_kwargs': {'enable_thinking': True}}}}
+    (req_dir / 'request_0003.json').write_text(json.dumps(saved))
+    # A token-id file of an earlier render must not be read as a saved request.
+    (req_dir / 'request_0001.tokens.json').write_text('[1]')
+    posted = []
+
+    class Reply:
+        def __init__(self, data):
+            self.data = json.dumps(data).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.data
+
+    def urlopen(req, timeout):
+        body = json.loads(req.data)
+        posted.append((req.full_url, body))
+        return Reply({'tokens': [2, 105, 9], 'count': 3} if req.full_url.endswith('/tokenize') else {'prompt': 'P'})
+
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    logs = []
+    space = {'json': json, 're': __import__('re'), 'log': logs.append, 'REQ_DIR': req_dir,
+             'server': SimpleNamespace(base_url='http://127.0.0.1:8000/v1')}
+    exec(compile(ast.Module([render], []), str(EVAL), 'exec'), space)
+    space['render_requests']()
+    assert logs == [] and [url for url, _ in posted] == ['http://127.0.0.1:8000/tokenize',
+                                                          'http://127.0.0.1:8000/detokenize']
+    assert posted[0][1]['chat_template_kwargs'] == {'enable_thinking': True}
+    assert json.loads((req_dir / 'request_0003.tokens.json').read_text()) == [2, 105, 9]
+    assert (req_dir / 'request_0003.rendered.txt').read_text() == '# 3 tokens\nP'
+    assert sorted(p.name for p in req_dir.iterdir()) == ['request_0001.tokens.json', 'request_0003.json',
+                                                          'request_0003.rendered.txt', 'request_0003.tokens.json']
+
+
+def test_the_canary_runs_inside_the_guarded_probe_and_records_the_tokenizer():
+    tree = ast.parse(EVAL.read_text())
+    guarded = next(n for n in ast.walk(tree) if isinstance(n, ast.Try) and 'adapter_probe(' in ast.unparse(n.body))
+    body = ast.unparse(guarded.body)
+    assert "RUN_DIR / 'canary.json'" in body and 'canary_tables(' in body and "report['canary_requests']" in body
+    assert "'tokenizer.json'" in body and "report['tokenizer_sha256']" in body
+    assert "report['adapter_settings'] = adapter_settings(" in body
+    turns = next(n for n in ast.walk(tree) if isinstance(n, ast.Try) and 'raw_turns(' in ast.unparse(n.body))
+    assert "PROBE_DIR / 'raw_turn.json'" in ast.unparse(turns.body)
+
+
+def test_raw_turns_keep_the_other_turn_when_one_fails():
+    def root_call(path, body):
+        if path == '/tokenize' and body['chat_template_kwargs']['enable_thinking']:
+            raise OSError('400 unknown field')
+        return ({'tokens': [2, 3], 'count': 2} if path == '/tokenize' else {'prompt': '<bos>p'}), 0.01
+
+    def call(path, body):
+        return {'choices': [{'text': f'out {body["model"]}', 'finish_reason': 'stop'}]}, 1.0
+
+    turns = dk.raw_turns(call, root_call, ['base', 'trained'])
+    assert [(t['model'], t['thinking']) for t in turns] == [(m, k) for m in ('base', 'trained') for k in (False, True)]
+    assert [t['text'] for t in turns[::2]] == ['out base', 'out trained']
+    assert all(set(t) == {'model', 'thinking', 'error'} and '400 unknown field' in t['error'] for t in turns[1::2])
+
+
+def test_adapter_settings_read_the_config_of_each_served_adapter(tmp_path):
+    peft_dir = tmp_path / 'adapters' / 'trained'
+    peft_dir.mkdir(parents=True)
+    (peft_dir / 'adapter_config.json').write_text(json.dumps({'r': 16, 'lora_alpha': 8, 'peft_type': 'LORA'}))
+    (peft_dir / 'adapter_model.safetensors').write_bytes(b'x')
+    bare = tmp_path / 'adapters' / 'bare.safetensors'
+    bare.write_bytes(b'x')
+    settings = dk.adapter_settings({'trained': peft_dir / 'adapter_model.safetensors', 'bare': bare})
+    assert settings['trained'] == {'r': 16, 'lora_alpha': 8}
+    assert set(settings['bare']) == {'error'} and 'adapter_config.json' in settings['bare']['error']

@@ -4,6 +4,7 @@ import pytest
 
 import adapter_gate as ag
 import devset_kernel as dk
+import train_render as tr
 
 
 def table(tokens, shift=0.0):
@@ -526,3 +527,251 @@ def test_g1_gives_no_reading_when_the_install_worked_for_under_75_percent_of_the
         assert 'G1:' not in out and f'the install worked for {worked} of 40 tasks asked, below 75%' in out
     else:
         assert 'no G1 reading' not in out and 'G1: strong' in out
+
+
+BASE_FIRST = {5: -0.2, 6: -1.7, 7: -3.0, 8: -4.1}
+TRAINED_SHIFT = {5: -0.6, 6: 0.4, 7: 0.2, 8: -0.3}
+
+
+def moved_table(table: dict, shift: dict, wobble: float = 0.0) -> dict:
+    return {t: round(lp + shift.get(t, 0.0) + wobble, 4) for t, lp in table.items()}
+
+
+def test_shift_is_adapter_minus_base_over_the_tokens_both_list():
+    assert ag.shift({5: -0.2, 6: -1.7}, {6: -1.0, 9: -0.5}) == {6: 0.7}
+    # Tables read back from adapter_probe.json carry their token ids as strings.
+    assert ag.shift({'5': -0.2, '6': -1.7}, {5: -0.5, 6: -1.7}) == {5: -0.3, 6: 0.0}
+
+
+def test_agreement_passes_within_three_times_the_noise():
+    peft = {5: -0.6, 6: 0.4}
+    near = ag.agreement_row(peft, {5: -0.5, 6: 0.42}, noise=0.05)
+    assert near['pass'] and near['shared'] == 2 and near['difference'] == 0.1 and near['limit'] == 0.15
+    far = ag.agreement_row(peft, {5: -0.4, 6: 0.42}, noise=0.05)
+    assert not far['pass'] and far['difference'] == 0.2
+    assert ag.agreement_row(peft, {5: -0.4, 6: 0.42}, noise=0.07)['pass']
+
+
+def test_agreement_fails_without_shared_candidates():
+    row = ag.agreement_row({5: -0.6, 6: 0.4}, {9: -0.6, 10: 0.4}, noise=0.05)
+    assert not row['pass'] and row['shared'] == 0 and row['difference'] is None
+
+
+def trace_step(message=None, event=None, commands=(), completion=100, source='agent'):
+    step = {'source': source, 'extra': {}}
+    if source == 'agent':
+        step.update(metrics={'prompt_tokens': 2000, 'completion_tokens': completion}, llm_call_count=1)
+    if message is not None:
+        step['message'] = message
+    if event:
+        step['extra']['event_type'] = event
+    if commands:
+        step['tool_calls'] = [{'function_name': 'run_command', 'arguments': {'command': c}} for c in commands]
+    return step
+
+
+def write_trace(run_dir, name, steps):
+    traces = run_dir / 'results' / 'traces'
+    traces.mkdir(parents=True, exist_ok=True)
+    (traces / f'trace_{name}.json').write_text(json.dumps({'schema_version': 'ATIF-v1.7', 'steps': steps}))
+
+
+def healthy_steps(count=4, completion=100):
+    return [trace_step('You fix bugs.', 'system_instruction', source='system'),
+            trace_step('Fix it.', 'task_prompt', source='user'),
+            *(trace_step(f'Look at file {i}.', 'thinking', [f'cat f{i}.py'], completion) for i in range(count)),
+            trace_step('Done.', 'final', completion=completion)]
+
+
+def test_session_rows_count_plain_tool_calls_and_repeats(tmp_path):
+    on, off = tmp_path / 'on', tmp_path / 'off'
+    write_trace(on, 'a__b-1', [
+        trace_step('You fix bugs.', 'system_instruction', source='system'),
+        trace_step('Fix it.', 'task_prompt', source='user'),
+        trace_step('Run the tests first.', 'thinking', ['pytest -q'], completion=300),
+        *(trace_step(commands=['pytest -q']) for _ in range(11)),
+        trace_step('<|tool_call>call:run_command{command:<|"|>ls<|"|>}<tool_call|>', 'text', completion=50)])
+    write_trace(off, 'a__b-1', healthy_steps())
+    on_row, off_row = ag.session_rows(on, off)
+    assert on_row == {'entry': 'on', 'sessions': 1, 'calls': 13, 'thought_share': round(1 / 13, 4),
+                      'plain_tool_calls': 1, 'repeats': 12, 'repeat_command': 'pytest -q',
+                      'repeat_session': 'trace_a__b-1', 'tokens_per_call': round(1450 / 13, 2)}
+    assert off_row == {'entry': 'off', 'sessions': 1, 'calls': 5, 'thought_share': 0.8, 'plain_tool_calls': 0,
+                       'repeats': 1, 'repeat_command': 'cat f0.py', 'repeat_session': 'trace_a__b-1',
+                       'tokens_per_call': 100.0}
+    rows = {r['rule']: r for r in ag.behaviour_rows(on_row, off_row)}
+    assert [rows[k]['ok'] for k in ('thought share', 'plain tool calls', 'repeats', 'tokens per call')] == [
+        False, False, False, True]
+
+
+CANARY_NAMES = ['probe0', 'probe1', 'probe2', 'probe3', 'first_request']
+SERVED_SETTINGS = {'r': 16, 'lora_alpha': 16}
+
+
+def peft_canary(shifts: list[dict], names=CANARY_NAMES, settings=SERVED_SETTINGS) -> list[dict]:
+    """train_lora.py canary rows: the top ids and log-probabilities of the first position, adapter off and on, and
+    the rank and alpha of the adapter it loaded."""
+    rows = []
+    for name, s in zip(names, shifts):
+        adapter = moved_table(BASE_FIRST, s)
+        rows.append({'name': name, 'tokens': 7, 'shift_max': 1.0, **settings,
+                     'base': {'ids': list(BASE_FIRST), 'logprobs': list(BASE_FIRST.values())},
+                     'adapter': {'ids': list(adapter), 'logprobs': list(adapter.values())}})
+    return rows
+
+
+def served_canary(shifts: list[dict], noise: float = 0.0) -> list[dict]:
+    """canary_requests of the probe: the base twice (the second off by noise) and the adapter twice, per body."""
+    rows = []
+    for i, s in enumerate(shifts):
+        rows.append({'body': i, 'model': 'base', 'prompt_tokens': 7,
+                     'tables': [dict(BASE_FIRST), moved_table(BASE_FIRST, {}, noise)]})
+        rows.append({'body': i, 'model': 'probe', 'prompt_tokens': 7,
+                     'tables': [moved_table(BASE_FIRST, s)] * 2})
+    return rows
+
+
+def g3_inputs(tmp_path, served_shifts=None, heldout=(1.0, 0.9)):
+    probe = dk.adapter_probe(fake_server(3.0), rounds=2)
+    probe['canary_names'] = list(CANARY_NAMES)
+    probe['canary_requests'] = served_canary(served_shifts or [TRAINED_SHIFT] * 5)
+    probe['adapter_settings'] = {'probe': dict(SERVED_SETTINGS)}
+    probe['tokenizer_sha256'] = tr.TOKENIZER_SHA256
+    on, off = tmp_path / 'on', tmp_path / 'off'
+    for run_dir in (on, off):
+        write_trace(run_dir, 'a__b-1', healthy_steps())
+    (on / 'results' / 'llm_calls.json').write_text(json.dumps([{'kind': 'agent', 'model': 'openai/probe'}] * 3))
+    summary = {'heldout': {'base': heldout[0], 'adapter': heldout[1]}}
+    return peft_canary([TRAINED_SHIFT] * 5), probe, summary, on, off
+
+
+def test_g3_passes_a_trained_adapter_that_serves_as_peft_computes_it(tmp_path):
+    rows = ag.g3_rows(*g3_inputs(tmp_path), retried=False)
+    assert [r['rule'] for r in rows] == ['agreement', 'heldout', 'effect', 'stable', 'routing', 'thought share',
+                                         'plain tool calls', 'repeats', 'tokens per call']
+    assert ag.g3_verdict(rows) == 'pass' and all(r['reading'] == 'pass' for r in rows)
+
+
+def test_g3_asks_for_one_retry_then_stops(tmp_path):
+    # Two of five prompts move the other way on the server: 3 of 5 agree, below AGREE_MIN.
+    flipped = {t: -v for t, v in TRAINED_SHIFT.items()}
+    inputs = g3_inputs(tmp_path, served_shifts=[TRAINED_SHIFT] * 3 + [flipped] * 2)
+    first = ag.g3_rows(*inputs, retried=False)
+    assert first[0]['reading'] == 'retry' and '3 of 5' in first[0]['detail'] and ag.g3_verdict(first) == 'retry'
+    again = ag.g3_rows(*inputs, retried=True)
+    assert again[0]['reading'] == 'stop' and ag.g3_verdict(again) == 'stop'
+
+
+def test_g3_stops_at_once_when_the_heldout_loss_did_not_fall(tmp_path):
+    rows = ag.g3_rows(*g3_inputs(tmp_path, heldout=(1.0, 0.96)), retried=False)
+    assert rows[1]['rule'] == 'heldout' and rows[1]['reading'] == 'stop' and ag.g3_verdict(rows) == 'stop'
+
+
+def test_g3_fails_a_prompt_whose_served_prompt_has_another_token_count(tmp_path):
+    peft, probe, summary, on, off = g3_inputs(tmp_path)
+    for row in probe['canary_requests'][:4]:
+        row['prompt_tokens'] = 8
+    rows = ag.g3_rows(peft, probe, summary, on, off, retried=False)
+    assert rows[0]['reading'] == 'retry' and '3 of 5' in rows[0]['detail'] and 'prompt tokens' in rows[0]['detail']
+
+
+def write_g3_files(tmp_path, inputs) -> list[str]:
+    peft, probe, summary, on, off = inputs
+    (on / 'results' / 'probe').mkdir(parents=True, exist_ok=True)
+    (on / 'results' / 'probe' / 'adapter_probe.json').write_text(json.dumps(probe))
+    (tmp_path / 'peft.json').write_text(json.dumps(peft))
+    (tmp_path / 'summary.json').write_text(json.dumps(summary))
+    return ['g3', str(on), '--off', str(off), '--peft', str(tmp_path / 'peft.json'),
+            '--training', str(tmp_path / 'summary.json')]
+
+
+def g3_exit(argv) -> int:
+    with pytest.raises(SystemExit) as stop:
+        ag.main(argv)
+    return stop.value.code
+
+
+def test_g3_cli_gives_each_exit_code(tmp_path, capsys):
+    argv = write_g3_files(tmp_path, g3_inputs(tmp_path))
+    assert g3_exit(argv) == 0 and 'G3: pass' in capsys.readouterr().out
+    flipped = {t: -v for t, v in TRAINED_SHIFT.items()}
+    argv = write_g3_files(tmp_path, g3_inputs(tmp_path, served_shifts=[flipped] * 5))
+    assert g3_exit(argv) == 2
+    out = capsys.readouterr().out
+    assert 'G3: retry' in out and 'half lora_alpha' in out
+    # The PEFT side of the retry has to be measured again on the rescaled adapter, before the new session.
+    steps = [out.index(step) for step in ('train_lora.py rescale', 'train_lora.py canary', 'new canary session',
+                                          'g3 --retried')]
+    assert steps == sorted(steps)
+    assert g3_exit(argv + ['--retried']) == 3 and 'G3: stop' in capsys.readouterr().out
+
+
+def test_g3_cli_refuses_a_probe_without_canary_requests(tmp_path):
+    peft, probe, summary, on, off = g3_inputs(tmp_path)
+    del probe['canary_requests']
+    code = g3_exit(write_g3_files(tmp_path, (peft, probe, summary, on, off)))
+    assert code not in ag.G3_EXIT_CODES.values() and 'canary_requests' in str(code)
+
+
+def test_g3_refuses_a_retried_reading_with_the_peft_canary_of_the_old_alpha(tmp_path):
+    flipped = {t: -v for t, v in TRAINED_SHIFT.items()}
+    peft, probe, summary, on, off = g3_inputs(tmp_path, served_shifts=[flipped] * 5)
+    probe['adapter_settings']['probe']['lora_alpha'] = 8
+    code = g3_exit(write_g3_files(tmp_path, (peft, probe, summary, on, off)) + ['--retried'])
+    assert code not in ag.G3_EXIT_CODES.values() and 'lora_alpha' in code and '16' in code and '8' in code
+
+
+@pytest.mark.parametrize('side', ['peft', 'served'])
+def test_g3_refuses_when_either_side_does_not_name_the_adapter_rank_and_alpha(tmp_path, side):
+    peft, probe, summary, on, off = g3_inputs(tmp_path)
+    if side == 'peft':
+        for row in peft:
+            del row['lora_alpha']
+    else:
+        del probe['adapter_settings']
+    code = g3_exit(write_g3_files(tmp_path, (peft, probe, summary, on, off)))
+    assert code not in ag.G3_EXIT_CODES.values() and 'lora_alpha' in code
+
+
+NOT_A_CANARY = {
+    '4 prompts': CANARY_NAMES[:4],
+    '5 without the first request': ['probe0', 'probe1', 'probe2', 'probe3', 'probe4'],
+    '6 prompts': [*CANARY_NAMES, 'probe4'],
+}
+
+
+@pytest.mark.parametrize('side', ['peft', 'served'])
+@pytest.mark.parametrize('names', list(NOT_A_CANARY.values()), ids=list(NOT_A_CANARY))
+def test_g3_refuses_a_canary_that_is_not_five_prompts_with_a_first_request(tmp_path, side, names):
+    peft, probe, summary, on, off = g3_inputs(tmp_path)
+    if side == 'peft':
+        peft = peft_canary([TRAINED_SHIFT] * len(names), names)
+    else:
+        probe['canary_names'] = list(names)
+        probe['canary_requests'] = served_canary([TRAINED_SHIFT] * len(names))
+    code = g3_exit(write_g3_files(tmp_path, (peft, probe, summary, on, off)))
+    assert code not in ag.G3_EXIT_CODES.values() and 'first_request' in code and '5 prompts' in code
+
+
+@pytest.mark.parametrize('served', ['0' * 64, None])
+def test_g3_refuses_a_served_tokenizer_other_than_the_one_the_prompts_were_encoded_with(tmp_path, served):
+    peft, probe, summary, on, off = g3_inputs(tmp_path)
+    probe['tokenizer_sha256'] = served
+    code = g3_exit(write_g3_files(tmp_path, (peft, probe, summary, on, off)))
+    assert code not in ag.G3_EXIT_CODES.values() and 'tokenizer' in code and tr.TOKENIZER_SHA256[:12] in code
+
+
+def test_g3_stable_row_gives_its_own_advice(tmp_path):
+    peft, probe, summary, on, off = g3_inputs(tmp_path)
+    for prompt_row in probe['canary']:
+        prompt_row['adapters']['probe']['noise_adapter'] = 5.0
+    stable = next(r for r in ag.g3_rows(peft, probe, summary, on, off, retried=False) if r['rule'] == 'stable')
+    assert stable['reading'] == 'retry' and '--rank 8' not in stable['detail'] and 'rerun' not in stable['detail']
+    assert 'G0 row 6' in stable['detail'] and f'on {len(probe["canary"])} of {len(probe["canary"])}' in stable['detail']
+
+
+def test_plain_tool_calls_are_the_served_call_form_not_any_word_call(tmp_path):
+    messages = ['Let me recall: the test failed.', 'One function call: enough.', 'call:run_command{command:ls}',
+                'Now <|tool_call>', 'call: maybe']
+    write_trace(tmp_path, 'a__b-1', [trace_step(m, 'text') for m in messages])
+    assert ag.trace_stats('on', tmp_path)['plain_tool_calls'] == 2

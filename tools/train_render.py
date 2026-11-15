@@ -37,6 +37,8 @@ CONTROL_STRINGS = ('<|channel>', '<channel|>', '<|tool_call>', '<tool_call|>', '
 TOKENIZER_SHA256 = 'cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f'
 TOKENIZER_PATH = Path('/home/kreng/data/train/tokenizer/tokenizer.json')
 CONTEXT_CHARS = 60
+# The kernel writes request_NNNN.tokens.json beside each saved request, and the glob request_*.json matches both.
+SAVED_REQUEST = re.compile(r'request_\d+\.json')
 THOUGHT = re.compile(r'^<\|channel>thought\n(.*?)<channel\|>', re.S)
 CALL = re.compile(r'<\|tool_call>call:(\w+)\{(.*?)\}<tool_call\|>', re.S)
 ARG = re.compile(r'(\w+):(?:<\|"\|>(.*?)<\|"\|>|([^,}]*))', re.S)
@@ -330,7 +332,7 @@ def load_tokenizer(path: str):
 
 
 def saved_requests(dirs: list[str]) -> list[Path]:
-    return [f for d in dirs for f in sorted(Path(d).glob('request_*.json'))]
+    return [f for d in dirs for f in sorted(Path(d).glob('request_*.json')) if SAVED_REQUEST.fullmatch(f.name)]
 
 
 def cmd_check(args) -> int:
@@ -407,6 +409,9 @@ def cmd_rawturn(args) -> int:
     turns = json.loads(Path(args.raw_turn).read_text())
     differ = 0
     for i, turn in enumerate(turns if isinstance(turns, list) else [turns]):
+        if 'error' in turn:
+            print(f'{args.raw_turn} turn {i}: skipped, the kernel recorded {turn["error"]}')
+            continue
         row = raw_turn_check(turn, RAW_TURN_MESSAGES, [RAW_TURN_TOOL], template, bool(turn.get('thinking', False)))
         if row['equal']:
             print(f'{args.raw_turn} turn {i}: equal')

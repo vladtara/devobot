@@ -9,7 +9,8 @@ Blocks use the standard library only and do nothing at import.
   shared: task source paths, checked unpacking of the snapshot bundle, the workspace path wrapper,
           the guard against a stale mount of the run file
   sweep:  the task sets a sweep can mount, the soundness sweep plan, failure labels, the environment report
-  probe:  the vLLM build and log facts, the adapter probe of gate G0, the model's small files, one raw turn
+  probe:  the vLLM build and log facts, the adapter probe of gate G0, the canary requests of gate G3, the model's
+          small files, one raw turn per thinking setting
   teacher: network commands, the delta form of requests, dollars of a call, the record of a response, the arm
            pins, the budget guard and the model errors of a teacher run
   deps:   the allow-list of a task's install lines and the install step of arm deps (sweep and teacher)
@@ -279,6 +280,8 @@ PROBE_PROMPTS = (
     'Name three sorting algorithms and their average time complexity.',
 )
 PREFILL_FILLER = 'The quick brown fox jumps over the lazy dog. ' * 1200
+TOP_LOGPROBS = 20
+TOKEN_ID = 'token_id:'
 MODEL_FILES = ('chat_template.jinja', 'tokenizer_config.json', 'generation_config.json', 'config.json')
 RAW_TURN_MESSAGES = [
     {'role': 'system', 'content': 'You fix bugs in a Python repository. Use the tool to inspect files.'},
@@ -352,6 +355,39 @@ def canary_row(prompt: str, base_runs: list, adapter_runs: dict) -> dict:
     return row
 
 
+def first_table(resp: dict) -> dict[int, float]:
+    """The first position's top log-probabilities by token id, from a response asked with return_tokens_as_token_ids."""
+    table = {}
+    for t in resp['choices'][0]['logprobs']['content'][0]['top_logprobs']:
+        # A server that ignores the field writes token text, which no comparison with PEFT's ids can use.
+        if not t['token'].startswith(TOKEN_ID):
+            raise ValueError(f'token {t["token"]!r} is not written {TOKEN_ID}N')
+        table[int(t['token'][len(TOKEN_ID):])] = t['logprob']
+    return table
+
+
+def canary_tables(call, models: list[str], bodies: list[dict], repeats: int = 2) -> list[dict]:
+    """One row per body and model with the first-position tables of the repeats and the prompt's token count; a
+    request that fails gives its row an error instead, so one failure costs only that row."""
+    rows = []
+    for index, body in enumerate(bodies):
+        for model in models:
+            row = {'body': index, 'model': model}
+            try:
+                tables, prompt_tokens = [], None
+                for _ in range(repeats):
+                    resp = call('/chat/completions', {
+                        **body, 'model': model, 'max_tokens': 1, 'temperature': 0, 'seed': 0, 'logprobs': True,
+                        'top_logprobs': TOP_LOGPROBS, 'return_tokens_as_token_ids': True})[0]
+                    tables.append(first_table(resp))
+                    prompt_tokens = (resp.get('usage') or {}).get('prompt_tokens')
+                row.update(tables=tables, prompt_tokens=prompt_tokens)
+            except Exception as e:
+                row['error'] = f'{type(e).__name__}: {e}'[:500]
+            rows.append(row)
+    return rows
+
+
 def speed_summary(rows: list) -> dict:
     """Per model the median decode tokens per second and prefill seconds over the rounds."""
     out = {}
@@ -417,17 +453,45 @@ def copy_model_files(model_dir: Path, out_dir: Path) -> dict:
     return copied
 
 
-def raw_turn(call, root_call, model: str) -> dict:
+def raw_turn(call, root_call, model: str, thinking: bool) -> dict:
     """One tool step as the model emits it, special tokens included, for a fixed request with one tool."""
     tok = root_call('/tokenize', {'messages': RAW_TURN_MESSAGES, 'tools': [RAW_TURN_TOOL],
-                                  'add_generation_prompt': True})[0]
+                                  'add_generation_prompt': True,
+                                  'chat_template_kwargs': {'enable_thinking': thinking}})[0]
     prompt = root_call('/detokenize', {'tokens': tok['tokens']})[0].get('prompt', '')
     # skip_special_tokens and add_special_tokens are vLLM's request fields, written from memory, not run.
     out, seconds = call('/completions', {'model': model, 'prompt': prompt, 'max_tokens': 400, 'temperature': 0,
                                          'skip_special_tokens': False, 'add_special_tokens': False})
     choice = out['choices'][0]
-    return {'model': model, 'prompt_tokens': tok.get('count'), 'prompt': prompt, 'text': choice.get('text'),
-            'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
+    return {'model': model, 'thinking': thinking, 'prompt_tokens': tok.get('count'), 'prompt': prompt,
+            'text': choice.get('text'), 'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
+
+
+def raw_turns(call, root_call, models: list[str]) -> list[dict]:
+    """raw_turn of every model with thinking off and on; a turn that fails is a row with its error, so the others
+    are kept."""
+    turns = []
+    for model in models:
+        for thinking in (False, True):
+            try:
+                turns.append(raw_turn(call, root_call, model, thinking))
+            except Exception as e:
+                turns.append({'model': model, 'thinking': thinking, 'error': f'{type(e).__name__}: {e}'[:500]})
+    return turns
+
+
+def adapter_settings(files: dict) -> dict:
+    """Per served adapter the r and lora_alpha of the adapter_config.json beside its weights file, which g3 holds
+    against the PEFT canary's; a file without a readable config gives an error instead."""
+    out = {}
+    for name, path in files.items():
+        config_file = Path(path).parent / 'adapter_config.json'
+        try:
+            config = json.loads(config_file.read_text())
+            out[name] = {'r': config.get('r'), 'lora_alpha': config.get('lora_alpha')}
+        except Exception as e:
+            out[name] = {'error': f'{config_file.name}: {type(e).__name__}: {e}'[:300]}
+    return out
 # <<< devset:probe
 
 # >>> devset:teacher

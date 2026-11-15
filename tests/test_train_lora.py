@@ -321,3 +321,38 @@ def test_the_load_arguments_give_the_text_model_sdpa_and_leave_the_towers_alone(
     assert model.config.get_text_config()._attn_implementation == 'sdpa'
     assert model.model.audio_tower.config._attn_implementation == 'eager'
     assert model.model.vision_tower.config._attn_implementation == 'sdpa'
+
+
+def test_rescale_changes_only_alpha(tmp_path, capsys):
+    out, shapes = reference_adapter(tmp_path, lora_alpha=16)
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    assert tl.main(['rescale', str(out), '--alpha', '8']) == 0
+    after = {p.name: p.read_bytes() for p in out.iterdir()}
+    assert sorted(after) == sorted(before)
+    assert all(after[n] == before[n] for n in before if n != 'adapter_config.json')
+    config = json.loads(after['adapter_config.json'])
+    assert config == {**json.loads(before['adapter_config.json']), 'lora_alpha': 8}
+    assert after['adapter_config.json'].decode() == json.dumps(config, indent=2, sort_keys=True) + '\n'
+    assert 'lora_alpha 16 -> 8' in capsys.readouterr().out
+    assert tl.adapter_problems(out, shapes, ap.adapter_config(4, 8, None)) == []
+    for alpha in ('0', '-4'):
+        with pytest.raises(SystemExit):
+            tl.main(['rescale', str(out), '--alpha', alpha])
+    assert json.loads((out / 'adapter_config.json').read_text())['lora_alpha'] == 8
+
+
+def test_canary_output_names_the_rank_and_alpha_of_the_adapter_it_loaded(tmp_path, monkeypatch):
+    out, _ = reference_adapter(tmp_path, lora_alpha=8)
+    loaded = []
+    monkeypatch.setattr(tl, 'load_base', lambda model_dir, device: 'base')
+    monkeypatch.setattr(tl, 'load_exported', lambda base, adapter_dir: loaded.append(adapter_dir) or 'peft')
+    monkeypatch.setattr(tl, 'canary', lambda model, prompts: [
+        {'name': p['name'], 'tokens': 3, 'base': {'ids': [1]}, 'adapter': {'ids': [2]}, 'shift_max': 0.5}
+        for p in prompts])
+    prompts = tmp_path / 'prompts.jsonl'
+    prompts.write_text(json.dumps({'name': 'first_request', 'input_ids': [2, 3, 4]}) + '\n')
+    result = tmp_path / 'canary_peft.json'
+    assert tl.main(['canary', '--model', 'm', '--adapter', str(out), '--prompts', str(prompts),
+                    '--out', str(result)]) == 0
+    (row,) = json.loads(result.read_text())
+    assert loaded == [out] and row['name'] == 'first_request' and (row['r'], row['lora_alpha']) == (4, 8)

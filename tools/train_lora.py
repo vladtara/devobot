@@ -14,6 +14,7 @@ are not installed.
   train_lora.py measure --model DIR --train FILE --lengths 8000,16000,30000
   train_lora.py canary --model DIR --adapter DIR --prompts CANARY.jsonl --out FILE
   train_lora.py check ADAPTER_DIR --sample DIR [--shapes module_shapes.json | --config CONFIG_JSON]
+  train_lora.py rescale ADAPTER_DIR --alpha N   (rewrites lora_alpha only: the one retry of gate G3)
 """
 
 from __future__ import annotations
@@ -615,7 +616,10 @@ def cmd_measure(args) -> int:
 
 def cmd_canary(args) -> int:
     model = load_exported(load_base(Path(args.model), args.device), Path(args.adapter))
-    rows = canary(model, read_jsonl(args.prompts))
+    config = json.loads((Path(args.adapter) / 'adapter_config.json').read_text())
+    # g3 holds these against the served adapter's config, so a canary of the adapter before a rescale is refused.
+    settings = {'r': config.get('r'), 'lora_alpha': config.get('lora_alpha')}
+    rows = [{**row, **settings} for row in canary(model, read_jsonl(args.prompts))]
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(rows, indent=1) + '\n')
     for row in rows:
@@ -637,6 +641,25 @@ def cmd_check(args) -> int:
         print(problem)
     print(f'{adapter_dir}: {len(problems)} problems, {len(shapes)} modules expected')
     return 1 if problems else 0
+
+
+def rescale(adapter_dir: Path, alpha: int) -> int:
+    """Set lora_alpha in adapter_config.json, written as write_adapter writes it; the weights stay as they are.
+    Returns the alpha it replaced."""
+    path = Path(adapter_dir) / 'adapter_config.json'
+    config = json.loads(path.read_text())
+    before = config['lora_alpha']
+    config['lora_alpha'] = alpha
+    path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+    return before
+
+
+def cmd_rescale(args) -> int:
+    if args.alpha <= 0:
+        raise SystemExit(f'--alpha must be a positive integer, not {args.alpha}')
+    before = rescale(Path(args.adapter_dir), args.alpha)
+    print(f'{args.adapter_dir}: lora_alpha {before} -> {args.alpha}')
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -684,6 +707,10 @@ def main(argv: list[str] | None = None) -> int:
     shapes.add_argument('--shapes', help='module_shapes.json (default: the one in ADAPTER_DIR)')
     shapes.add_argument('--config', help='config.json of the base model')
     k.set_defaults(func=cmd_check)
+    r = sub.add_parser('rescale', help='rewrite lora_alpha in adapter_config.json, nothing else')
+    r.add_argument('adapter_dir')
+    r.add_argument('--alpha', type=int, required=True)
+    r.set_defaults(func=cmd_rescale)
     args = ap_.parse_args(argv)
     return args.func(args)
 

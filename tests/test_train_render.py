@@ -9,7 +9,7 @@ from train_helpers import char_tokenizer
 TEMPLATE = (Path(__file__).parent / 'fixtures' / 'train' / 'chat_template.hf-31b.jinja').read_text()
 SERVED = (Path(__file__).parents[1] / 'data' / 'train' / 'templates' / 'gemma-4-31b-it-qat-w4a16-ct.jinja').read_text()
 SAVED = sorted(f for f in (Path(__file__).parents[1] / 'results' / 'kaggle').glob('*/output/requests/request_*.json')
-               if 'hold' not in str(f))
+               if 'hold' not in str(f) and tr.SAVED_REQUEST.fullmatch(f.name))
 PARAMS = {'extra_body': {'chat_template_kwargs': {'enable_thinking': True}}}
 TOOLS = [{'type': 'function', 'function': {
     'name': 'run_command', 'description': 'Run a shell command.',
@@ -283,3 +283,22 @@ def test_the_served_tokenizer_keeps_every_marker_whole():
            '<|channel>': 100, '<channel|>': 101, '<|turn>': 105, '<turn|>': 106}
     assert {s: tok.token_to_id(s) for s in ids} == ids
     assert tok.encode('<bos><|turn>user\nhi<turn|>\n', add_special_tokens=False).ids == [2, 105, 2364, 107, 2202, 106, 107]
+
+
+def test_saved_requests_leave_out_the_kernel_token_id_files(tmp_path):
+    for name in ('request_0001.json', 'request_0001.tokens.json', 'request_0001.rendered.txt', 'request_0012.json'):
+        (tmp_path / name).write_text('{}')
+    assert [f.name for f in tr.saved_requests([str(tmp_path)])] == ['request_0001.json', 'request_0012.json']
+
+
+def test_rawturn_skips_the_turns_the_kernel_could_not_get(tmp_path, monkeypatch, capsys):
+    checked = []
+    monkeypatch.setattr(tr, 'raw_turn_check', lambda turn, *rest: checked.append(turn['text']) or {'equal': True})
+    turns = [{'model': 'm', 'thinking': False, 'text': 'one'},
+             {'model': 'm', 'thinking': True, 'error': 'OSError: 400'}]
+    path = tmp_path / 'raw_turn.json'
+    path.write_text(json.dumps(turns))
+    (tmp_path / 't.jinja').write_text('')
+    assert tr.main(['rawturn', str(path), '--template', str(tmp_path / 't.jinja')]) == 0
+    out = capsys.readouterr().out
+    assert checked == ['one'] and 'turn 0: equal' in out and 'turn 1: skipped, the kernel recorded OSError: 400' in out

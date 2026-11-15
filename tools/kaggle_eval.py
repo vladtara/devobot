@@ -22,6 +22,9 @@ that already has output, unless --force. A kernel keeps only its latest run, so
 the kernel is COMPLETE and its run_meta.json carries the label (--force skips both).
 Every push goes out from a copy of notebooks/eval under results/kaggle/<label>/kernel, whose line
 EXPECTED_RUN_SHA256 = '' holds the sha256 of the uploaded run.json; the kernel refuses a mount that differs.
+`--canary FILE` takes the canary prompts that tools/train_render.py prompts writes (5, one of them first_request)
+and uploads their request bodies, without token ids, as canary.json; run.json then names its sha256 and the
+kernel's probe sends each body to the base and every adapter (gate G3).
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ import time
 import zipfile
 from pathlib import Path
 
+from adapter_gate import CANARY_SIZE, FIRST_REQUEST
 from devset_kernel import FRESH_TASK_FILES
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -182,6 +186,30 @@ def zip_model(path: Path) -> str:
     return next(iter(models))
 
 
+def canary_bodies(path: str) -> list[dict]:
+    """The rows of canary.json from the prompts file of train_render.py (JSON lines, or one JSON list): name and
+    request body of each prompt, without its token ids."""
+    try:
+        text = Path(path).read_text()
+        if text.lstrip().startswith('['):
+            rows = json.loads(text)
+        else:
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'--canary {path}: unreadable: {e}')
+    bad = [i for i, row in enumerate(rows) if not isinstance(row, dict) or not isinstance(row.get('body'), dict)
+           or not isinstance(row['body'].get('messages'), list)]
+    if not rows or bad:
+        raise SystemExit(f'--canary {path}: expected rows with a request body that holds messages; '
+                         f'{"no rows" if not rows else f"rows {bad[:5]} have none"}')
+    names = [row.get('name') for row in rows]
+    # g3 refuses any other canary, so pushing one would spend a session for no reading.
+    if len(rows) != CANARY_SIZE or names.count(FIRST_REQUEST) != 1:
+        raise SystemExit(f'--canary {path}: {len(rows)} prompts named {names}; a canary is {CANARY_SIZE} prompts, one '
+                         f'of them {FIRST_REQUEST} (train_render.py prompts --request)')
+    return [{'name': row.get('name'), 'body': row['body']} for row in rows]
+
+
 def check_session_zips(zips: list[Path]) -> None:
     models = {str(z): zip_model(z) for z in zips}
     if len(set(models.values())) != 1:
@@ -293,6 +321,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     for each in labels:
         if (RUNS_DIR / each / 'output').exists() and not args.force:
             raise SystemExit(f'{each} already has output/ from an earlier run; choose a new label or pass --force')
+    # getattr, because callers that build the argument object by hand may not set the option.
+    canary = canary_bodies(args.canary) if getattr(args, 'canary', None) else None
     fresh = fresh_keys(args, extra)
     if not args.force:
         check_kernel_free(slug)
@@ -303,6 +333,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     shutil.copy(args.submission, upload / 'submission.zip')
     for entry, zip_path in extra:
         shutil.copy(zip_path, upload / entry['submission'])
+    if canary is not None:
+        (upload / 'canary.json').write_text(json.dumps(canary, indent=1))
 
     run_cfg: dict = {'label': label, 'concurrency': args.concurrency}
     if args.tasks:
@@ -321,6 +353,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     # getattr, because callers that build the argument object by hand may not set the flag.
     if getattr(args, 'probe_only', False):
         run_cfg['probe_only'] = True
+    if canary is not None:
+        # run.json carries the kernel's stale-mount guard, so naming the file here guards it too.
+        run_cfg['canary_sha256'] = hashlib.sha256((upload / 'canary.json').read_bytes()).hexdigest()
     if extra:
         run_cfg['runs'] = [{'label': label, 'submission': 'submission.zip'}, *(entry for entry, _ in extra)]
     (upload / 'run.json').write_text(json.dumps(run_cfg, indent=1))
@@ -537,6 +572,8 @@ def main() -> None:
     r.add_argument('--timeout-hours', type=float, help='kernel run limit')
     r.add_argument('--probe-only', action='store_true',
                    help='stop after the adapter probe of gate G0; no task runs (push it without task options)')
+    r.add_argument('--canary', metavar='FILE',
+                   help='canary prompts of train_render.py prompts; the probe sends their bodies (gate G3)')
     r.add_argument('--kernel', default=DEFAULT_KERNEL, help='kernel name (default: %(default)s)')
     r.add_argument('--force', action='store_true',
                    help='push even if the kernel is running or queued, or the label already has output')

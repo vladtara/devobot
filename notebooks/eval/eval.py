@@ -16,7 +16,10 @@ Outputs land in /kaggle/working/results and a results.tar.gz for easy download.
 
 The vLLM log, its facts and the adapter probe of gate G0 land in /kaggle/working/probe and in every
 results.tar.gz under results/probe. Optional probe (false skips the probe; the log is kept in any case) and
-probe_only (true stops after the probe, with no task run).
+probe_only (true stops after the probe, with no task run). When the run dataset holds canary.json (written by
+tools/kaggle_eval.py run --canary), the probe also sends each of its request bodies to the base and every adapter
+and adds the first-position tables to adapter_probe.json under canary_requests (gate G3); run.json key
+canary_sha256 names the file that must be there.
 
 Optional key runs: a list of {label, submission (zip name in the run dataset), and any of the keys
 above}. The model server starts once and the entries run in order; a key an entry lacks comes from
@@ -272,6 +275,8 @@ PROBE_PROMPTS = (
     'Name three sorting algorithms and their average time complexity.',
 )
 PREFILL_FILLER = 'The quick brown fox jumps over the lazy dog. ' * 1200
+TOP_LOGPROBS = 20
+TOKEN_ID = 'token_id:'
 MODEL_FILES = ('chat_template.jinja', 'tokenizer_config.json', 'generation_config.json', 'config.json')
 RAW_TURN_MESSAGES = [
     {'role': 'system', 'content': 'You fix bugs in a Python repository. Use the tool to inspect files.'},
@@ -345,6 +350,39 @@ def canary_row(prompt: str, base_runs: list, adapter_runs: dict) -> dict:
     return row
 
 
+def first_table(resp: dict) -> dict[int, float]:
+    """The first position's top log-probabilities by token id, from a response asked with return_tokens_as_token_ids."""
+    table = {}
+    for t in resp['choices'][0]['logprobs']['content'][0]['top_logprobs']:
+        # A server that ignores the field writes token text, which no comparison with PEFT's ids can use.
+        if not t['token'].startswith(TOKEN_ID):
+            raise ValueError(f'token {t["token"]!r} is not written {TOKEN_ID}N')
+        table[int(t['token'][len(TOKEN_ID):])] = t['logprob']
+    return table
+
+
+def canary_tables(call, models: list[str], bodies: list[dict], repeats: int = 2) -> list[dict]:
+    """One row per body and model with the first-position tables of the repeats and the prompt's token count; a
+    request that fails gives its row an error instead, so one failure costs only that row."""
+    rows = []
+    for index, body in enumerate(bodies):
+        for model in models:
+            row = {'body': index, 'model': model}
+            try:
+                tables, prompt_tokens = [], None
+                for _ in range(repeats):
+                    resp = call('/chat/completions', {
+                        **body, 'model': model, 'max_tokens': 1, 'temperature': 0, 'seed': 0, 'logprobs': True,
+                        'top_logprobs': TOP_LOGPROBS, 'return_tokens_as_token_ids': True})[0]
+                    tables.append(first_table(resp))
+                    prompt_tokens = (resp.get('usage') or {}).get('prompt_tokens')
+                row.update(tables=tables, prompt_tokens=prompt_tokens)
+            except Exception as e:
+                row['error'] = f'{type(e).__name__}: {e}'[:500]
+            rows.append(row)
+    return rows
+
+
 def speed_summary(rows: list) -> dict:
     """Per model the median decode tokens per second and prefill seconds over the rounds."""
     out = {}
@@ -410,17 +448,45 @@ def copy_model_files(model_dir: Path, out_dir: Path) -> dict:
     return copied
 
 
-def raw_turn(call, root_call, model: str) -> dict:
+def raw_turn(call, root_call, model: str, thinking: bool) -> dict:
     """One tool step as the model emits it, special tokens included, for a fixed request with one tool."""
     tok = root_call('/tokenize', {'messages': RAW_TURN_MESSAGES, 'tools': [RAW_TURN_TOOL],
-                                  'add_generation_prompt': True})[0]
+                                  'add_generation_prompt': True,
+                                  'chat_template_kwargs': {'enable_thinking': thinking}})[0]
     prompt = root_call('/detokenize', {'tokens': tok['tokens']})[0].get('prompt', '')
     # skip_special_tokens and add_special_tokens are vLLM's request fields, written from memory, not run.
     out, seconds = call('/completions', {'model': model, 'prompt': prompt, 'max_tokens': 400, 'temperature': 0,
                                          'skip_special_tokens': False, 'add_special_tokens': False})
     choice = out['choices'][0]
-    return {'model': model, 'prompt_tokens': tok.get('count'), 'prompt': prompt, 'text': choice.get('text'),
-            'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
+    return {'model': model, 'thinking': thinking, 'prompt_tokens': tok.get('count'), 'prompt': prompt,
+            'text': choice.get('text'), 'finish_reason': choice.get('finish_reason'), 'seconds': round(seconds, 2)}
+
+
+def raw_turns(call, root_call, models: list[str]) -> list[dict]:
+    """raw_turn of every model with thinking off and on; a turn that fails is a row with its error, so the others
+    are kept."""
+    turns = []
+    for model in models:
+        for thinking in (False, True):
+            try:
+                turns.append(raw_turn(call, root_call, model, thinking))
+            except Exception as e:
+                turns.append({'model': model, 'thinking': thinking, 'error': f'{type(e).__name__}: {e}'[:500]})
+    return turns
+
+
+def adapter_settings(files: dict) -> dict:
+    """Per served adapter the r and lora_alpha of the adapter_config.json beside its weights file, which g3 holds
+    against the PEFT canary's; a file without a readable config gives an error instead."""
+    out = {}
+    for name, path in files.items():
+        config_file = Path(path).parent / 'adapter_config.json'
+        try:
+            config = json.loads(config_file.read_text())
+            out[name] = {'r': config.get('r'), 'lora_alpha': config.get('lora_alpha')}
+        except Exception as e:
+            out[name] = {'error': f'{config_file.name}: {type(e).__name__}: {e}'[:300]}
+    return out
 # <<< devset:probe
 
 # A stale mount of the run dataset costs seconds here, before the install and the model load.
@@ -711,7 +777,8 @@ def unpack_submission(zip_name: str, dest: Path) -> None:
     elif unpacked is not None:
         shutil.copytree(unpacked, dest)
     elif not SESSION and (RUN_DIR / 'agent.yaml').exists():
-        shutil.copytree(RUN_DIR, dest, ignore=shutil.ignore_patterns('run.json', 'dataset-metadata.json'))
+        shutil.copytree(RUN_DIR, dest,
+                        ignore=shutil.ignore_patterns('run.json', 'dataset-metadata.json', 'canary.json'))
     assert (dest / 'agent.yaml').exists(), 'agent.yaml not found in the run dataset'
 
 
@@ -917,15 +984,36 @@ if run_cfg.get('probe', True):
         report = adapter_probe(lambda path, body: http_call(server.base_url, path, body))
         report['build'] = vllm_build_facts(VLLM_ROOT)
         report['model_files'] = copy_model_files(MODEL_PATH, PROBE_DIR)
+        # The canary's PEFT side encodes its prompts with our copy of the tokenizer, so the served one is named.
+        tokenizer_file = MODEL_PATH / 'tokenizer.json'
+        report['tokenizer_sha256'] = file_sha256(tokenizer_file) if tokenizer_file.is_file() else None
+        report['adapter_settings'] = adapter_settings({name: info.path for name, info in adapter_map.items()})
         (PROBE_DIR / 'adapter_probe.json').write_text(json.dumps(report, indent=1))
         log(f'adapter probe: {json.dumps(report["canary"])[:1500]}')
+        canary_file = RUN_DIR / 'canary.json'
+        if canary_file.is_file() or run_cfg.get('canary_sha256'):
+            try:
+                found = file_sha256(canary_file)
+                if run_cfg.get('canary_sha256') not in (None, found):
+                    raise ValueError(f'canary.json has sha256 {found[:12]}, run.json names '
+                                     f'{run_cfg["canary_sha256"][:12]}')
+                canary_rows = json.loads(canary_file.read_text())
+                report['canary_names'] = [row.get('name') for row in canary_rows]
+                report['canary_requests'] = canary_tables(
+                    lambda path, body: http_call(server.base_url, path, body), [report['base'], *report['adapters']],
+                    [row['body'] for row in canary_rows])
+            except Exception as e:
+                report['canary_requests'] = [{'error': f'{type(e).__name__}: {e}'[:500]}]
+            (PROBE_DIR / 'adapter_probe.json').write_text(json.dumps(report, indent=1))
+            log(f'canary requests: {sum("error" in r for r in report["canary_requests"])} errors in '
+                f'{len(report["canary_requests"])} rows')
     except Exception as e:
         log(f'adapter probe failed: {e!r}')
     try:
         server_root = server.base_url.rstrip('/').removesuffix('/v1')
         cards = http_call(server.base_url, '/models')[0]['data']
-        turns = [raw_turn(lambda path, body: http_call(server.base_url, path, body),
-                          lambda path, body: http_call(server_root, path, body), c['id']) for c in cards]
+        turns = raw_turns(lambda path, body: http_call(server.base_url, path, body),
+                          lambda path, body: http_call(server_root, path, body), [c['id'] for c in cards])
         (PROBE_DIR / 'raw_turn.json').write_text(json.dumps(turns, indent=1))
     except Exception as e:
         log(f'raw turn failed: {e!r}')
@@ -948,7 +1036,7 @@ def _count(value):
 
 
 def render_requests() -> None:
-    """Ask the server for the exact prompt text of each saved request."""
+    """Ask the server for the exact prompt text and token ids of each saved request."""
     import urllib.request
 
     root = server.base_url.rstrip('/')
@@ -960,7 +1048,8 @@ def render_requests() -> None:
         with urllib.request.urlopen(req, timeout=120) as resp:
             return json.loads(resp.read())
 
-    for f in sorted(REQ_DIR.glob('request_*.json')):
+    # The glob also matches the token-id files this function writes.
+    for f in sorted(p for p in REQ_DIR.glob('request_*.json') if re.fullmatch(r'request_\d+\.json', p.name)):
         try:
             saved = json.loads(f.read_text())
             body = {'messages': saved['messages'], 'add_generation_prompt': True}
@@ -972,6 +1061,7 @@ def render_requests() -> None:
             tok = post('/tokenize', body)
             text = post('/detokenize', {'tokens': tok['tokens']}).get('prompt', '')
             f.with_suffix('.rendered.txt').write_text(f"# {tok.get('count')} tokens\n{text}")
+            f.with_suffix('.tokens.json').write_text(json.dumps(tok['tokens']))
         except Exception as e:
             log(f'render {f.name}: {e}')
 

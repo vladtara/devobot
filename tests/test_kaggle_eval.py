@@ -938,3 +938,68 @@ def test_run_does_not_push_when_the_dataset_keeps_an_earlier_run_json(monkeypatc
         ke.cmd_run(run_args(tmp_path, force=False))
     assert ('kernels', 'push') not in [c[:2] for c in calls]
     assert not (tmp_path / 'runs' / 'lab' / 'kernel.txt').exists()
+
+
+CANARY_NAMES = ['probe0', 'probe1', 'probe2', 'probe3', 'first_request']
+
+
+def canary_row(name: str) -> dict:
+    return {'name': name, 'body': {'messages': [{'role': 'user', 'content': name}],
+                                   'chat_template_kwargs': {'enable_thinking': False}}, 'input_ids': [2, 3, 4]}
+
+
+def canary_prompts_file(tmp_path, rows=None) -> Path:
+    """The output of train_render.py prompts: one JSON line per prompt with its body and token ids."""
+    rows = rows if rows is not None else [canary_row(name) for name in CANARY_NAMES]
+    path = tmp_path / 'canary.jsonl'
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    return path
+
+
+def test_run_with_canary_uploads_the_bodies_without_token_ids_and_pins_them_in_run_json(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = run_args(tmp_path, force=False)
+    args.canary = str(canary_prompts_file(tmp_path))
+    ke.cmd_run(args)
+    upload = tmp_path / 'runs' / 'lab' / 'upload'
+    canary = json.loads((upload / 'canary.json').read_text())
+    assert canary == [{'name': name, 'body': canary_row(name)['body']} for name in CANARY_NAMES]
+    run_cfg = json.loads((upload / 'run.json').read_text())
+    assert run_cfg['canary_sha256'] == hashlib.sha256((upload / 'canary.json').read_bytes()).hexdigest()
+    pushed = (tmp_path / 'runs' / 'lab' / 'kernel' / 'eval.py').read_text()
+    assert f"EXPECTED_RUN_SHA256 = '{hashlib.sha256((upload / 'run.json').read_bytes()).hexdigest()}'" in pushed
+
+
+@pytest.mark.parametrize('rows', [[], [{'name': 'x', 'input_ids': [1]}], [{'name': 'x', 'body': {'tools': []}}]],
+                         ids=['empty', 'no body', 'no messages'])
+def test_a_canary_without_request_bodies_is_refused_before_anything_happens(monkeypatch, tmp_path, rows):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = run_args(tmp_path, force=False)
+    args.canary = str(canary_prompts_file(tmp_path, rows))
+    with pytest.raises(SystemExit, match='canary'):
+        ke.cmd_run(args)
+    assert calls == [] and not (tmp_path / 'runs').exists()
+
+
+NOT_A_CANARY = {
+    '4 prompts': CANARY_NAMES[:4],
+    '5 without the first request': ['probe0', 'probe1', 'probe2', 'probe3', 'probe4'],
+    '6 prompts': [*CANARY_NAMES, 'probe4'],
+}
+
+
+@pytest.mark.parametrize('names', list(NOT_A_CANARY.values()), ids=list(NOT_A_CANARY))
+def test_a_canary_that_is_not_five_prompts_with_a_first_request_is_refused_before_anything_happens(
+        monkeypatch, tmp_path, names):
+    calls = []
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle(calls, COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = run_args(tmp_path, force=False)
+    args.canary = str(canary_prompts_file(tmp_path, [canary_row(name) for name in names]))
+    with pytest.raises(SystemExit, match='5 prompts.*first_request'):
+        ke.cmd_run(args)
+    assert calls == [] and not (tmp_path / 'runs').exists()
