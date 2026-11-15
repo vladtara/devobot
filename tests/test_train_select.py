@@ -37,20 +37,25 @@ def fake_blocks(monkeypatch):
 
 
 def session_calls(task, sample, steps, system=SYSTEM):
-    """Call rows of one session as the teacher kernel writes them: each request as a delta of the one before."""
+    """Call rows of one session as the teacher kernel writes them: each request as a delta of the one before. A step
+    (thought, name, args, text) also writes TEXT; with name None it is a text answer."""
     history = [{'role': 'system', 'content': system}, {'role': 'user', 'content': f'Fix {task}.'}]
     rows, shared = [], 0
-    for i, (thought, name, args) in enumerate(steps):
+    for i, (thought, name, args, *said) in enumerate(steps):
+        text = said[0] if said else ''
+        calls = [{'name': name, 'arguments': json.dumps(args)}] if name else []
         rows.append({'task': task, 'sample': sample, 'call': i, 'kind': 'agent', 'shared': shared,
                      'messages': history[shared:], 'tools_sha256': TOOLS_SHA, 'params': PARAMS,
-                     'response_record': {'reasoning': thought, 'content': '', 'finish_reason': 'tool_calls',
-                                         'tool_calls': [{'name': name, 'arguments': json.dumps(args)}]}})
+                     'response_record': {'reasoning': thought, 'content': text,
+                                         'finish_reason': 'tool_calls' if name else 'stop', 'tool_calls': calls}})
         shared = len(history)
-        history = history + [
-            {'role': 'assistant', 'reasoning_content': thought,
-             'tool_calls': [{'type': 'function', 'id': f'c{i}',
-                             'function': {'name': name, 'arguments': json.dumps(args)}}]},
-            {'role': 'tool', 'tool_call_id': f'c{i}', 'content': 'ok'}]
+        message = {'role': 'assistant', 'reasoning_content': thought}
+        if text:
+            message['content'] = text
+        if name:
+            message['tool_calls'] = [{'type': 'function', 'id': f'c{i}',
+                                      'function': {'name': name, 'arguments': json.dumps(args)}}]
+        history = history + [message] + ([{'role': 'tool', 'tool_call_id': f'c{i}', 'content': 'ok'}] if name else [])
     return rows
 
 
@@ -364,3 +369,49 @@ def test_the_written_files_hold_whole_repositories(tmp_path):
     for p in provenance:
         other = 'heldout' if p['set'] == 'train' else 'train'
         assert p['session'] in sessions[p['set']] and p['session'] not in sessions[other]
+
+
+SAID = [('Look first.', 'run_command', {'command': 'ls'}, 'I list the files.'),
+        ('Read it.', 'read_file', {'filepath': 'a.py'}, 'Now a.py.')]
+
+
+def test_strip_keeps_a_session_with_text_beside_calls_and_counts_what_it_removed(tmp_path, capsys):
+    write_run(tmp_path, [spec('ok__clean-1'), spec('ok__said-2', steps=SAID)])
+    assert build(tmp_path, '--heldout-share', '0') == 0
+    record = json.loads((tmp_path / 'record' / 'unit.select.json').read_text())
+    assert record['beside_text'] == 'refuse' and {k: v for k, v in record['counts'].items() if v} == {'irregular': 1}
+    capsys.readouterr()
+    assert build(tmp_path, '--set', 'strip', '--heldout-share', '0', '--beside-text', 'strip') == 0
+    record = json.loads((tmp_path / 'record' / 'strip.select.json').read_text())
+    assert record['beside_text'] == 'strip' and not any(record['counts'].values())
+    assert record['stripped'] == {'sessions': 1, 'answers': 2, 'characters': len('I list the files.Now a.py.')}
+    provenance = read_lines(tmp_path / 'record' / 'strip.provenance.jsonl')
+    assert {p['row_id']: p['stripped_answers'] for p in provenance} == {'ok__clean-1': 0, 'ok__said-2': 2}
+    assert 'stripped 2 answers (26 characters) in 1 kept sessions' in capsys.readouterr().out
+    assert not blocked_in_windows(tmp_path, 'strip', 'I list') and not blocked_in_windows(tmp_path, 'strip', 'Now a')
+    # The windows are those of the same session recorded without the text.
+    write_run(tmp_path / 'twin', [spec('ok__clean-1'), spec('ok__said-2')])
+    assert build(tmp_path / 'twin', '--set', 'strip', '--heldout-share', '0') == 0
+    assert ((tmp_path / 'data' / 'strip' / 'train.jsonl').read_text()
+            == (tmp_path / 'twin' / 'data' / 'strip' / 'train.jsonl').read_text())
+
+
+def test_control_markup_drops_a_session_only_in_text_that_is_trained(tmp_path):
+    write_run(tmp_path, [
+        spec('ctl__beside-1', steps=[('Look.', 'run_command', {'command': 'ls'}, 'Odd <|turn> text.'), CLEAN[1]]),
+        spec('ctl__answer-2', steps=[CLEAN[0], ('', None, None, 'Done <|turn> now.')]),
+        spec('ctl__args-3', steps=[('Look.', 'run_command', {'command': 'ls �'}, 'Listing.')]),
+    ])
+    assert build(tmp_path, '--beside-text', 'strip', '--heldout-share', '0') == 0
+    counts = json.loads((tmp_path / 'record' / 'unit.select.json').read_text())['counts']
+    # The text answer is refused by the render before the control-text filter reads it.
+    assert {k: v for k, v in counts.items() if v} == {'irregular': 1, 'control-text': 1}
+    assert [r['instance_id'] for r in read_lines(tmp_path / 'data' / 'unit' / 'rows.jsonl')] == ['ctl__beside-1']
+    sessions = {s['task']: s for s in ts.load_sessions(tmp_path / 'run', 'gemma')}
+    tok = tr.load_tokenizer(str(tmp_path / 'tok.json'))
+
+    def control(task, beside):
+        return ts.session_facts(sessions[task], None, tok, beside=beside)['control_text']
+
+    assert control('ctl__beside-1', 'refuse') and not control('ctl__beside-1', 'strip')
+    assert control('ctl__answer-2', 'strip') and control('ctl__args-3', 'strip')

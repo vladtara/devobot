@@ -2,7 +2,8 @@
 
   train_select.py build --run DIR --arm NAME [--run DIR --arm NAME ...] --set NAME --template T --tokenizer TOK \\
       --budget-tokens B [--thoughts keep|drop] [--max-thought 2048] [--max-calls 40] [--max-window 32768] \\
-      [--per-task 2] [--per-repo 16] [--heldout-share 0.05] [--seed 0] [--entry-request REQUEST_JSON]
+      [--per-task 2] [--per-repo 16] [--heldout-share 0.05] [--seed 0] [--entry-request REQUEST_JSON] \\
+      [--beside-text refuse|strip]
 
 DIR is a pulled teacher run (results/teacher/<label>, whose arms lie under output/, or that output folder itself):
 run_meta.json, and per arm calls.jsonl, sessions.jsonl, tools/<sha256>.json and results/s<sample>/task_results.jsonl.
@@ -15,7 +16,9 @@ listed in unrecorded.jsonl), control text in what the model wrote, more agent ca
 within THOUGHT_MARGIN tokens of --max-thought or above it (a thought cut at the thinking budget ends with a channel
 close the model did not choose), labelled tokens above --budget-tokens, a window above --max-window tokens. The
 rest is capped, shortest first, at --per-task sessions per task and --per-repo per repository, and whole
-repositories go to the held-out file by a seeded hash. Commands and tool paths are read from the responses and from
+repositories go to the held-out file by a seeded hash. Text beside a tool call makes a session irregular; with
+--beside-text strip it is removed from every answer and history before the render and is not read for control text,
+and the counts of what was removed go to the record. Commands and tool paths are read from the responses and from
 every assistant tool call in the rebuilt request histories, so the filters see each call a window can hold.
 
 Writes <data-dir>/<set>/train.jsonl and heldout.jsonl (window records: token ids and labelled token ranges),
@@ -104,10 +107,10 @@ def load_sessions(run: Path, arm: str) -> list[dict]:
     return sessions
 
 
-def written_texts(record: dict, thoughts: str = 'keep') -> list[str]:
+def written_texts(record: dict, thoughts: str = 'keep', beside: str = 'refuse') -> list[str]:
     """What the model wrote in one call and a window renders; arguments also decoded, since JSON may escape a
-    control character."""
-    texts = [record.get('content') or '']
+    control character. With BESIDE strip the text beside a tool call is neither rendered nor trained."""
+    texts = [] if beside == 'strip' and record.get('tool_calls') else [record.get('content') or '']
     if thoughts == 'keep':
         texts.append(record.get('reasoning') or '')
     for call in record.get('tool_calls') or []:
@@ -132,8 +135,16 @@ def history_tool_calls(session: dict) -> list[dict]:
     return found
 
 
+def beside_texts(session: dict) -> list[str]:
+    """The non-blank text of each trained answer that also calls a tool, once per answer: what strip removes and
+    refuse drops the session for."""
+    records = [c['response_record'] for c in session['calls'] if c.get('kind', 'agent') == 'agent']
+    return [r['content'] for r in records if r.get('finish_reason') != 'length' and r.get('tool_calls')
+            and (r.get('content') or '').strip()]
+
+
 def session_facts(session: dict, windows: list[dict] | None, tokenizer, render_error: str | None = None,
-                  thoughts: str = 'keep') -> dict:
+                  thoughts: str = 'keep', beside: str = 'refuse') -> dict:
     """What the filters read of one session; the window fields stay None until the session is rendered."""
     records = [c['response_record'] for c in session['calls'] if c.get('kind', 'agent') == 'agent']
     tool_calls = [c for r in records for c in r.get('tool_calls') or []] + history_tool_calls(session)
@@ -150,7 +161,7 @@ def session_facts(session: dict, windows: list[dict] | None, tokenizer, render_e
         # Each call reappears in every later history, so repeats are dropped.
         'commands': list(dict.fromkeys(commands)),
         'paths': list(dict.fromkeys(paths)),
-        'control_text': any(s in text for r in records for text in written_texts(r, thoughts)
+        'control_text': any(s in text for r in records for text in written_texts(r, thoughts, beside)
                             for s in tr.CONTROL_STRINGS),
         'render_error': render_error,
         'windows': None, 'tokens': None, 'generated': None, 'longest_window': None,
@@ -189,11 +200,11 @@ def check_arguments(session: tr.Session) -> None:
                     raise tr.RenderError(f'{where}: {name} has undeclared arguments {unknown}')
 
 
-def render_windows(session: dict, template: str, thoughts: str, tokenizer) -> list[dict]:
+def render_windows(session: dict, template: str, thoughts: str, tokenizer, beside: str = 'refuse') -> list[dict]:
     """The window records of one session; raises RenderError when the session cannot be trained as it is."""
     check_arguments(session['session'])
     try:
-        found = tr.windows(session['session'], template, thoughts)
+        found = tr.windows(session['session'], template, thoughts, beside)
     except json.JSONDecodeError as e:
         raise tr.RenderError(f'arguments in the history that are not JSON: {e}') from e
     except jinja2.TemplateError as e:
@@ -335,7 +346,8 @@ def provenance(entry: dict, part: str, revision: str | None) -> dict:
             'repo': row['repo'], 'license': row.get('license'), 'base_commit': row.get('base_commit'),
             'teacher_model': session['model'], 'teacher_provider': session['provider'],
             'run_label': session['label'], 'arm': session['arm'], 'session': entry['id'],
-            'windows': facts['windows'], 'tokens': facts['tokens'], 'labelled': facts['generated'], 'set': part}
+            'windows': facts['windows'], 'tokens': facts['tokens'], 'labelled': facts['generated'], 'set': part,
+            'stripped_answers': len(entry['stripped'])}
 
 
 def write_lines(path: Path, rows: list[dict]) -> None:
@@ -371,12 +383,12 @@ def frame_refusal(sessions: list[dict], entry_path: str, thoughts: str) -> bool:
 
 
 def select(sessions: list[dict], pool: dict, blocks: te.Blocks, limits: dict, template: str, thoughts: str,
-           tokenizer) -> tuple[list, Counter]:
+           tokenizer, beside: str = 'refuse') -> tuple[list, Counter]:
     """The sessions that pass every filter, and the count per reason."""
     kept, counts = [], Counter({reason: 0 for reason in REASONS})
     for session in sessions:
         row = task_row(session, pool)
-        facts = session_facts(session, None, tokenizer, thoughts=thoughts)
+        facts = session_facts(session, None, tokenizer, thoughts=thoughts, beside=beside)
         reason = source_reason(facts, row, blocks)
         windows = []
         if reason is None:
@@ -385,16 +397,17 @@ def select(sessions: list[dict], pool: dict, blocks: te.Blocks, limits: dict, te
                 if session['unrecorded']:
                     # The rebuilt history may also have lost a turn, so the session is not what was served.
                     raise tr.RenderError(f'{session["unrecorded"]} calls answered but not recorded')
-                windows = render_windows(session, template, thoughts, tokenizer)
-                facts = session_facts(session, windows, tokenizer, thoughts=thoughts)
+                windows = render_windows(session, template, thoughts, tokenizer, beside)
+                facts = session_facts(session, windows, tokenizer, thoughts=thoughts, beside=beside)
             except tr.RenderError as e:
-                facts = session_facts(session, [], tokenizer, render_error=str(e), thoughts=thoughts)
+                facts = session_facts(session, [], tokenizer, render_error=str(e), thoughts=thoughts, beside=beside)
             reason = reject_reason(facts, row, blocks, limits)
         if reason is not None:
             counts[reason] += 1
             continue
+        # Under refuse a kept session has no such text, so the list is empty.
         kept.append({'id': session['id'], 'task': session['task'], 'repo': row['repo'], 'row': row,
-                     'facts': facts, 'records': windows, 'session': session})
+                     'facts': facts, 'records': windows, 'session': session, 'stripped': beside_texts(session)})
     return kept, counts
 
 
@@ -419,7 +432,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         return 1
     limits = {'max_calls': args.max_calls, 'max_thought': args.max_thought if args.thoughts == 'keep' else None,
               'budget_tokens': args.budget_tokens, 'max_window': args.max_window}
-    kept, counts = select(sessions, pool, blocks, limits, template, args.thoughts, tokenizer)
+    kept, counts = select(sessions, pool, blocks, limits, template, args.thoughts, tokenizer, args.beside_text)
     capped = apply_caps(kept, args.per_task, args.per_repo)
     train, heldout = split_heldout(capped, args.heldout_share, args.seed)
     parts = [(e, 'train') for e in train] + [(e, 'heldout') for e in heldout]
@@ -427,6 +440,12 @@ def cmd_build(args: argparse.Namespace) -> int:
     for reason in REASONS:
         print(f'{reason} {counts[reason]}')
     print(f'caps removed {len(kept) - len(capped)} (at most {args.per_task} per task, {args.per_repo} per repository)')
+    stripped = {'sessions': sum(1 for e in capped if e['stripped']),
+                'answers': sum(len(e['stripped']) for e in capped),
+                'characters': sum(len(text) for e in capped for text in e['stripped'])}
+    if args.beside_text == 'strip':
+        print(f'stripped {stripped["answers"]} answers ({stripped["characters"]} characters) in '
+              f'{stripped["sessions"]} kept sessions')
     blocked = [(row['instance_id'], reason) for row in rows if (reason := check_reason(row, blocks))]
     if blocked:
         for instance_id, reason in blocked:
@@ -444,7 +463,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     passes = EPOCHS * summary['train']['tokens']
     record = {'set': args.set, 'runs': [{'run': str(run), 'arm': arm} for run, arm in zip(args.run, args.arm)],
               'template': args.template, 'template_sha256': sha256_file(args.template),
-              'tokenizer_sha256': sha256_file(args.tokenizer), 'thoughts': args.thoughts, 'limits': limits,
+              'tokenizer_sha256': sha256_file(args.tokenizer), 'thoughts': args.thoughts,
+              'beside_text': args.beside_text, 'stripped': stripped, 'limits': limits,
               'thought_margin': THOUGHT_MARGIN, 'per_task': args.per_task, 'per_repo': args.per_repo,
               'heldout_share': args.heldout_share, 'seed': args.seed, 'entry_request': args.entry_request,
               'sessions_read': len(sessions), 'counts': {reason: counts[reason] for reason in REASONS},
@@ -473,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument('--budget-tokens', type=int, required=True, help='largest labelled part of a kept session')
     b.add_argument('--thoughts', choices=('keep', 'drop'), default='keep',
                    help='drop for an entry served with thinking off; it also turns the thought filter off')
+    b.add_argument('--beside-text', choices=('refuse', 'strip'), default='refuse',
+                   help='text beside a tool call: refuse the session, or strip that text from every answer and '
+                        'history; the adapter then learns never to write it')
     b.add_argument('--max-thought', type=int, default=kt.THOUGHT_MAX,
                    help=f'thinking budget; a thought within {THOUGHT_MARGIN} tokens of it or above drops the session')
     b.add_argument('--max-calls', type=int, default=40)

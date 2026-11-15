@@ -173,6 +173,13 @@ def _without_thoughts(messages: list[dict]) -> list[dict]:
     return [{k: v for k, v in m.items() if k not in ('reasoning', 'reasoning_content')} for m in messages]
 
 
+def without_beside_text(messages: list[dict]) -> list[dict]:
+    """The messages with no text in an assistant message that has tool calls. The template renders an absent text
+    as it renders None or a blank string, so the result renders as the same messages recorded without that text."""
+    return [{k: v for k, v in m.items() if k != 'content'} if m.get('role') == 'assistant' and m.get('tool_calls')
+            else m for m in messages]
+
+
 def _check_text_answer(k: int, answer: dict, thinking: bool) -> None:
     if thinking and (answer.get('reasoning') or answer.get('reasoning_content')):
         # The served template renders a thought only beside tool calls, so the span would teach an unthought answer.
@@ -197,16 +204,24 @@ def _stop_end(text: str, start: int) -> int | None:
     return min(ends) if ends else None
 
 
-def windows(session: Session, template: str, thoughts: str = 'keep') -> list[dict]:
-    """Training windows: chains of requests whose prompts extend each other, with the spans the model wrote."""
+def windows(session: Session, template: str, thoughts: str = 'keep', beside: str = 'refuse') -> list[dict]:
+    """Training windows: chains of requests whose prompts extend each other, with the spans the model wrote.
+    BESIDE says what to do with text beside a tool call: refuse the session, or strip that text from every answer
+    and history before rendering."""
     if thoughts not in ('keep', 'drop'):
         raise ValueError(f'thoughts must be keep or drop, not {thoughts}')
+    if beside not in ('refuse', 'strip'):
+        raise ValueError(f'beside must be refuse or strip, not {beside}')
     out, current, closed = [], None, False
     for k, (request, response) in enumerate(zip(session.requests, session.responses)):
         kind = session.kinds[k] if k < len(session.kinds) else 'agent'
         if kind != 'agent' or response.get('finish_reason') == 'length':
             continue
-        answer = _response_message(response)
+        messages = request['messages'] + [_response_message(response)]
+        if beside == 'strip':
+            # A model trained so never writes such text, so the histories it is served hold none either.
+            messages = without_beside_text(messages)
+        answer = messages[-1]
         thinking = thinking_of(request.get('params')) and thoughts == 'keep'
         if answer.get('tool_calls') and (answer.get('content') or '').strip():
             # The template writes such text after the tool results and closes the turn there, which no
@@ -214,7 +229,6 @@ def windows(session: Session, template: str, thoughts: str = 'keep') -> list[dic
             raise RenderError(f'call {k}: text beside a tool call')
         if not answer.get('tool_calls'):
             _check_text_answer(k, answer, thinking)
-        messages = request['messages'] + [answer]
         if thoughts == 'drop':
             messages = _without_thoughts(messages)
         prompt = render(messages[:-1], request.get('tools'), template, thinking)

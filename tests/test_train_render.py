@@ -23,16 +23,19 @@ def call(i, command):
             'function': {'name': 'run_command', 'arguments': json.dumps({'command': command})}}
 
 
-def step(i, thought, command):
-    return {'role': 'assistant', 'content': '', 'reasoning_content': thought, 'tool_calls': [call(i, command)]}
+def step(i, thought, command, text=''):
+    return {'role': 'assistant', 'content': text, 'reasoning_content': thought, 'tool_calls': [call(i, command)]}
 
 
 def result(i, text):
     return {'role': 'tool', 'tool_call_id': f'c{i}', 'content': text}
 
 
-def session(note_at=None):
-    """Three tool steps; with NOTE_AT a harness user message comes before that call."""
+def session(note_at=None, said=None, heard=None):
+    """Three tool steps; with NOTE_AT a harness user message comes before that call. SAID[i] is text beside call i,
+    in its answer and in the later histories; HEARD[i] puts it in the later histories only."""
+    said = said or {}
+    heard = said if heard is None else heard
     history = [SYSTEM, USER]
     requests, responses = [], []
     for i, (thought, command, out) in enumerate([('Look first.', 'ls', 'a.py'), ('Read it.', 'cat a.py', 'x = 1'),
@@ -40,8 +43,8 @@ def session(note_at=None):
         if note_at == i:
             history = history + [{'role': 'user', 'content': 'Your previous response was cut off.'}]
         requests.append({'messages': list(history), 'tools': TOOLS, 'params': PARAMS})
-        responses.append({'message': step(i, thought, command)})
-        history = history + [step(i, thought, command), result(i, out)]
+        responses.append({'message': step(i, thought, command, said.get(i, ''))})
+        history = history + [step(i, thought, command, heard.get(i, '')), result(i, out)]
     return tr.Session(requests, responses, ['agent'] * 3)
 
 
@@ -216,6 +219,68 @@ def test_text_beside_a_tool_call_is_an_irregular_step():
     s.responses[1]['message'] = {**s.responses[1]['message'], 'content': 'I will read it.'}
     with pytest.raises(tr.RenderError, match='text beside a tool call'):
         tr.windows(s, TEMPLATE)
+    with pytest.raises(tr.RenderError, match='call 1: text beside a tool call'):
+        tr.windows(session(said={1: 'I will read it.'}), SERVED, 'drop', beside='refuse')
+
+
+@pytest.mark.parametrize('template', [TEMPLATE, SERVED], ids=['fixture', 'served'])
+@pytest.mark.parametrize('thoughts', ['keep', 'drop'])
+def test_strip_trains_text_beside_calls_as_if_never_written(template, thoughts):
+    clean = tr.windows(session(), template, thoughts)
+    said = session(said={0: 'First I look.', 1: 'Now I read it.\n', 2: ' Then <|channel>I patch.'})
+    assert tr.windows(said, template, thoughts, beside='strip') == clean
+    # The calls share windows as without the text; with thinking off the first call's prefill closes its window.
+    assert [w['calls'] for w in clean] == ([[0, 1, 2]] if thoughts == 'keep' else [[0], [1, 2]])
+    assert not any(t in clean[0]['text'] for t in ('First I look', 'Now I read', 'I patch.'))
+    noted = session(note_at=2, said={0: 'First I look.', 2: 'Then I patch.'})
+    assert tr.windows(noted, template, thoughts, beside='strip') == tr.windows(session(note_at=2), template, thoughts)
+
+
+@pytest.mark.parametrize('template', [TEMPLATE, SERVED], ids=['fixture', 'served'])
+def test_strip_removes_text_that_only_the_history_repeats(template):
+    heard = session(heard={0: 'First I look.', 1: 'Now I read it.'})
+    assert 'First I look.' in tr.render(heard.requests[2]['messages'], TOOLS, template, True)
+    for thoughts in ('keep', 'drop'):
+        assert tr.windows(heard, template, thoughts, beside='strip') == tr.windows(session(), template, thoughts)
+
+
+def test_the_template_renders_an_absent_none_or_blank_text_beside_a_call_alike():
+    # Strip may leave any of these forms; the render of the stripped session must be the clean one.
+    history = session().requests[2]['messages']
+    for template in (TEMPLATE, SERVED):
+        renders = set()
+        for form in ('absent', None, '', ' \n'):
+            messages = [dict(m) for m in history]
+            for m in messages:
+                if m['role'] == 'assistant':
+                    if form == 'absent':
+                        m.pop('content')
+                    else:
+                        m['content'] = form
+            renders.add(tr.render(messages, TOOLS, template, True))
+        assert len(renders) == 1
+
+
+def test_strip_keeps_the_text_of_a_text_answer():
+    s = text_answer_session('Done.')
+    assert tr.windows(s, SERVED, beside='strip')[-1]['text'].endswith('Done.<turn|>')
+    assert tr.windows(s, SERVED, beside='strip') == tr.windows(s, SERVED)
+    with pytest.raises(tr.TextAnswerError, match="call 2: .*'<turn\\|>'"):
+        tr.windows(text_answer_session('Done.<turn|>'), SERVED, beside='strip')
+
+
+def test_blank_text_beside_a_call_renders_as_before_in_both_modes():
+    blank = session(said={0: '  ', 1: '\n\n'})
+    for template in (TEMPLATE, SERVED):
+        for thoughts in ('keep', 'drop'):
+            clean = tr.windows(session(), template, thoughts)
+            assert tr.windows(blank, template, thoughts) == clean
+            assert tr.windows(blank, template, thoughts, beside='strip') == clean
+
+
+def test_an_unknown_beside_mode_is_refused():
+    with pytest.raises(ValueError, match='beside must be refuse or strip'):
+        tr.windows(session(), TEMPLATE, beside='keep')
 
 
 def test_window_record_turns_labels_into_token_ranges():
