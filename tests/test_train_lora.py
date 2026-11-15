@@ -275,12 +275,45 @@ def test_train_refuses_an_output_folder_of_an_earlier_run(tmp_path, monkeypatch,
         tl.main(train_args(tmp_path))
 
 
-def test_cut_window_refuses_windows_without_tokens():
+def test_measure_window_refuses_windows_without_tokens():
     with pytest.raises(ValueError):
-        tl.cut_window([], 8)
+        tl.measure_window([], 8)
     with pytest.raises(ValueError):
-        tl.cut_window([{'input_ids': [], 'spans': []}], 8)
-    assert len(tl.cut_window([{'input_ids': [1, 2, 3], 'spans': [[1, 3]]}], 8)['input_ids']) == 8
+        tl.measure_window([{'input_ids': [], 'spans': []}], 8)
+    assert len(tl.measure_window([{'input_ids': [1, 2, 3], 'spans': [[1, 3]]}], 8)['input_ids']) == 8
+
+
+SHORT = {'input_ids': list(range(100, 130)), 'spans': [[10, 30]]}
+LONG = {'input_ids': list(range(200, 250)), 'spans': [[20, 50]]}
+
+
+def test_measure_window_is_the_end_of_the_longest_window_when_it_is_long_enough():
+    window = tl.measure_window([SHORT, LONG], 40)
+    assert window['input_ids'] == LONG['input_ids'][-40:] and window['spans'] == [[10, 40]]
+    assert window['cut'] == 'longest' and window['labelled'] == 30
+
+
+def test_measure_window_keeps_the_end_of_the_join_when_no_window_is_long_enough():
+    window = tl.measure_window([SHORT, LONG], 100)
+    joined = SHORT['input_ids'] + LONG['input_ids'] + SHORT['input_ids']
+    assert window['input_ids'] == joined[-100:] and window['cut'] == 'joined'
+    assert window['spans'] == [[0, 20], [40, 70], [80, 100]]
+
+
+def test_measure_window_without_a_label_in_the_cut_is_none():
+    assert tl.measure_window([{'input_ids': list(range(5, 45)), 'spans': [[2, 10]]}], 16) is None
+
+
+def test_measure_reports_a_cut_without_a_label_as_an_error_row_and_goes_on(capsys):
+    model = tiny(k_eq_v=True, shared=0)
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.0.mlp.up_proj' in name)
+    windows = [{'input_ids': list(range(5, 45)), 'spans': [[2, 10]]}]
+    rows = tl.measure(model, windows, [16, 40], chunk=8)
+    assert rows[0] == {'length': 16, 'error': 'no labelled token in the cut'}
+    assert rows[1]['length'] == 40 and rows[1]['labelled'] == 8 and rows[1]['cut'] == 'longest'
+    assert 'no labelled token in the cut' in capsys.readouterr().out
+    assert all(p.grad is None for p in model.parameters())
 
 
 @pytest.mark.parametrize('key,value', [('use_rslora', True), ('fan_in_fan_out', True), ('rank_pattern', {'x': 8}),
@@ -395,6 +428,12 @@ def test_peak_memory_keeps_its_key_for_one_device_and_sums_several(monkeypatch):
     monkeypatch.setattr(tl, 'peak_gb', lambda device: {0: 10.004, 1: 12.5}[device.index])
     cards = [torch.device('cuda', 0), torch.device('cuda', 1)]
     assert tl.peak_fields(cards) == {'peak_gb': 22.5, 'peak_gb_cards': [10.0, 12.5]}
+
+
+def test_peak_memory_of_a_card_beside_the_cpu_is_the_card_alone(monkeypatch):
+    # The per-layer table may sit on the CPU; the resident size of the process is not memory of the card.
+    monkeypatch.setattr(tl, 'peak_gb', lambda device: 7.5 if device.type == 'cuda' else 40.0)
+    assert tl.peak_fields([torch.device('cpu'), torch.device('cuda', 0)]) == {'peak_gb': 7.5}
 
 
 def test_training_rows_report_the_training_peak_not_the_measure_peak(tmp_path, monkeypatch):
@@ -569,3 +608,100 @@ def test_the_reload_of_a_float32_trained_adapter_equals_its_rounded_weights(tmp_
     theirs = tl.reloaded_logprobs(tmp_path / 'a', lambda: tiny(k_eq_v=True, shared=2), ids)
     assert (rounded - theirs).abs().max().item() < 1e-4
     assert (trained - rounded).abs().max().item() > 0
+
+
+TABLE = 'model.language_model.embed_tokens_per_layer'
+
+
+def gib(module) -> float:
+    return sum(t.numel() * t.element_size() for t in [*module.parameters(), *module.buffers()]) / 2**30
+
+
+def test_offload_moves_the_table_and_the_towers_and_names_their_sizes():
+    torch.manual_seed(0)
+    model = Gemma4ForConditionalGeneration(tower_config()).eval()
+    table = model.get_submodule(TABLE)
+    towers = ('model.vision_tower', 'model.audio_tower', 'model.embed_vision', 'model.embed_audio')
+    want = {name: round(gib(model.get_submodule(name)), 2) for name in (TABLE, *towers)}
+    moved = tl.offload_unused(model, 'cpu')
+    assert moved['device'] == 'cpu' and moved['moved_gib'] == want
+    assert moved['total_gib'] == pytest.approx(sum(want.values()))
+    wrapper = model.get_submodule(TABLE)
+    assert isinstance(wrapper, tl.RemoteLookup) and wrapper.table is table and wrapper.weight is table.weight
+    assert model.get_per_layer_input_embeddings() is wrapper
+
+
+def test_the_loss_after_the_offload_equals_the_loss_before():
+    model = tiny(k_eq_v=True, shared=2)
+    ids = torch.randint(5, 500, (40,))
+    with torch.no_grad():
+        before, count = tl.window_loss(model, ids, [[12, 40]], chunk=8)
+        moved = tl.offload_unused(model, 'cpu')
+        after, _ = tl.window_loss(model, ids, [[12, 40]], chunk=8)
+    assert list(moved['moved_gib']) == [TABLE]
+    assert torch.allclose(after / count, before / count, atol=1e-6, rtol=0)
+
+
+def test_a_model_trains_two_steps_after_the_offload(tmp_path):
+    model = tiny(k_eq_v=True, shared=2)
+    tl.offload_unused(model, 'cpu')
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.5.mlp.up_proj' in name)
+    windows = [{'input_ids': list(range(5, 45)), 'spans': [[12, 40]]}]
+    result = tl.train(model, windows, {'steps': 2, 'epochs': 2, 'accum': 1, 'lr': 1e-2, 'warmup': 0.0, 'chunk': 8},
+                      tmp_path / 'run')
+    rows = [json.loads(line) for line in (tmp_path / 'run' / 'steps.jsonl').read_text().splitlines()]
+    assert result['steps'] == 2 and len(rows) == 2 and all(math.isfinite(r['loss']) for r in rows)
+
+
+def test_the_offload_leaves_the_trained_modules_and_renames_only_the_table_key():
+    model = tiny(k_eq_v=True, shared=2)
+    text_cfg = model.config.get_text_config()
+    names = tl.target_modules(model, text_cfg)
+    shapes, keys = tl.module_shapes_of(model, names), set(model.state_dict())
+    tl.offload_unused(model, 'cpu')
+    assert tl.target_modules(model, text_cfg) == names and tl.module_shapes_of(model, names) == shapes
+    after = set(model.state_dict())
+    assert keys - after == {f'{TABLE}.weight'} and after - keys == {f'{TABLE}.table.weight'}
+
+
+def test_the_lookup_sends_the_ids_to_the_table_and_the_rows_back():
+    seen = []
+
+    class Table(torch.nn.Module):
+        weight = torch.empty(4, 3, device='meta')
+
+        def forward(self, ids):
+            seen.append(ids.device)
+            return torch.ones(*ids.shape, 3)
+
+    rows = tl.RemoteLookup(Table())(torch.tensor([[1, 2]]))
+    assert seen == [torch.device('meta')] and rows.device == torch.device('cpu') and rows.shape == (1, 2, 3)
+
+
+def test_a_model_without_the_table_is_left_alone():
+    text = tiny_text(False, 0)
+    audio = {'hidden_size': 32, 'num_hidden_layers': 1, 'num_attention_heads': 2, 'subsampling_conv_channels': [8, 4],
+             'output_proj_dims': 64}
+    model = Gemma4ForConditionalGeneration(Gemma4Config(text_config=text, audio_config=audio, vision_config=None))
+    kinds = [(n, type(m)) for n, m in model.named_modules()]
+    moved = tl.offload_unused(model, 'cpu')
+    assert moved['moved_gib'] == {} and moved['total_gib'] == 0.0 and 'embed_tokens_per_layer' in moved['note']
+    assert [(n, type(m)) for n, m in model.named_modules()] == kinds
+
+
+def test_the_adapter_keys_of_an_export_are_the_same_after_the_offload(tmp_path):
+    # Skips here, where PEFT is not installed; the rehearsal kernel runs it.
+    pytest.importorskip('peft')
+    exported = []
+    for offload in (False, True):
+        model = tiny(k_eq_v=True, shared=2)
+        names = tl.target_modules(model, model.config.get_text_config())
+        if offload:
+            tl.offload_unused(model, 'cpu')
+        torch.manual_seed(3)
+        pm = tl.attach(model, names, rank=4, alpha=4)
+        out = tmp_path / f'offload-{offload}'
+        tl.export_adapter(pm, out, 'tiny', rank=4, alpha=4)
+        exported.append(json.loads((out / 'adapter_keys.json').read_text()))
+    assert exported[0] == exported[1] and len(exported[0]) == 2 * len(names)

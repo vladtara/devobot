@@ -55,6 +55,8 @@ SAME_AS_SAMPLE = ('use_rslora', 'use_dora', 'layers_pattern', 'rank_pattern', 'a
                   'modules_to_save')
 CRASH_DIR = 'adapter-crash'
 KEEP_DTYPE = ('embed_tokens_per_layer', 'vision_tower', 'audio_tower', 'embed_vision', 'embed_audio')
+TABLE = 'embed_tokens_per_layer'
+NO_LABEL = 'no labelled token in the cut'
 # Weights per card when the model is spread over the cards (device 'auto'). The 31B text model is 57.7 GiB in bf16,
 # 14.4 per card on four L4 cards of 22.5 GiB; a cap of 17 keeps 5.5 GiB per card for activations, the LoRA weights
 # and their optimizer state, and four cards still hold 68 GiB, room for layers that do not split evenly.
@@ -205,6 +207,44 @@ def upcast_for_cpu(model: torch.nn.Module) -> None:
             tensor.data = tensor.data.float()
 
 
+class RemoteLookup(torch.nn.Module):
+    """A lookup table kept on another device than the ids: the ids go to the table and the rows come back to the
+    device the ids came from, so the model around it runs unchanged."""
+
+    def __init__(self, table: torch.nn.Module):
+        super().__init__()
+        self.table = table
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.table.weight
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.table(input_ids.to(self.weight.device)).to(input_ids.device)
+
+
+def _gib(module: torch.nn.Module) -> float:
+    return sum(t.numel() * t.element_size() for t in [*module.parameters(), *module.buffers()]) / 2**30
+
+
+def offload_unused(model: torch.nn.Module, device: str) -> dict:
+    """For a small model trained on one card, before attach: the per-layer token table goes to DEVICE behind a
+    RemoteLookup, and the vision and audio towers with their embedders, which text never calls, go to DEVICE as
+    they are. On E4B the table is about a third of the weights. Returns the GiB moved per module; a model without
+    the table (31B) is left alone, which the note says."""
+    found = [(n, m) for n, m in model.named_modules() if n.rsplit('.', 1)[-1] in KEEP_DTYPE]
+    if not any(n.rsplit('.', 1)[-1] == TABLE for n, _ in found):
+        return {'device': str(device), 'moved_gib': {}, 'total_gib': 0.0, 'note': f'no {TABLE}: nothing moved'}
+    moved = {}
+    for name, module in found:
+        moved[name] = round(_gib(module), 2)
+        module.to(device)
+        if name.rsplit('.', 1)[-1] == TABLE and not isinstance(module, RemoteLookup):
+            parent, _, child = name.rpartition('.')
+            setattr(model.get_submodule(parent), child, RemoteLookup(module))
+    return {'device': str(device), 'moved_gib': moved, 'total_gib': round(sum(moved.values()), 2)}
+
+
 def attach(model: torch.nn.Module, names: list[str], rank: int = 16, alpha: int = 16):
     from peft import LoraConfig, get_peft_model
     config = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=0.0, bias='none', target_modules=names,
@@ -319,7 +359,9 @@ def reset_peaks(devices: list[torch.device]) -> None:
 
 
 def peak_fields(devices: list[torch.device]) -> dict:
-    """peak_gb of the one device, as before; for several, peak_gb is the sum and peak_gb_cards the peak of each."""
+    """peak_gb of the one device, as before; for several, peak_gb is the sum and peak_gb_cards the peak of each.
+    Beside a card the CPU is left out: its figure is the resident size of the process, not memory of a card."""
+    devices = [d for d in devices if d.type == 'cuda'] or devices
     peaks = [round(peak_gb(d), 2) for d in devices]
     if len(peaks) == 1:
         return {'peak_gb': peaks[0]}
@@ -621,10 +663,16 @@ def canary(model: torch.nn.Module, prompts: list[dict]) -> list[dict]:
     return rows
 
 
-def cut_window(windows: list[dict], length: int) -> dict:
-    """A window of LENGTH tokens: the training windows joined in order, cycled when they are shorter."""
+def measure_window(windows: list[dict], length: int) -> dict | None:
+    """The window a training pass of LENGTH tokens sees, as crop_window gives it: the end of the longest window when
+    it is that long ('longest'), else the end of the windows joined in order, cycled when they are shorter
+    ('joined'). None when the cut holds no labelled token."""
     if not any(len(w['input_ids']) for w in windows):
         raise ValueError(f'the {len(windows)} windows hold no token')
+    longest = max(windows, key=lambda w: len(w['input_ids']))
+    if len(longest['input_ids']) >= length:
+        window = crop_window(longest, length)
+        return window and {**window, 'cut': 'longest'}
     ids, spans = [], []
     while len(ids) < length:
         for w in windows:
@@ -632,20 +680,25 @@ def cut_window(windows: list[dict], length: int) -> dict:
             ids += list(w['input_ids'])
             if len(ids) >= length:
                 break
-    spans = [[a, min(b, length)] for a, b in spans if a < length]
-    return {'input_ids': ids[:length], 'spans': spans}
+    window = crop_window({'input_ids': ids, 'spans': spans}, length)
+    return window and {**window, 'cut': 'joined'}
 
 
 def measure(model: torch.nn.Module, windows: list[dict], lengths: list[int], chunk: int = 1024) -> list[dict]:
-    """One forward and backward pass per length: seconds, tokens per second, peak memory. A raised error leaves no
-    gradient behind, so the caller can free the memory and go on."""
+    """One forward and backward pass per length on measure_window's cut: seconds, tokens per second, peak memory.
+    A cut without a label is an error row. A raised error leaves no gradient behind, so the caller can free the
+    memory and go on."""
     devices = cards_of(model)
     cards = [d for d in devices if d.type == 'cuda']
     model.train()
     rows = []
     try:
         for length in lengths:
-            window = cut_window(windows, length)
+            window = measure_window(windows, length)
+            if window is None:
+                rows.append({'length': length, 'error': NO_LABEL})
+                print(json.dumps(rows[-1]), flush=True)
+                continue
             reset_peaks(cards)
             began = time.time()
             loss, count = window_loss(model, window['input_ids'], window['spans'], chunk)
@@ -654,7 +707,7 @@ def measure(model: torch.nn.Module, windows: list[dict], lengths: list[int], chu
                 torch.cuda.synchronize(card)
             seconds = time.time() - began
             model.zero_grad(set_to_none=True)
-            rows.append({'length': length, 'labelled': count, 'seconds': round(seconds, 2),
+            rows.append({'length': length, 'cut': window['cut'], 'labelled': count, 'seconds': round(seconds, 2),
                          'tokens_per_s': round(length / seconds, 1), **peak_fields(devices)})
             print(json.dumps(rows[-1]), flush=True)
     finally:

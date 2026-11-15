@@ -431,3 +431,63 @@ def test_without_mounted_wheels_the_pins_come_from_the_index(kernel, monkeypatch
         kernel.install({'code_sha256': hashes})
     [cmd] = calls
     assert '--no-index' not in cmd and kernel.RECORD['wheels'] is None
+
+
+def test_the_measure_line_of_one_card_prints_its_peak_as_the_card_peak(kernel, capsys):
+    kernel.measure(FakeTl(kernel, [0.0]), Model(), [], RUN)
+    out = capsys.readouterr().out
+    assert 'measure length=2048 seconds=1.0 tokens_per_s=2048.0 peak_gb=14.0 peak_gb_cards=[14.0]' in out
+
+
+def test_a_cut_without_a_label_fails_the_measure_by_its_reason(kernel, monkeypatch):
+    tl = FakeTl(kernel, [0.0])
+    real = tl.measure
+    tl.measure = lambda model, windows, lengths, chunk: (
+        [{'length': 2048, 'error': 'no labelled token in the cut'}] if lengths[0] == 2048
+        else real(model, windows, lengths, chunk))
+    kernel.measure(tl, Model(), [], RUN)
+    assert kernel.CHECKS['measure'] is False
+    assert kernel.REASONS['measure'] == 'length 2048: no labelled token in the cut'
+
+
+class LoadTl:
+    MAX_MEMORY_GB = 17.0
+
+    def __init__(self):
+        self.calls = []
+
+    def load_base(self, model_dir, device, max_memory_gb):
+        self.calls.append('load_base')
+        return torch.nn.Linear(2, 2)
+
+    def offload_unused(self, model, device):
+        self.calls.append(('offload', device))
+        return {'device': device, 'moved_gib': {'model.language_model.embed_tokens_per_layer': 5.25},
+                'total_gib': 5.25}
+
+
+@pytest.mark.parametrize('offload', [True, False])
+def test_the_load_moves_the_table_off_the_card_when_the_run_asks(kernel, monkeypatch, tmp_path, capsys, offload):
+    (tmp_path / 'm').mkdir()
+    monkeypatch.setattr(kernel, 'find_model', lambda name: tmp_path / 'm')
+    tl = LoadTl()
+    kernel.load(tl, {**RUN, 'offload_table': offload}, {})
+    out = capsys.readouterr().out
+    if offload:
+        # No card is visible here, so the table goes to the CPU; on Kaggle's four cards it goes to cuda:1.
+        assert tl.calls == ['load_base', ('offload', 'cpu')]
+        assert kernel.RECORD['load']['moved'] == {'device': 'cpu', 'total_gib': 5.25,
+                                                  'moved_gib': {'model.language_model.embed_tokens_per_layer': 5.25}}
+        assert 'offload device=cpu total_gib=5.25' in out and 'embed_tokens_per_layer' in out
+    else:
+        assert tl.calls == ['load_base'] and 'moved' not in kernel.RECORD['load'] and 'offload' not in out
+
+
+def test_the_table_goes_to_the_second_card_when_there_is_one(kernel, monkeypatch, tmp_path):
+    (tmp_path / 'm').mkdir()
+    monkeypatch.setattr(kernel, 'find_model', lambda name: tmp_path / 'm')
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 4)
+    monkeypatch.setattr(kernel, 'card_memory', lambda: 'allocated_gib=9.0,5.3,0.0,0.0')
+    tl = LoadTl()
+    kernel.load(tl, {**RUN, 'offload_table': True}, {})
+    assert tl.calls[-1] == ('offload', 'cuda:1')

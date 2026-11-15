@@ -16,7 +16,9 @@ session whose mounted run.json differs is refused before the install. Every stag
 a failed stage is printed, an out-of-memory error frees the cache, and the later stages run where they can. A stage
 that would start past the run's session_minutes is skipped with the reason. traingpu.json and steps.jsonl are
 written to /kaggle/working after every stage and step, the newest checkpoint after every checkpoint, so a cut session
-leaves a usable adapter; the verdict line always prints.
+leaves a usable adapter; the verdict line always prints. When run.json has "offload_table", the load moves the
+per-layer token table and the towers of a small model to the second card (tl.offload_unused) before the adapter is
+attached.
 """
 
 import gc
@@ -324,6 +326,12 @@ def load(tl, run: dict, expected: dict):
     say(f'load {run["model"]} seconds={seconds:.0f} weights_gb={sizes} modules_per_device={placed} {card_memory()}')
     say(f'chat_template public={RECORD["hashes"]["chat_template_public"]} '
         f'tokenizer public={RECORD["hashes"]["tokenizer_public"]}')
+    if run.get('offload_table'):
+        import torch
+        moved = tl.offload_unused(model, 'cuda:1' if torch.cuda.device_count() > 1 else 'cpu')
+        RECORD['load']['moved'] = moved
+        say(f'offload device={moved["device"]} total_gib={moved["total_gib"]} moved_gib={moved["moved_gib"]}'
+            f'{" " + moved["note"] if "note" in moved else ""} {card_memory()}')
     CHECKS['load'] = True
     return model, model_dir
 
@@ -373,7 +381,8 @@ def measure(tl, peft_model, windows: list[dict], run: dict) -> None:
             say(f'measure length={length} ERROR {row["error"]} {card_memory()}')
         else:
             say(f'measure length={length} seconds={row["seconds"]} tokens_per_s={row["tokens_per_s"]} '
-                f'peak_gb={row["peak_gb"]} peak_gb_cards={row.get("peak_gb_cards")}')
+                f'peak_gb={row["peak_gb"]} peak_gb_cards={row.get("peak_gb_cards", [row["peak_gb"]])} '
+                f'cut={row.get("cut")} labelled={row.get("labelled")} {card_memory()}')
         keep_outputs()
     failed = [f'length {r["length"]}: {r["error"].split(":")[0]}' for r in rows if 'error' in r]
     if failed:
@@ -420,7 +429,8 @@ def train_guard(planned: int, deadline: float):
         keep_checkpoint()
         keep_outputs()
         say(f'step {row["step"]}/{planned} loss={row["loss"]:.4f} tokens={row["tokens"]} labelled={row["labelled"]} '
-            f'seconds={row["seconds"]:.1f} peak_gb={row["peak_gb"]} {card_memory()}')
+            f'seconds={row["seconds"]:.1f} peak_gb={row["peak_gb"]} '
+            f'peak_gb_cards={row.get("peak_gb_cards", [row["peak_gb"]])} {card_memory()}')
         return row['step'] < planned and time.time() + row['seconds'] > deadline
 
     return on_step

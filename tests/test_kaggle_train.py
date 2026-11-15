@@ -317,3 +317,39 @@ def test_pull_says_when_the_log_lacks_the_guard_line(lab, monkeypatch, capsys):
     monkeypatch.setattr(ktr.ke, 'kaggle', fake_kaggle([], status=COMPLETE, output=kernel_output(run_sha, 'nothing')))
     ktr.main(['pull', '--label', 'e4b-t1'])
     assert 'guard line in the log: no' in capsys.readouterr().out
+
+
+NOT_FOUND = '404 Client Error: Not Found for url: https://www.kaggle.com/api/v1/kernels/status\n'
+
+
+def test_a_kernel_name_kaggle_answers_404_for_is_free(lab, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ktr.ke, 'kaggle', fake_kaggle(calls, status=NOT_FOUND))
+    ktr.main(run_args(lab))
+    assert len(pushes(calls)) == 1
+
+
+def test_a_status_answer_with_no_status_and_no_known_text_is_refused(lab, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ktr.ke, 'kaggle', fake_kaggle(calls, status='Authentication required\n'))
+    with pytest.raises(SystemExit, match='could not read the status'):
+        ktr.main(run_args(lab))
+    assert not any(c[0] == 'datasets' for c in calls) and pushes(calls) == []
+
+
+def test_offload_table_reaches_run_json_and_is_off_by_default(lab):
+    ktr.main(run_args(lab, '--offload-table', '--measure-lengths', '8192,16384,18000'))
+    run = json.loads((ktr.RUNS_DIR / 'e4b-t1' / 'run.json').read_text())
+    assert run['offload_table'] is True and run['measure_lengths'] == [8192, 16384, 18000]
+    args = run_args(lab)
+    args[args.index('--label') + 1] = 'e4b-t2'
+    ktr.main(args)
+    assert json.loads((ktr.RUNS_DIR / 'e4b-t2' / 'run.json').read_text())['offload_table'] is False
+
+
+def test_offload_table_is_refused_for_the_large_model(lab):
+    args = run_args(lab, '--device', 'auto', '--offload-table')
+    args[args.index('--model') + 1] = '31b'
+    with pytest.raises(SystemExit, match='--offload-table'):
+        ktr.main(args)
+    assert lab['calls'] == []

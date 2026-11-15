@@ -2,7 +2,7 @@
 
   python tools/kaggle_train.py run --label L --model {e4b,31b} --mode {measure,train} --train TRAIN_JSONL \\
       [--heldout F] --canary F --estimate-minutes E --limit-minutes M [--steps N --crop N --save-every N ...] \\
-      [--train-minutes T] [--session-minutes S] [--device cuda:0|auto] [--kernel devobot-train-gpu]
+      [--train-minutes T] [--session-minutes S] [--device cuda:0|auto] [--offload-table] [--kernel devobot-train-gpu]
   python tools/kaggle_train.py status --label L
   python tools/kaggle_train.py pull --label L
 
@@ -112,12 +112,30 @@ def check_minutes(args: argparse.Namespace) -> None:
                          f'{args.session_minutes:g}')
 
 
-def check_device(model: str, device: str) -> None:
+def check_device(model: str, device: str, offload_table: bool = False) -> None:
     if model == '31b' and device != 'auto':
         raise SystemExit('31b takes about 62 GB in bf16 and one L4 card holds 22.5 GB: use --device auto')
     if model == 'e4b' and device == 'auto':
         raise SystemExit('e4b shares keys and values between layers, which train_lora.py cannot spread over cards; it '
                          'fits one card: use --device cuda:0')
+    if offload_table and (model, device) != ('e4b', 'cuda:0'):
+        raise SystemExit('--offload-table moves the per-layer table of a small model off its one card: only with '
+                         '--model e4b --device cuda:0')
+
+
+def check_kernel_free(kernel: str) -> None:
+    """ke.check_kernel_free, except that Kaggle may answer 404 Not Found for a name never pushed (seen on
+    devobot-train-gpu2), which counts as free too."""
+    res = ke.kaggle('kernels', 'status', kernel, check=False, capture=True)
+    text = res.stdout + res.stderr
+    status = ke.kernel_status(text)
+    if not ke.push_allowed(status):
+        raise SystemExit(f'{kernel} is {status}, not finished; wait for it')
+    lower = text.lower()
+    never_pushed = ('cannot access kernel' in lower or ('404' in lower and 'not found' in lower)
+                    or 'the resource was not found' in lower)
+    if status is None and not never_pushed:
+        raise SystemExit(f'could not read the status of {kernel}: {text.strip()[:200]}')
 
 
 def parse_quota(text: str) -> tuple[float, float, float]:
@@ -149,7 +167,8 @@ def check_quota(limit_minutes: float, estimate_minutes: float) -> dict:
 def run_config(args: argparse.Namespace, files: dict[str, str]) -> dict:
     model = MODELS[args.model]
     return {'label': args.label, 'model': model, 'base_name': f'google/{model}', 'mode': args.mode,
-            'device': args.device, 'max_memory_gb': args.max_memory_gb, 'rank': args.rank, 'alpha': args.alpha,
+            'device': args.device, 'offload_table': args.offload_table, 'max_memory_gb': args.max_memory_gb,
+            'rank': args.rank, 'alpha': args.alpha,
             **{k: getattr(args, k) for k in SETTINGS},
             'measure_lengths': [int(x) for x in args.measure_lengths.split(',')],
             'train_minutes': args.train_minutes if args.mode == 'train' else 0,
@@ -211,7 +230,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         raise SystemExit(f'{run_dir} exists; choose a new label')
     if args.session_minutes is None:
         args.session_minutes = args.limit_minutes - SESSION_MARGIN_MINUTES
-    check_device(args.model, args.device)
+    check_device(args.model, args.device, args.offload_table)
     check_minutes(args)
     try:
         lengths = [int(x) for x in args.measure_lengths.split(',')]
@@ -227,7 +246,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if missing:
         raise SystemExit(f'missing: {", ".join(missing)}')
     quota = check_quota(args.limit_minutes, args.estimate_minutes)
-    ke.check_kernel_free(slug(name))
+    check_kernel_free(slug(name))
     check_code_served()
 
     upload = run_dir / 'upload'
@@ -284,7 +303,7 @@ def show_output(out: Path) -> None:
             print(f'  measure {row["length"]:6d}  error {row["error"]}')
         else:
             print(f'  measure {row["length"]:6d}  {row["seconds"]:8.2f} s  {row["tokens_per_s"]:9.1f} tokens/s  '
-                  f'peak {row["peak_gb"]} GB  cards {row.get("peak_gb_cards")}')
+                  f'peak {row["peak_gb"]} GB  cards {row.get("peak_gb_cards", [row["peak_gb"]])}')
     logs = sorted(out.glob('*.log'))
     held = any(GUARD_TEXT in log.read_text(errors='replace') for log in logs)
     print(f'guard line in the log: {"yes" if held else "no"} ({", ".join(p.name for p in logs) or "no log"})')
@@ -337,8 +356,11 @@ def main(argv: list[str] | None = None) -> None:
                    help=f'no stage starts past this minute of the session (default: limit - {SESSION_MARGIN_MINUTES})')
     r.add_argument('--device', choices=('cuda:0', 'auto'), default='cuda:0',
                    help='auto spreads the model over the four cards (31b)')
+    r.add_argument('--offload-table', action='store_true',
+                   help='e4b on cuda:0: keep the per-layer token table and the towers on the second card')
     r.add_argument('--max-memory-gb', type=float, default=MAX_MEMORY_GB, help='weights per card with --device auto')
-    r.add_argument('--measure-lengths', default='2048,8192,16384', help='token counts of the measure stage')
+    r.add_argument('--measure-lengths', default='2048,8192,16384',
+                   help='token counts of the measure stage; a length above the longest window is cut from the join')
     r.add_argument('--rank', type=int, default=16)
     r.add_argument('--alpha', type=int, default=16)
     r.add_argument('--lr', type=float, default=DEFAULTS['lr'])
