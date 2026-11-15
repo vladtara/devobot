@@ -124,3 +124,21 @@ Reading, by the terms of the third amendment above:
 - **One repeat, only from the quota refresh on 11-21:** the server does not start and the log names an adapter file or a shape (a format error of ours), or both adapters are too strong or too weak (a repeat at another alpha).
 - **Stop the small-model adapter:** the server starts and neither adapter moves the output (a silent no-op), or the build refuses adapters on this model class. The data runs in flight are left to finish (their caps sum to 10 dollars); no further teacher money is spent.
 - A failure that has nothing to do with adapters (E4B itself does not start, a kernel fault) is not read; it is fixed and repeated after the refresh.
+
+## Probe on the small model, read 2026-11-15 05:27 UTC (`e4b-probe`, pushed 05:11 UTC, complete 05:26 UTC; output under `results/kaggle/e4b-probe`)
+
+| Adapter | Effect on the five prompts (nat) | Own noise (nat) | Applied (reader) | Unstable prompts |
+|---|---|---|---|---|
+| `r16a1` (rank 16, alpha 1) | 0.25 to 0.56 | 0.28, 0, 0, 0, 0 | 1 of 5: too weak | 1 of 5 |
+| `r16a4` (rank 16, alpha 4) | 0.75 to 1.12 | 0, 0.62, 0, 0.24, 0 | 5 of 5 | 2 of 5 |
+
+Base noise is 0 on every prompt; the first candidates stay the same with both adapters and 18 to 20 of 20 are shared.
+
+**Pass.** The server of the organizers' build starts with both adapters on E4B and applies them; `r16a4` is effective on 5 of 5 prompts and stable on 3 of 5. `r16a1` moves the output less than on the large model (five small layers out of 42) and reads too weak, which is a property of the probe, not of the build.
+
+Recorded:
+
+- First run of E4B on our kernel: the server started in 392 s on 4 L4 cards; KV cache 262,000 tokens.
+- Speed at one stream, three rounds of 400 tokens: base 116.3 tokens per second, with an adapter 89.4 (decode 1.30 times slower, prefill 1.03). The reader's speed row passes between 1.15 and 1.35. The small model writes about three times as fast as the large one, so the slowdown costs less of the cap than it would there; the entry's time gate still has to be read with 1.30.
+- The kernel log says the mounted run.json is the pushed one (first guarded session of the eval kernel).
+- Quota: 0.99 before, 0.67 after (0.32 used).
