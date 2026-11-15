@@ -56,3 +56,21 @@ Findings and rulings:
 4. Spend: the kernel counted 0.0969 dollars over the three sessions; the router's key page says 0.1057. The kernel reads about 9 percent low on this sample (calls that failed before a response are not priced). The running total uses the router's figure, and the budget guard of the pilot is read with that margin.
 5. Before the pilot: the rule of the plan for a slow arm (below 34 tokens per second: one rerun of that arm with the cap scaled by 34 over its rate) applies to the reference too.
 
+
+## Pilot, read 2026-11-15 04:33 UTC (label `teacher-pilot`: 40 tasks of `data/train/lists/pilot_deps40.txt`, one per repository, sweep arm deps, submission `v3-k40-cap45`, one session per task and arm; summary and `g1.json` under `results/teacher/teacher-pilot`)
+
+The list differs from the plan's `pilot40.txt`: it is drawn from the tasks that are sound with the install step (amendment A13), because they are four fifths of the tasks the data phase would use.
+
+| Arm | Resolved | Verified (no network command) | Pass every filter | Calls with thought text, verified sessions | Dollars per session | Output tokens per second | Median calls, verified |
+|---|---|---|---|---|---|---|---|
+| `gemma` (reference) | 12 | 12 | 12 | 99% | 0.0173 | 28.5 | 27 |
+| `dsv41f1017` | 20 | 17 | 12 | 67% | 0.0052 | 90.8 | 11 |
+| `qwen27` | 14 | 14 | 12 | 100% | 0.0203 | 45.8 | 12 |
+
+Paired with the reference: `dsv41f1017` b 7, c 2, margin 5; `qwen27` b 2, c 0, margin 2. Verified by task, in the order reference, DeepSeek, Qwen: none 21, all three 10, DeepSeek only 5, reference and Qwen 2, DeepSeek and Qwen 2. The reference verified no task that no teacher verified.
+
+**G1 reads stop** (`tools/adapter_gate.py g1`, exit 3). `dsv41f1017`: margin 5 is below the 6 asked with two teachers; thought text in 67 percent of calls, below 90; projected 202 sessions that pass every filter, below 400. `qwen27`: margin 2; projected 202. The reference wrote 28.5 tokens per second, below 34, so finding 5 above would give it one rerun with a longer cap; that can only raise the reference and so cannot change a stop.
+
+What the pilot shows beyond the rule: the teachers mostly solve the tasks the reference solves, in about half the calls and half the generated tokens (DeepSeek's verified sessions: median 11 calls and 2,237 tokens, against 27 calls and about 4,800 for the reference). That is the case the rule was written for: a teacher near Gemma's level supplies shorter sessions, not many new tasks. Of DeepSeek's 7 tasks beyond the reference, 3 pass every filter.
+
+Kernel facts: the log says the mounted run.json is the pushed one; 40 of 40 installs worked (1,178 s in all, longest 62 s); no session skipped, none failed on a model call, no call priced by fallback. Spend: the kernel counted 1.71 dollars; the router's key page reads 1.98 for everything so far.
