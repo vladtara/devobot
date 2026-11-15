@@ -324,6 +324,125 @@ def test_the_load_arguments_give_the_text_model_sdpa_and_leave_the_towers_alone(
     assert model.model.vision_tower.config._attn_implementation == 'sdpa'
 
 
+def tower_config() -> Gemma4Config:
+    text = {**tiny_text(False, 0), 'hidden_size_per_layer_input': 8}
+    audio = {'hidden_size': 32, 'num_hidden_layers': 1, 'num_attention_heads': 2, 'subsampling_conv_channels': [8, 4],
+             'output_proj_dims': 64}
+    vision = {'hidden_size': 32, 'intermediate_size': 64, 'num_hidden_layers': 1, 'num_attention_heads': 2,
+              'num_key_value_heads': 2, 'head_dim': 16, 'position_embedding_size': 64}
+    return Gemma4Config(text_config=text, audio_config=audio, vision_config=vision)
+
+
+@pytest.mark.parametrize('config', [tiny(k_eq_v=True, shared=0).config, tower_config()], ids=['text', 'towers'])
+def test_the_spread_map_puts_every_module_on_a_card_and_the_tied_head_beside_the_embeddings(config):
+    device_map = tl.spread_device_map(config, 2)
+    assert set(device_map.values()) == {0, 1}
+    assert device_map['lm_head'] == device_map['model.language_model.embed_tokens']
+    layers = [device_map[f'model.language_model.layers.{i}'] for i in range(6)]
+    assert layers == sorted(layers) and 0 in layers and 1 in layers
+
+
+def test_the_spread_map_refuses_cards_too_small_and_layers_that_share_keys():
+    config = tiny(k_eq_v=True, shared=0).config
+    with pytest.raises(ValueError, match='do not fit 2 cards'):
+        tl.spread_device_map(config, 2, max_memory_gb=100_000 / 2**30)
+    with pytest.raises(ValueError, match='at least one visible card'):
+        tl.spread_device_map(config, 0)
+    with pytest.raises(ValueError, match='share keys and values'):
+        tl.spread_device_map(tiny(k_eq_v=True, shared=2).config, 2)
+
+
+def test_the_load_arguments_of_device_auto_carry_the_spread_map(monkeypatch):
+    monkeypatch.setattr(tl, 'CompressedTensorsConfig', lambda **k: ('quantization', k))
+    config = tiny(k_eq_v=True, shared=0).config
+    kwargs = tl.load_kwargs('auto', config=config, cards=2)
+    assert kwargs == {**tl.load_kwargs('cpu'), 'device_map': tl.spread_device_map(config, 2)}
+    assert all(isinstance(card, int) for card in kwargs['device_map'].values())
+    assert tl.load_kwargs('cuda:0')['device_map'] == {'': 'cuda:0'}
+    with pytest.raises(ValueError, match='config'):
+        tl.load_kwargs('auto', cards=2)
+
+
+def spread_on_cpu(model):
+    """MODEL dispatched by accelerate's hooks, as from_pretrained dispatches it, along its two-card spread map with
+    both cards replaced by the CPU."""
+    from accelerate import dispatch_model
+    device_map = {name: 'cpu' for name in tl.spread_device_map(model.config, 2)}
+    return dispatch_model(model, device_map, skip_keys=model._skip_keys_device_placement, force_hooks=True)
+
+
+def test_a_model_moved_by_device_hooks_gives_the_plain_loss_and_trains(tmp_path):
+    ids = torch.randint(5, 500, (40,))
+    with torch.no_grad():
+        want, count = tl.window_loss(tiny(k_eq_v=True, shared=0), ids, [[12, 40]], chunk=8)
+    model = spread_on_cpu(tiny(k_eq_v=True, shared=0))
+    assert any(hasattr(m, '_hf_hook') for m in model.modules())
+    with torch.no_grad():
+        got, _ = tl.window_loss(model, ids, [[12, 40]], chunk=8)
+    assert torch.allclose(got / count, want / count, atol=1e-5)
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.5.mlp.up_proj' in name)
+    tl.train(model, [{'input_ids': ids.tolist(), 'spans': [[12, 40]]}],
+             {'steps': 2, 'epochs': 2, 'accum': 1, 'lr': 1e-2, 'warmup': 0.0, 'chunk': 8}, tmp_path / 'run')
+    rows = [json.loads(line) for line in (tmp_path / 'run' / 'steps.jsonl').read_text().splitlines()]
+    assert len(rows) == 2 and all(math.isfinite(r['loss']) for r in rows) and 'peak_gb_cards' not in rows[0]
+    assert tl.cards_of(model) == [torch.device('cpu')]
+
+
+def test_peak_memory_keeps_its_key_for_one_device_and_sums_several(monkeypatch):
+    cpu = torch.device('cpu')
+    assert tl.peak_fields([cpu]) == {'peak_gb': round(tl.peak_gb(cpu), 2)}
+    monkeypatch.setattr(tl, 'peak_gb', lambda device: {0: 10.004, 1: 12.5}[device.index])
+    cards = [torch.device('cuda', 0), torch.device('cuda', 1)]
+    assert tl.peak_fields(cards) == {'peak_gb': 22.5, 'peak_gb_cards': [10.0, 12.5]}
+
+
+def test_training_rows_report_the_training_peak_not_the_measure_peak(tmp_path, monkeypatch):
+    """A measure leaves each card's peak at its longest length; train resets it on every card before its first step,
+    so the step rows carry what the training itself took."""
+    cards = [torch.device('cuda', 0), torch.device('cuda', 1)]
+    peaks = {0: 21.9, 1: 20.4}
+    events = []
+
+    def reset(card):
+        events.append(('reset', card.index))
+        peaks[card.index] = 3.0
+
+    monkeypatch.setattr(tl, 'cards_of', lambda model: cards)
+    monkeypatch.setattr(tl, 'peak_gb', lambda device: peaks[device.index])
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda card=None: events.append(('sync', card.index)))
+    monkeypatch.setattr(torch.cuda, 'reset_peak_memory_stats', reset)
+    model = tiny(k_eq_v=True, shared=0)
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.0.mlp.up_proj' in name)
+    window = {'input_ids': list(range(5, 29)), 'spans': [[10, 24]]}
+    tl.train(model, [window], {'steps': 1, 'accum': 1, 'warmup': 0.0, 'chunk': 8}, tmp_path / 'run')
+    (row,) = [json.loads(line) for line in (tmp_path / 'run' / 'steps.jsonl').read_text().splitlines()]
+    assert events == [('sync', 0), ('reset', 0), ('sync', 1), ('reset', 1)]
+    assert row['peak_gb_cards'] == [3.0, 3.0] and row['peak_gb'] == 6.0
+
+
+def test_measure_leaves_no_gradient_when_a_length_fails(monkeypatch):
+    model = tiny(k_eq_v=True, shared=0)
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.0.mlp.up_proj' in name)
+    real = tl.window_loss
+
+    def window_loss(m, input_ids, spans, chunk):
+        loss, count = real(m, input_ids, spans, chunk)
+        if len(input_ids) > 16:
+            loss.backward(retain_graph=True)
+            raise RuntimeError('CUDA out of memory')
+        return loss, count
+
+    monkeypatch.setattr(tl, 'window_loss', window_loss)
+    windows = [{'input_ids': list(range(5, 29)), 'spans': [[10, 24]]}]
+    assert [r['length'] for r in tl.measure(model, windows, [16], chunk=8)] == [16]
+    with pytest.raises(RuntimeError, match='out of memory'):
+        tl.measure(model, windows, [24], chunk=8)
+    assert all(p.grad is None for p in model.parameters()) and not model.training
+
+
 def test_rescale_changes_only_alpha(tmp_path, capsys):
     out, shapes = reference_adapter(tmp_path, lora_alpha=16)
     before = {p.name: p.read_bytes() for p in out.iterdir()}

@@ -10,7 +10,7 @@ are not installed.
   train_lora.py train --model DIR --train FILE [--heldout FILE] --out DIR [--base-name NAME] [--rank 16]
                       [--alpha 16] [--lr 1e-4] [--epochs 2] [--accum 8] [--warmup 0.04] [--max-token-passes 15e6]
                       [--steps N] [--chunk 1024] [--crop N] [--save-every 200] [--time-limit-hours H]
-                      [--device cuda] [--seed 0]
+                      [--device cuda|auto] [--seed 0]   (auto spreads the model over the visible cards)
   train_lora.py measure --model DIR --train FILE --lengths 8000,16000,30000
   train_lora.py canary --model DIR --adapter DIR --prompts CANARY.jsonl --out FILE
   train_lora.py check ADAPTER_DIR --sample DIR [--shapes module_shapes.json | --config CONFIG_JSON]
@@ -35,7 +35,7 @@ from pathlib import Path
 
 import torch
 from torch.utils.checkpoint import checkpoint
-from transformers import CompressedTensorsConfig, Gemma4ForConditionalGeneration
+from transformers import CompressedTensorsConfig, Gemma4Config, Gemma4ForConditionalGeneration
 
 import adapter_probe as ap
 
@@ -55,6 +55,10 @@ SAME_AS_SAMPLE = ('use_rslora', 'use_dora', 'layers_pattern', 'rank_pattern', 'a
                   'modules_to_save')
 CRASH_DIR = 'adapter-crash'
 KEEP_DTYPE = ('embed_tokens_per_layer', 'vision_tower', 'audio_tower', 'embed_vision', 'embed_audio')
+# Weights per card when the model is spread over the cards (device 'auto'). The 31B text model is 57.7 GiB in bf16,
+# 14.4 per card on four L4 cards of 22.5 GiB; a cap of 17 keeps 5.5 GiB per card for activations, the LoRA weights
+# and their optimizer state, and four cards still hold 68 GiB, room for layers that do not split evenly.
+MAX_MEMORY_GB = 17.0
 
 
 def target_modules(model: torch.nn.Module, text_cfg) -> list[str]:
@@ -132,16 +136,57 @@ def projection_problems(model: torch.nn.Module) -> list[str]:
     return problems
 
 
-def load_kwargs(device: str, dtype=torch.bfloat16) -> dict:
+def spread_device_map(config, cards: int, max_memory_gb: float = MAX_MEMORY_GB, dtype=torch.bfloat16) -> dict:
+    """A device map over CARDS cards sized on the dequantized weights. transformers sizes device_map='auto' on the
+    packed int4 layout the quantizer builds before the weights load, a quarter of a dequantized layer, so its map would
+    overfill a card. Each card takes an even share plus two of the largest unsplit modules, at most MAX_MEMORY_GB;
+    ValueError when the weights do not fit."""
+    from transformers.integrations.accelerate import compute_module_sizes, infer_auto_device_map
+    if cards < 1:
+        raise ValueError('device auto needs at least one visible card')
+    # A shared layer reads the keys and values an earlier layer stored, and the device hooks do not move them.
+    if config.get_text_config().num_kv_shared_layers:
+        raise ValueError('device auto cannot spread a model whose layers share keys and values (E2B, E4B); '
+                         'it fits one card: use cuda:0')
+    with torch.device('meta'):
+        model = Gemma4ForConditionalGeneration(config)
+    model = model.to(dtype)
+    model.tie_weights()
+    no_split = sorted(model._no_split_modules or [])
+    sizes, leaves = compute_module_sizes(model)
+    largest = max([sizes[n] for n, m in model.named_modules() if type(m).__name__ in no_split] + [*leaves.values()])
+    share = min(int(max_memory_gb * 2**30), -(-sizes[''] // cards) + 2 * largest)
+    device_map = infer_auto_device_map(model, max_memory=dict.fromkeys(range(cards), share),
+                                       no_split_module_classes=no_split)
+    left = [name for name, card in device_map.items() if not isinstance(card, int)]
+    if left:
+        raise ValueError(f'the dequantized weights ({sizes[""] / 2**30:.1f} GiB) do not fit {cards} cards of '
+                         f'{share / 2**30:.1f} GiB: {len(left)} modules left over, first {left[0]}')
+    return dict(device_map)
+
+
+def load_kwargs(device: str, dtype=torch.bfloat16, config=None, cards: int | None = None,
+                max_memory_gb: float = MAX_MEMORY_GB) -> dict:
     """The keyword arguments of load_base's from_pretrained. A plain 'sdpa' reaches every sub-config, and the audio
     tower of E2B and E4B refuses it, so sdpa is asked for the text model only; the towers keep transformers' choice
-    (sdpa where the tower supports it, eager otherwise)."""
+    (sdpa where the tower supports it, eager otherwise). Device 'auto' spreads the model over the visible cards (or
+    CARDS) by spread_device_map of CONFIG."""
+    if device == 'auto':
+        if config is None:
+            raise ValueError('device auto needs the model config to place the modules')
+        device_map = spread_device_map(config, torch.cuda.device_count() if cards is None else cards, max_memory_gb,
+                                       dtype)
+    else:
+        device_map = {'': device}
     return {'quantization_config': CompressedTensorsConfig(dequantize=True), 'dtype': dtype,
-            'attn_implementation': {'text_config': 'sdpa'}, 'device_map': {'': device}}
+            'attn_implementation': {'text_config': 'sdpa'}, 'device_map': device_map}
 
 
-def load_base(model_dir: Path, device: str, dtype=torch.bfloat16) -> Gemma4ForConditionalGeneration:
-    model = Gemma4ForConditionalGeneration.from_pretrained(model_dir, **load_kwargs(device, dtype))
+def load_base(model_dir: Path, device: str, dtype=torch.bfloat16,
+              max_memory_gb: float = MAX_MEMORY_GB) -> Gemma4ForConditionalGeneration:
+    config = Gemma4Config.from_pretrained(model_dir) if device == 'auto' else None
+    model = Gemma4ForConditionalGeneration.from_pretrained(
+        model_dir, **load_kwargs(device, dtype, config, max_memory_gb=max_memory_gb))
     packed = [n for n, _ in [*model.named_parameters(), *model.named_buffers()] if 'weight_packed' in n]
     assert not packed, f'{len(packed)} packed weights left after dequantizing, first {packed[0]}'
     problems = projection_problems(model)
@@ -186,6 +231,8 @@ def chunked_loss(hidden: torch.Tensor, weight: torch.Tensor, positions: torch.Te
             logits = torch.tanh(logits / softcap) * softcap
         return torch.nn.functional.cross_entropy(logits, y, reduction='sum')
 
+    # The last layer of a spread model can sit on another card than lm_head.
+    hidden = hidden.to(weight.device)
     positions, targets = positions.to(hidden.device), targets.to(hidden.device)
     total = hidden.new_zeros((), dtype=torch.float32)
     for at in range(0, len(positions), chunk):
@@ -199,13 +246,23 @@ def _inner(model: torch.nn.Module) -> torch.nn.Module:
 
 
 def _device(model: torch.nn.Module) -> torch.device:
+    """Where lm_head is, and so where the loss is computed."""
     return _inner(model).lm_head.weight.device
+
+
+def _input_device(model: torch.nn.Module) -> torch.device:
+    return _inner(model).get_input_embeddings().weight.device
+
+
+def cards_of(model: torch.nn.Module) -> list[torch.device]:
+    """The devices that hold the model's weights, in index order: one unless the model is spread."""
+    return sorted({p.device for p in model.parameters()}, key=lambda d: (d.type, -1 if d.index is None else d.index))
 
 
 def window_loss(model: torch.nn.Module, input_ids, spans: list, chunk: int = 1024) -> tuple[torch.Tensor, int]:
     """Summed loss over the labelled tokens of one window, and their count."""
     inner = _inner(model)
-    ids = torch.as_tensor(input_ids, dtype=torch.long).to(inner.lm_head.weight.device)
+    ids = torch.as_tensor(input_ids, dtype=torch.long).to(_input_device(model))
     positions, targets = label_positions(spans, len(ids))
     hidden = inner.model(input_ids=ids[None], use_cache=False).last_hidden_state[0]
     softcap = inner.config.get_text_config().final_logit_softcapping
@@ -255,6 +312,20 @@ def peak_gb(device: torch.device) -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 
 
+def reset_peaks(devices: list[torch.device]) -> None:
+    for card in (d for d in devices if d.type == 'cuda'):
+        torch.cuda.synchronize(card)
+        torch.cuda.reset_peak_memory_stats(card)
+
+
+def peak_fields(devices: list[torch.device]) -> dict:
+    """peak_gb of the one device, as before; for several, peak_gb is the sum and peak_gb_cards the peak of each."""
+    peaks = [round(peak_gb(d), 2) for d in devices]
+    if len(peaks) == 1:
+        return {'peak_gb': peaks[0]}
+    return {'peak_gb': round(sum(peaks), 2), 'peak_gb_cards': peaks}
+
+
 def _adapter_settings(model: torch.nn.Module) -> tuple[int, int]:
     config = model.peft_config['default']
     return int(config.r), int(config.lora_alpha)
@@ -297,7 +368,9 @@ def train(model: torch.nn.Module, windows: list[dict], settings: dict, out_dir: 
     warmup = round(s['warmup'] * len(plan))
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = _device(model)
+    devices = cards_of(model)
+    # A measure before this leaves the peak at its longest length, which would stand in every step row.
+    reset_peaks(devices)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=s['lr'], weight_decay=0.0)
     model.train()
@@ -320,8 +393,7 @@ def train(model: torch.nn.Module, windows: list[dict], settings: dict, out_dir: 
             optimizer.zero_grad(set_to_none=True)
             seconds = time.time() - began
             row = {'step': step + 1, 'loss': summed / labelled, 'tokens': tokens, 'labelled': labelled, 'lr': lr,
-                   'seconds': round(seconds, 3), 'tokens_per_s': round(tokens / seconds, 1),
-                   'peak_gb': round(peak_gb(device), 2)}
+                   'seconds': round(seconds, 3), 'tokens_per_s': round(tokens / seconds, 1), **peak_fields(devices)}
             log.write(json.dumps(row) + '\n')
             log.flush()
             print(f'step {row["step"]}/{len(plan)} loss={row["loss"]:.4f} tokens={tokens} labelled={labelled} '
@@ -482,7 +554,7 @@ def adapter_problems(adapter_dir: Path, shapes: dict, reference_config: dict) ->
 
 
 def _last_logprobs(model: torch.nn.Module, ids: torch.Tensor) -> torch.Tensor:
-    logits = model(input_ids=ids[None].to(_device(model)), logits_to_keep=1).logits[0, -1]
+    logits = model(input_ids=ids[None].to(_input_device(model)), logits_to_keep=1).logits[0, -1]
     return torch.log_softmax(logits.float(), dim=-1)
 
 
@@ -565,26 +637,29 @@ def cut_window(windows: list[dict], length: int) -> dict:
 
 
 def measure(model: torch.nn.Module, windows: list[dict], lengths: list[int], chunk: int = 1024) -> list[dict]:
-    """One forward and backward pass per length: seconds, tokens per second, peak memory."""
-    device = _device(model)
+    """One forward and backward pass per length: seconds, tokens per second, peak memory. A raised error leaves no
+    gradient behind, so the caller can free the memory and go on."""
+    devices = cards_of(model)
+    cards = [d for d in devices if d.type == 'cuda']
     model.train()
     rows = []
-    for length in lengths:
-        window = cut_window(windows, length)
-        if device.type == 'cuda':
-            torch.cuda.synchronize(device)
-            torch.cuda.reset_peak_memory_stats(device)
-        began = time.time()
-        loss, count = window_loss(model, window['input_ids'], window['spans'], chunk)
-        (loss / max(count, 1)).backward()
-        if device.type == 'cuda':
-            torch.cuda.synchronize(device)
-        seconds = time.time() - began
+    try:
+        for length in lengths:
+            window = cut_window(windows, length)
+            reset_peaks(cards)
+            began = time.time()
+            loss, count = window_loss(model, window['input_ids'], window['spans'], chunk)
+            (loss / max(count, 1)).backward()
+            for card in cards:
+                torch.cuda.synchronize(card)
+            seconds = time.time() - began
+            model.zero_grad(set_to_none=True)
+            rows.append({'length': length, 'labelled': count, 'seconds': round(seconds, 2),
+                         'tokens_per_s': round(length / seconds, 1), **peak_fields(devices)})
+            print(json.dumps(rows[-1]), flush=True)
+    finally:
         model.zero_grad(set_to_none=True)
-        rows.append({'length': length, 'labelled': count, 'seconds': round(seconds, 2),
-                     'tokens_per_s': round(length / seconds, 1), 'peak_gb': round(peak_gb(device), 2)})
-        print(json.dumps(rows[-1]), flush=True)
-    model.eval()
+        model.eval()
     return rows
 
 
