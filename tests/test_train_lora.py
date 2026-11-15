@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 import torch
@@ -356,3 +357,96 @@ def test_canary_output_names_the_rank_and_alpha_of_the_adapter_it_loaded(tmp_pat
                     '--out', str(result)]) == 0
     (row,) = json.loads(result.read_text())
     assert loaded == [out] and row['name'] == 'first_request' and (row['r'], row['lora_alpha']) == (4, 8)
+
+
+def bf16_then_upcast(seed: int = 0):
+    """tiny() with per-layer inputs, loaded as bf16 is loaded, then upcast for a CPU; and the same rounded weights
+    all in float32, the reference."""
+    model = tiny(k_eq_v=True, shared=2, seed=seed).to(torch.bfloat16)
+    reference = tiny(k_eq_v=True, shared=2, seed=seed).to(torch.bfloat16).float()
+    tl.upcast_for_cpu(model)
+    return model, reference
+
+
+def test_upcast_keeps_the_lookup_table_and_computes_the_loss_in_float32():
+    model, reference = bf16_then_upcast()
+    text = model.model.language_model
+    assert text.embed_tokens_per_layer.weight.dtype == torch.bfloat16
+    assert model.lm_head.weight.dtype == torch.float32 and text.embed_tokens.weight is model.lm_head.weight
+    assert all(p.dtype == torch.float32 for n, p in text.layers.named_parameters())
+    ids = torch.randint(5, 500, (40,))
+    with torch.no_grad():
+        total, count = tl.window_loss(model, ids, [[12, 40]], chunk=8)
+        want, _ = tl.window_loss(reference, ids, [[12, 40]], chunk=8)
+    assert total.dtype == torch.float32 and torch.allclose(total / count, want / count, atol=1e-3)
+
+
+def test_an_upcast_model_trains_in_float32(tmp_path):
+    model, _ = bf16_then_upcast()
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.0.self_attn.q_proj' in name)
+    windows = [{'input_ids': list(range(5, 45)), 'spans': [[12, 40]]}]
+    result = tl.train(model, windows, {'steps': 2, 'epochs': 2, 'accum': 1, 'lr': 1e-2, 'warmup': 0.0, 'chunk': 8},
+                      tmp_path / 'run')
+    rows = [json.loads(line) for line in (tmp_path / 'run' / 'steps.jsonl').read_text().splitlines()]
+    assert result['steps'] == 2 and all(math.isfinite(r['loss']) for r in rows)
+
+
+def test_float32_adapter_weights_export_as_bf16_that_the_check_accepts(tmp_path):
+    _, shapes = reference_adapter(tmp_path)
+    trained = {k: v.float() for k, v in ap.probe_tensors(CFG, [0, 1], 4, 0.03, 0).items()}
+    tensors = tl.export_tensors(trained)
+    assert {v.dtype for v in tensors.values()} == {torch.bfloat16}
+    ap.write_adapter(tmp_path / 'f32', tensors, ap.adapter_config(4, 4, None))
+    header = tl.safetensors_header(tmp_path / 'f32' / 'adapter_model.safetensors')
+    assert {e['dtype'] for k, e in header.items() if k != '__metadata__'} == {'BF16'}
+    assert tl.adapter_problems(tmp_path / 'f32', shapes, ap.adapter_config(4, 4, None)) == []
+
+
+def test_round_adapter_rounds_the_trained_weights_to_the_exported_values():
+    model = tiny(k_eq_v=True, shared=0)
+    for name, p in model.named_parameters():
+        p.requires_grad_('q_proj' in name)
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    tl.round_adapter(model)
+    for name, p in model.named_parameters():
+        want = before[name].to(torch.bfloat16).float() if p.requires_grad else before[name]
+        assert p.dtype == torch.float32 and torch.equal(p, want), name
+    assert not torch.equal(before['model.language_model.layers.0.self_attn.q_proj.weight'],
+                           model.model.language_model.layers[0].self_attn.q_proj.weight)
+
+
+def test_a_step_hook_sees_each_step_and_can_stop_the_training(tmp_path):
+    model = tiny(k_eq_v=True, shared=0)
+    for name, p in model.named_parameters():
+        p.requires_grad_('layers.0.mlp.up_proj' in name)
+    seen = []
+
+    def hook(row):
+        seen.append((row['step'], len((tmp_path / 'run' / 'steps.jsonl').read_text().splitlines())))
+        return row['step'] == 2
+
+    windows = [{'input_ids': list(range(5, 29)), 'spans': [[10, 24]]}]
+    result = tl.train(model, windows, {'steps': 5, 'epochs': 5, 'accum': 1, 'warmup': 0.0, 'chunk': 8},
+                      tmp_path / 'run', on_step=hook)
+    assert seen == [(1, 1), (2, 2)] and result['stop'] == 'hook' and result['steps'] == 2
+    assert result['planned'] == 5
+
+
+def test_the_reload_of_a_float32_trained_adapter_equals_its_rounded_weights(tmp_path):
+    # Skips here, where PEFT is not installed; the rehearsal kernel runs it.
+    pytest.importorskip('peft')
+    model = tiny(k_eq_v=True, shared=2)
+    names = tl.target_modules(model, model.config.get_text_config())
+    pm = tl.attach(model, names, rank=4, alpha=4)
+    windows = [{'input_ids': torch.randint(5, 500, (24,)).tolist(), 'spans': [[10, 24]]}]
+    tl.train(pm, windows, {'lr': 1e-2, 'steps': 3, 'epochs': 3, 'accum': 1, 'warmup': 0.0, 'chunk': 8},
+             tmp_path / 'run')
+    tl.export_adapter(pm, tmp_path / 'a', 'tiny', rank=4, alpha=4)
+    ids = windows[0]['input_ids']
+    trained = tl.last_logprobs(pm, ids)
+    tl.round_adapter(pm)
+    rounded = tl.last_logprobs(pm, ids)
+    theirs = tl.reloaded_logprobs(tmp_path / 'a', lambda: tiny(k_eq_v=True, shared=2), ids)
+    assert (rounded - theirs).abs().max().item() < 1e-4
+    assert (trained - rounded).abs().max().item() > 0

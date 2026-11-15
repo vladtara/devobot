@@ -54,6 +54,7 @@ TOP = 20
 SAME_AS_SAMPLE = ('use_rslora', 'use_dora', 'layers_pattern', 'rank_pattern', 'alpha_pattern', 'fan_in_fan_out',
                   'modules_to_save')
 CRASH_DIR = 'adapter-crash'
+KEEP_DTYPE = ('embed_tokens_per_layer', 'vision_tower', 'audio_tower', 'embed_vision', 'embed_audio')
 
 
 def target_modules(model: torch.nn.Module, text_cfg) -> list[str]:
@@ -148,6 +149,15 @@ def load_base(model_dir: Path, device: str, dtype=torch.bfloat16) -> Gemma4ForCo
     model.config.use_cache = False
     model.config.get_text_config().use_cache = False
     return model
+
+
+def upcast_for_cpu(model: torch.nn.Module) -> None:
+    """Float32 for every weight a training step multiplies by, before attach. On a CPU the backward pass in bf16 is
+    about 100 times slower than in float32. The per-layer lookup table is only read, and the towers are unused, so
+    they keep their dtype: on E2B they are 2.8 of 5.1 billion weights."""
+    for name, tensor in [*model.named_parameters(), *model.named_buffers()]:
+        if tensor.is_floating_point() and not set(name.split('.')) & set(KEEP_DTYPE):
+            tensor.data = tensor.data.float()
 
 
 def attach(model: torch.nn.Module, names: list[str], rank: int = 16, alpha: int = 16):
@@ -272,9 +282,10 @@ def refuse_used_out(out_dir: Path) -> None:
 
 
 def train(model: torch.nn.Module, windows: list[dict], settings: dict, out_dir: Path,
-          shapes: dict | None = None) -> dict:
+          shapes: dict | None = None, on_step=None) -> dict:
     """AdamW over the LoRA parameters; one line per optimizer step in out_dir/steps.jsonl. With SHAPES, each
-    checkpoint export is checked against them."""
+    checkpoint export is checked against them. ON_STEP gets each logged row, after its checkpoint; a true answer
+    stops the training (stop 'hook')."""
     refuse_used_out(out_dir)
     s = {**DEFAULTS, **settings}
     if s['crop']:
@@ -320,6 +331,9 @@ def train(model: torch.nn.Module, windows: list[dict], settings: dict, out_dir: 
             totals['labelled'] += labelled
             if s['save_every'] and row['step'] % s['save_every'] == 0:
                 _save_checkpoint(model, out_dir, row['step'], s['base_name'], shapes)
+            if on_step is not None and on_step(row):
+                stop = 'hook'
+                break
             if s['time_limit_hours'] and time.time() - start > s['time_limit_hours'] * 3600:
                 stop = 'time'
                 break
@@ -483,17 +497,36 @@ def load_exported(base: torch.nn.Module, adapter_dir: Path):
     return PeftModel.from_pretrained(base, str(adapter_dir), config=config)
 
 
-def reload_difference(model: torch.nn.Module, adapter_dir: Path, base_factory, input_ids) -> float:
-    """Largest difference of last-position log-probabilities between MODEL and the adapter reloaded by PEFT."""
-    ids = torch.as_tensor(input_ids, dtype=torch.long)
+def last_logprobs(model: torch.nn.Module, input_ids) -> torch.Tensor:
+    """Float32 log-probabilities of the position after INPUT_IDS, on the CPU."""
     model.eval()
     with torch.no_grad():
-        mine = _last_logprobs(model, ids).cpu()
-        reloaded = load_exported(base_factory(), adapter_dir).eval()
-        theirs = _last_logprobs(reloaded, ids).cpu()
+        return _last_logprobs(model, torch.as_tensor(input_ids, dtype=torch.long)).cpu()
+
+
+def reloaded_logprobs(adapter_dir: Path, base_factory, input_ids) -> torch.Tensor:
+    """last_logprobs of the exported adapter reloaded by PEFT on a new base, freed before this returns. A caller
+    short of memory frees its own model first, so the two never coexist."""
+    reloaded = load_exported(base_factory(), adapter_dir)
+    logprobs = last_logprobs(reloaded, input_ids)
     del reloaded
     gc.collect()
-    return (mine - theirs).abs().max().item()
+    return logprobs
+
+
+def reload_difference(model: torch.nn.Module, adapter_dir: Path, base_factory, input_ids) -> float:
+    """Largest difference of last-position log-probabilities between MODEL and the adapter reloaded by PEFT."""
+    mine = last_logprobs(model, input_ids)
+    return (mine - reloaded_logprobs(adapter_dir, base_factory, input_ids)).abs().max().item()
+
+
+def round_adapter(model: torch.nn.Module, dtype=torch.bfloat16) -> None:
+    """Round the trainable weights in place to the values export_tensors writes, keeping their dtype, so a
+    comparison with the reloaded export measures the export and the reload, not the rounding."""
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.requires_grad:
+                p.copy_(p.to(dtype))
 
 
 def _top(logprobs: torch.Tensor) -> dict:
