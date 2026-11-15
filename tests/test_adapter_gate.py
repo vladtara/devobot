@@ -838,13 +838,19 @@ def test_g4_first_draw_table(margin, quota, reading):
     assert ag.first_draw_row(margin, quota) == reading
 
 
+@pytest.mark.parametrize('margin', [4, 5])
+@pytest.mark.parametrize('quota', [None, 0.0, 6.9])
+def test_g4_first_draw_of_four_or_more_is_a_second_draw_whatever_the_quota(margin, quota):
+    assert ag.first_draw_row(margin, quota) == ag.SECOND_DRAW
+
+
 @pytest.mark.parametrize('first, second, reading', [
     (4, 3, ag.STEP), (5, 2, ag.STEP), (3, 3, ag.SMALL), (2, 1, ag.SMALL), (1, 1, ag.NO_GAIN), (2, 0, ag.NO_GAIN),
-    (6, 1, ag.NO_GAIN), (1, 6, ag.NO_GAIN), (5, 1, ag.SMALL), (4, -1, ag.NO_GAIN), (7, 0, ag.NO_GAIN),
-    (None, 4, ag.NO_GAIN)],
-    ids=['sum 7', 'sum 7 draw 2', 'sum 6', 'sum 3', 'sum 2', 'sum 2 draw 0', 'sum 7 a draw below 2',
-         'sum 7 the first draw below 2', 'sum 6 a draw of 1', 'sum 3 a draw below 1', 'sum 7 a draw of 0',
-         'cannot match'])
+    (6, 1, ag.SMALL), (1, 6, ag.SMALL), (5, 1, ag.SMALL), (4, -1, ag.NO_GAIN), (7, 0, ag.NO_GAIN),
+    (3, 0, ag.NO_GAIN), (10, 1, ag.SMALL), (None, 4, ag.NO_GAIN)],
+    ids=['sum 7', 'sum 7 draw 2', 'sum 6', 'sum 3', 'sum 2', 'sum 2 draw 0', 'sum 7 a draw of 1',
+         'sum 7 the first draw of 1', 'sum 6 a draw of 1', 'sum 3 a draw below 1', 'sum 7 a draw of 0',
+         'sum 3 a draw of 0', 'sum 11 a draw of 1', 'cannot match'])
 def test_g4_both_draws_table(first, second, reading):
     assert ag.both_draws_row(first, second) == reading
 

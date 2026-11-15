@@ -50,8 +50,9 @@ is read by replay (tools/frontier.py) at C_b = C / F at its own call limit; the 
 above C_b, on a grid of 0.05 minutes down to 1 minute, at which its replayed mean task seconds plus
 (startup_adapter - startup_base) / 120 is not above the base's at C_b. No such cap reads as b - c of 0 or less. b
 counts the tasks only the adapter keeps at C_a, c those only the base keeps at C_b. The row of the first-draw table
-is printed, and with the five --draw2 arguments both draws and the row of the both-draws table, as the plan words
-it: a sum of 7 or more with a draw of 1 is no gain shown, since the small-gain band is a sum of 3 to 6. No reading,
+is printed, and with the five --draw2 arguments both draws and the row of the both-draws table as amended on
+2026-11-15: a sum of 3 or more with no draw below 1 that is not a step candidate is a small gain, so draws of 6 and
+1 read small gain like 5 and 1, and a draw of 0 or less reads no gain shown whatever the sum. No reading,
 and exit code 1, when the arms do not hold the same task ids, ran at another call limit or turn cap, a replay does
 not reproduce its run (frontier.self_check), an arm is not healthy by tools/report.py, or C / F is above the cap an
 arm ran at. Exit codes, one per reading: 0 second draw, 8 second draw only if 7 quota-hours are free
@@ -805,7 +806,7 @@ def both_draws_row(first: int | None, second: int | None) -> str:
     total, low = first + second, min(first, second)
     if total >= 7 and low >= 2:
         return STEP
-    if 3 <= total <= 6 and low >= 1:
+    if total >= 3 and low >= 1:
         return SMALL
     return NO_GAIN
 

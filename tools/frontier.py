@@ -30,8 +30,10 @@ does not, the traces or the edit detection do not describe the run and no grid i
 
 The last source edit is the last successful edit_file or write_file on a path of the graded patch, a scripted edit
 that report.py recognises, or a successful run_command that writes (sed -i, tee, a redirect, ...) and names a path of
-the patch. report.py documents that it does not see sed -i and python3 -c, hence the last rule. Root-level files of
-the patch (scratch scripts), protected paths and paths under tests/ are not source.
+the patch. report.py documents that it does not see sed -i and python3 -c, hence the last rule. Protected paths and
+paths under tests/ are not source. A root-level file of the patch is source only when the patch changes a file that
+existed (a deleted or renamed one too): a root-level file the patch creates is a scratch script. Some repositories
+keep their source at the root (python-semver's semver.py).
 """
 from __future__ import annotations
 
@@ -115,8 +117,43 @@ def _read_json(path: Path) -> object:
         raise FrontierError(f'cannot read {path}: {" ".join(str(exc).split())}') from exc
 
 
-def source_paths(patch_paths: set[str]) -> set[str]:
-    return {p for p in patch_paths if '/' in p and not report.is_protected(p) and not p.startswith('tests/')}
+def created_paths(text: str) -> set[str]:
+    """The files the patch creates (new file mode, copy from or --- /dev/null), named as report.patch_spans names
+    them, in git diffs and bare ---/+++ diffs."""
+    created: set[str] = set()
+    path = None
+    old_null = False
+    left = None
+    for line in (text or '').splitlines():
+        # Hunk lines are skipped by their counts, since a changed line can read like a header.
+        if left is not None:
+            tag = line[:1]
+            if tag in (' ', '-', '+', '\\'):
+                left = (left[0] - (tag in ' -'), left[1] - (tag in ' +'))
+                if left[0] <= 0 and left[1] <= 0:
+                    left = None
+                continue
+            left = None
+        match = report.GIT_HEADER.match(line)
+        if match:
+            path, old_null = match.group(2), False
+        elif line.startswith(('new file mode', 'copy from ')) and path is not None:
+            created.add(path)
+        elif line.startswith('--- '):
+            old_null = report.diff_path(line[4:]) == '/dev/null'
+        elif line.startswith('+++ '):
+            new_path = report.diff_path(line[4:])
+            if new_path != '/dev/null' and old_null:
+                created.add(new_path)
+        elif (m := report.HUNK.match(line)) is not None:
+            left = (int(m.group(2) or 1), int(m.group(4) or 1))
+    return created
+
+
+def source_paths(patch_paths: set[str], created: set[str] | None = None) -> set[str]:
+    """With created None (no patch text) every root-level path counts as created, so none is source."""
+    return {p for p in patch_paths if not report.is_protected(p) and not p.startswith('tests/')
+            and ('/' in p or (created is not None and p not in created))}
 
 
 def is_source_edit(call: dict, source: set[str]) -> bool:
@@ -130,8 +167,17 @@ def is_source_edit(call: dict, source: set[str]) -> bool:
     if report.edit_written(call) and report.source_edit_call(call['name'], call['args'], source, call['result']):
         return True
     command = str(call['args'].get('command') or '')
-    return any(p in command and (WRITE.search(command) or re.search(r">>?\s*['\"]?\S*" + re.escape(p), command))
-               for p in source)
+    return any(_names(command, p) for p in source)
+
+
+def _names(command: str, p: str) -> bool:
+    """Whether a writing command names source path p. A root-level name is matched whole, since it is often the
+    tail of another name (semver.py in test_semver.py)."""
+    if '/' in p:
+        return p in command and bool(WRITE.search(command) or re.search(r">>?\s*['\"]?\S*" + re.escape(p), command))
+    whole = r"(?:/workspace/|\./)?" + re.escape(p) + r"(?![\w-]|\.\w)"
+    return bool(re.search(r"(?<![\w./-])" + whole, command) and
+                (WRITE.search(command) or re.search(r">>?\s*['\"]?" + whole, command)))
 
 
 def _load_task(out: Path, row: dict) -> Task:
@@ -142,8 +188,8 @@ def _load_task(out: Path, row: dict) -> Task:
     if start is None or row['agent_s'] is None:
         raise FrontierError(f'task {tid} has no agent loop start, it cannot be replayed')
     patch_file = out / 'results' / 'patches' / f'{tid.replace("/", "__")}.patch'
-    patch_paths = set(report.patch_spans(patch_file.read_text())) if patch_file.is_file() else set()
-    source = source_paths(patch_paths)
+    patch_text = patch_file.read_text() if patch_file.is_file() else ''
+    source = source_paths(set(report.patch_spans(patch_text)), created_paths(patch_text))
     counted = [c for c in report.tool_outcomes(events) if report.is_counted(c)]
     if any(c['call_ts'] is None for c in counted):
         raise FrontierError(f'task {tid} has a counted call without a timestamp in its trace')

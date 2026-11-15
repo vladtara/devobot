@@ -353,6 +353,126 @@ def test_source_paths_keep_only_non_root_unprotected_non_test_paths():
     assert frontier.source_paths(PATCH_PATHS) == {'pkg/mod.py'}
 
 
+CREATED_PATCH = """diff --git a/semver.py b/semver.py
+index 1..2 100644
+--- a/semver.py
++++ b/semver.py
+@@ -1,1 +1,1 @@
+--- /dev/null
++++ b/inside.py
+diff --git a/repro.py b/repro.py
+new file mode 100644
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1 @@
++print(1)
+diff --git a/empty.py b/empty.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/gone.py b/gone.py
+deleted file mode 100644
+--- a/gone.py
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+diff --git a/before.py b/after.py
+similarity index 90%
+rename from before.py
+rename to after.py
+diff --git a/semver.py b/copied.py
+similarity index 100%
+copy from semver.py
+copy to copied.py
+--- /dev/null
++++ bare.py
+@@ -0,0 +1 @@
++y
+--- setup.py
++++ setup.py
+@@ -1 +1 @@
+-a
++b
+"""
+
+
+def test_created_paths_reads_new_files_from_git_and_bare_headers_but_not_from_hunk_lines():
+    # A removed line '-- /dev/null' and an added line '++ b/inside.py' of semver.py look like headers.
+    assert frontier.created_paths(CREATED_PATCH) == {'repro.py', 'empty.py', 'copied.py', 'bare.py'}
+    assert set(frontier.report.patch_spans(CREATED_PATCH)) == {'semver.py', 'repro.py', 'empty.py', 'gone.py',
+                                                               'after.py', 'copied.py', 'bare.py', 'setup.py'}
+    # A deleted file and a renamed one had an old side, so at the root they are source.
+    spans = set(frontier.report.patch_spans(CREATED_PATCH))
+    assert frontier.source_paths(spans, frontier.created_paths(CREATED_PATCH)) == {'semver.py', 'gone.py', 'after.py',
+                                                                                   'setup.py'}
+
+
+def test_root_level_paths_are_source_only_when_the_patch_changes_an_existing_file():
+    paths = {'semver.py', 'repro.py', 'test_x.py', 'conftest.py', 'pkg/mod.py', 'pkg/new.py', 'tests/data.txt'}
+    created = {'repro.py', 'pkg/new.py'}
+    assert frontier.source_paths(paths, created) == {'semver.py', 'pkg/mod.py', 'pkg/new.py'}
+    # Without the patch text nothing tells a created root-level file from a changed one.
+    assert frontier.source_paths(paths) == {'pkg/mod.py', 'pkg/new.py'}
+
+
+ROOT_PATCH = """diff --git a/semver.py b/semver.py
+index 1111111..2222222 100644
+--- a/semver.py
++++ b/semver.py
+@@ -1,1 +1,1 @@
+-a
++b
+"""
+
+SCRIPT_PATCH = PATCH + """diff --git a/repro.py b/repro.py
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,1 @@
++print(1)
+"""
+
+
+ROOT_COMMAND_CASES = [
+    ("sed -i 's/a/b/' semver.py", True),
+    ('echo x > /workspace/semver.py', True),
+    ("python3 - <<'EOF'\nopen('./semver.py', 'w').write('x')\nEOF", True),
+    ("python3 - <<'EOF'\nopen('test_semver.py', 'w').write('x')\nEOF", False),
+    ('echo x > test_semver.py', False),
+    ("sed -i 's/a/b/' docs/semver.py", False),
+    ("sed -i 's/a/b/' semver.py.orig", False),
+]
+
+
+@pytest.mark.parametrize('command, expected', ROOT_COMMAND_CASES)
+def test_a_root_level_name_in_a_command_is_matched_whole(command, expected):
+    assert frontier.is_source_edit(shell(command), {'semver.py', 'pkg/mod.py'}) is expected
+
+
+def test_a_resolved_task_whose_patch_changes_only_a_root_level_file_is_kept(tmp_path, capsys):
+    tasks = good_tasks()
+    root_edit = ('edit_file', {'filepath': 'semver.py', 'old_string': 'a', 'new_string': 'b'}, 10, 15)
+    tasks[2]['calls'] = [root_edit, read_call(30, 35)]
+    out = write_run(tmp_path, tasks)
+    (out / 'results' / 'patches' / 'c.patch').write_text(ROOT_PATCH)
+    run = frontier.load_run(out)
+    c = next(t for t in run.tasks if t.id == 'c')
+    assert c.last_edit == frontier.Edit(issue=10.0, rank=1)
+    assert frontier.self_check(run, 1.0) is None
+    assert frontier.main([str(out), '--hidden-factor', '1.2']) == 0
+    assert 'self-check: ok' in capsys.readouterr().out
+
+
+def test_a_created_root_level_script_is_not_the_last_source_edit(tmp_path):
+    tasks = good_tasks()
+    script = ('write_file', {'filepath': 'repro.py', 'content': 'print(1)'}, 30, 32)
+    tasks[0]['calls'] = [read_call(5, 8), edit_call(20, 25), script, read_call(40, 44)]
+    out = write_run(tmp_path, tasks)
+    (out / 'results' / 'patches' / 'a.patch').write_text(SCRIPT_PATCH)
+    a = next(t for t in frontier.load_run(out).tasks if t.id == 'a')
+    assert a.last_edit == frontier.Edit(issue=20.0, rank=2)
+
+
 def test_source_edit_through_the_report_helpers(monkeypatch):
     # With the sed and redirect rule switched off, only report.edit_written and report.source_edit_call can say yes
     monkeypatch.setattr(frontier, 'WRITE', re.compile('(?!)'))
