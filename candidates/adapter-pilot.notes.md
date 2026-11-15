@@ -132,3 +132,17 @@ Kernel `devobot-train-gpu3` on Kaggle, 4 NVIDIA L4 (one used), E4B in bf16, inte
 The verdict line reads FAIL for the two measure lengths; every other stage passed. What it settles: the GPU path of the trainer works on the served E4B weights (bf16, CUDA, PEFT 0.21.1, export). What it leaves open: training on whole windows. The small-model windows have a median of 9,463 tokens and a maximum of 17,852, and the system prompt and task sit in their first 3,100 tokens, so a crop to 8,192 would train two thirds of them without the text the served model always sees. Task T9 moves the per-layer token table (a lookup, about a third of the weights) to a second card to make room.
 
 Kaggle facts found on the way: the 4 L4 machine starts only for a kernel with the competition attached (without it the session stayed queued for two hours and used no quota), and Kaggle refuses such a kernel with internet on, so the pins come from a wheels kernel.
+
+## Second GPU session: whole windows on one L4 (`e4b-gpu2`, read 2026-11-15 15:47 UTC)
+
+Same kernel, E4B, code of commit 3276e03. The per-layer token table (5.25 GiB) and the unused vision and audio towers (0.89 GiB) sit on a second card; the text model keeps 8.9 GiB on the first. Guard line present; verdict PASS; 9.3 minutes, 0.31 quota-hours (0.21 left).
+
+| Length (tokens) | Seconds | Tokens per second | Peak on the training card |
+|---|---|---|---|
+| 8,192 | 20.7 | 395 | 13.7 GB |
+| 16,384 | 53.2 | 308 | 18.7 GB |
+| 18,000 | 61.5 | 293 | 19.8 GB |
+
+Four training steps on the four longest windows of the set (16,361 to 17,852 tokens, no crop): 54 to 62 s a step, peak 19.9 GB of the card's 22.0. Export 516 tensors with 0 problems; canary and held-out loss ran.
+
+So the small model trains on whole windows on one L4. Cost on Kaggle: the 517 windows hold 5.0 million tokens; at 300 to 395 tokens per second one epoch is about 4 to 4.6 hours of session, 8 to 9 quota-hours (a session of 4 L4 counts double although one card works). On a rented 80 GB card the same epoch is a small fraction of the large-model run and needs no second card.
