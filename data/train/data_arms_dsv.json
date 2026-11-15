@@ -1,0 +1,15 @@
+{
+ "arms": [
+  {
+   "name": "dsv41f1017",
+   "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+   "price_in": 0.2,
+   "price_out": 0.6,
+   "provider": "deepinfra/fp8",
+   "quantization": "fp8",
+   "reasoning": {
+    "effort": "low"
+   }
+  }
+ ]
+}
