@@ -1,6 +1,8 @@
 import fcntl
 import getpass
 import json
+import os
+import pwd
 import shlex
 import socket
 import subprocess
@@ -156,6 +158,8 @@ def lab(tmp_path, monkeypatch):
     key_file.write_text(KEY_FILE_TEXT)
     monkeypatch.setattr(rp, 'KEY_FILE', key_file)
     monkeypatch.setattr(rp, 'RECORDS', tmp_path / 'records')
+    # The checkout that runs the tests counts as the main one, so the suite also runs in a worktree.
+    monkeypatch.setattr(rp, 'MAIN_CHECKOUT', Path(rp.__file__).resolve().parent.parent, raising=False)
     clock = Clock()
     monkeypatch.setattr(rp, 'now', clock.now)
     monkeypatch.setattr(rp, 'sleep', clock.sleep)
@@ -510,6 +514,7 @@ def test_two_pods_of_the_name_after_a_lost_answer_are_both_removed(lab):
 
 
 @pytest.mark.parametrize('status, detail', [(400, 'There are no longer any instances available'),
+                                            (401, 'unauthorized'),
                                             (402, 'Insufficient balance'), (403, 'access denied'),
                                             (422, 'Request validation failed.'), (429, 'rate limit exceeded')])
 def test_a_refused_create_is_reported_with_its_detail_and_not_retried(lab, status, detail):
@@ -649,10 +654,14 @@ def test_remove_proves_once_the_list_catches_up(lab, capsys):
     assert lab['clock'].sleeps == [10, 10]
 
 
-def test_a_404_on_delete_counts_as_gone_and_is_proven(lab, capsys):
-    assert rp.main(['remove', '--id', 'gone42']) == 0
+@pytest.mark.parametrize('argv', [['remove', '--name', 'train-1'], ['remove', '--id', 'gone42']])
+def test_a_404_on_delete_counts_as_gone_and_is_proven(lab, capsys, argv):
+    # The id came from the provider, since a record holds it; an id no record holds is the unknown-id case.
+    make_record(lab, pod_id='gone42')
+    assert rp.main(argv) == 0
     assert lab['cloud'].requests('GET', '/v2/pods/gone42') and lab['cloud'].requests('GET', '/v2/pods')
     assert 'removed: pod gone42 is gone' in capsys.readouterr().out
+    assert 'removed' in record(lab)
 
 
 def test_remove_retries_a_delete_that_got_no_answer(lab, capsys):
@@ -936,16 +945,28 @@ def test_forget_refuses_a_record_that_holds_a_pod(lab):
     assert (lab['records'] / 'train-1.json').exists()
 
 
-def test_the_watchdog_and_status_flag_an_alive_pod_that_is_not_theirs(lab, capsys):
+def test_the_watchdog_and_status_flag_an_alive_pod_that_is_not_theirs(lab, monkeypatch, capsys):
     make_record(lab, hours=1, dollars=50)
     lab['cloud'].add_pod('pod1', 'RUNNING')
-    lab['cloud'].add_pod('late1', 'RUNNING', name='train-0')
+    late = lab['cloud'].add_pod('late1', 'RUNNING', name='train-0')
     assert rp.main(['status', '--name', 'train-1']) == 0
     assert 'UNGUARDED POD late1 (train-0, RUNNING' in capsys.readouterr().out
+    after = {'n': 0}
+
+    def sleep(seconds):
+        # The owner removes late1 three polls after the watchdog removed its own pod.
+        if lab['cloud'].pods['pod1']['status'] == 'TERMINATED':
+            after['n'] += 1
+            if after['n'] == 3:
+                late['status'] = 'TERMINATED'
+        lab['clock'].sleep(seconds)
+    monkeypatch.setattr(rp, 'sleep', sleep)
     assert rp.main(['watchdog', '--name', 'train-1']) == 0
     out = capsys.readouterr().out
-    assert out.count('UNGUARDED POD late1') == 61 and 'remove --id late1' in out
-    assert lab['cloud'].pods['late1']['status'] == 'RUNNING'
+    # 61 polls up to the deadline, then 3 more while late1 is alive and nothing guards it.
+    assert out.count('UNGUARDED POD late1') == 64 and 'remove --id late1' in out
+    assert 'removed: pod pod1 is gone' in out and 'watchdog ends' in out.strip().splitlines()[-1]
+    assert lab['cloud'].requests('DELETE', '/v2/pods/late1') == []
 
 
 def test_a_create_answered_200_with_a_pod_goes_the_lost_answer_way(lab, capsys):
@@ -964,7 +985,7 @@ def test_the_watchdog_does_not_end_on_one_stale_gone_answer(lab, capsys):
     lab['cloud'].script['GET /v2/pods'] = [(200, {'pods': [], 'pagination': {'hasNextPage': False}})]
     assert rp.main(['watchdog', '--name', 'train-1']) == 0
     out = capsys.readouterr().out
-    assert 'the watchdog ends' not in out
+    assert 'gone on two polls in a row' not in out
     assert lab['cloud'].requests('DELETE', '/v2/pods/pod1') and 'removed: pod pod1 is gone' in out
 
 
@@ -1112,3 +1133,251 @@ def test_remove_by_id_passes_over_a_record_file_that_is_not_an_object(lab, capsy
     lab['cloud'].add_pod('pod3', 'RUNNING')
     assert rp.main(['remove', '--id', 'pod3']) == 0
     assert 'removed: pod pod3 is gone' in capsys.readouterr().out
+
+
+# Review round 2: one place for records, any alive pod after a lost create, a last look, answers, unreadable records
+
+
+def set_mtime(path, at):
+    os.utime(path, (at.timestamp(), at.timestamp()))
+
+
+def test_records_live_in_the_main_checkout_whatever_checkout_runs_the_tool():
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert rp.MAIN_CHECKOUT == (home / 'dev' / 'devobot').resolve()
+    assert rp.RECORDS == rp.MAIN_CHECKOUT / 'results' / 'rent' / 'pods'
+    assert rp.HERE == Path(rp.__file__).resolve()
+
+
+ALL_COMMANDS = [['balance'], ['prices'], ['list'], create_argv(), [*create_argv(), '--yes'],
+                ['wait', '--name', 'train-1'], ['status', '--name', 'train-1'], ['remove', '--name', 'train-1'],
+                ['remove', '--id', 'pod1'], ['watchdog', '--name', 'train-1'], ['deadman', '--name', 'train-1'],
+                ['forget', '--name', 'train-1']]
+
+
+@pytest.mark.parametrize('where', ['worktree', 'nested'])
+@pytest.mark.parametrize('argv', ALL_COMMANDS, ids=lambda a: ' '.join(a[:2]) + (' yes' if '--yes' in a else ''))
+def test_every_command_refuses_to_run_from_a_copy_outside_the_main_checkout(lab, monkeypatch, argv, where):
+    main = lab['tmp'] / 'main'
+    # A worktree elsewhere, or one nested inside the main checkout: neither is the main checkout's own file.
+    copy = lab['tmp'] / 'wt' if where == 'worktree' else main / '.claude' / 'worktrees' / 'x'
+    monkeypatch.setattr(rp, 'MAIN_CHECKOUT', main, raising=False)
+    monkeypatch.setattr(rp, 'HERE', copy / 'tools' / 'rent_pod.py', raising=False)
+    make_record(lab, **SSH_AT)
+    lab['cloud'].add_pod('pod1', 'RUNNING')
+    message = failed(argv)
+    assert 'main checkout' in message and str(main / 'tools' / 'rent_pod.py') in message
+    assert lab['cloud'].calls == []
+
+
+def test_the_main_checkout_file_itself_runs(lab, monkeypatch, capsys):
+    main = lab['tmp'] / 'main'
+    monkeypatch.setattr(rp, 'MAIN_CHECKOUT', main)
+    monkeypatch.setattr(rp, 'HERE', main / 'tools' / 'rent_pod.py')
+    assert rp.main(['list']) == 0
+    assert 'no pods' in capsys.readouterr().out
+
+
+def test_after_a_lost_create_one_alive_pod_of_another_name_is_adopted(lab, capsys):
+    cloud = lab['cloud']
+
+    def lost(call):
+        cloud.add_pod('podX', 'PROVISIONING', name='TRAIN-1x')
+        raise TimeoutError('timed out')
+    cloud.script['POST /v2/pods'] = [lost]
+    assert rp.main([*create_argv(), '--yes']) == 0
+    rec = record(lab)
+    assert rec['pod_id'] == 'podX' and rec['state'] == 'adopted' and rec['listed_name'] == 'TRAIN-1x'
+    out = capsys.readouterr().out
+    assert 'adopted: pod podX' in out and 'listed as TRAIN-1x, not train-1' in out
+    assert len(cloud.requests('POST', '/v2/pods')) == 1 and cloud.requests('DELETE') == []
+
+
+def test_after_a_lost_create_two_alive_pods_of_any_names_are_all_removed(lab):
+    cloud = lab['cloud']
+
+    def lost(call):
+        cloud.add_pod('podA', 'PROVISIONING', name='train-1')
+        cloud.add_pod('podB', 'PROVISIONING', name='other')
+        raise TimeoutError('timed out')
+    cloud.script['POST /v2/pods'] = [lost]
+    message = failed([*create_argv(), '--yes'])
+    assert 'podA' in message and 'podB' in message and 'all were removed' in message
+    assert {p['status'] for p in cloud.pods.values()} == {'TERMINATED'}
+    assert record(lab)['state'] == 'duplicate-removed'
+
+
+def test_after_a_lost_create_with_no_alive_pod_the_record_stays_in_doubt(lab):
+    lab['cloud'].add_pod('old7', 'TERMINATED', name='other')
+    lab['cloud'].script['POST /v2/pods'] = [TimeoutError('timed out')]
+    message = failed([*create_argv(), '--yes'])
+    assert 'no pod is alive at the account' in message and 'nothing was created' in message
+    assert record(lab)['state'] == 'not-created'
+
+
+def test_forget_refuses_while_any_pod_is_alive_whatever_its_name(lab):
+    lost_create(lab)
+    lab['clock'].t += timedelta(minutes=11)
+    lab['cloud'].add_pod('late9', 'RUNNING', name='TRAIN-1x')
+    assert 'late9' in failed(['forget', '--name', 'train-1'])
+    assert (lab['records'] / 'train-1.json').exists()
+    lab['cloud'].pods['late9']['status'] = 'TERMINATED'
+    assert rp.main(['forget', '--name', 'train-1']) == 0
+
+
+def test_the_watchdog_stays_while_an_unguarded_pod_is_alive_and_does_not_remove_it(lab, monkeypatch, capsys):
+    make_record(lab, pod_id='ghost')
+    pod7 = lab['cloud'].add_pod('pod7', 'RUNNING', name='train-1')
+    polls = {'n': 0}
+
+    def sleep(seconds):
+        polls['n'] += 1
+        if polls['n'] == 6:
+            pod7['status'] = 'TERMINATED'
+        lab['clock'].sleep(seconds)
+    monkeypatch.setattr(rp, 'sleep', sleep)
+    assert rp.main(['watchdog', '--name', 'train-1']) == 0
+    out = capsys.readouterr().out
+    lines = out.strip().splitlines()
+    # One line per poll while pod7 was alive: poll 1, then polls 2 to 6 after ghost was gone twice.
+    assert out.count('UNGUARDED POD pod7') == 6 and out.count('the watchdog stays') == 5
+    assert 'no other pod is alive at the account; the watchdog ends' in lines[-1]
+    assert lab['cloud'].requests('DELETE') == []
+
+
+def test_the_watchdog_does_not_end_while_its_last_look_at_the_account_fails(lab, capsys):
+    make_record(lab, pod_id='ghost')
+    # Poll 1 reads the list twice, poll 2 reads it for the proof and then fails its last look, poll 3 fails too.
+    lab['cloud'].script['GET /v2/pods'] = [None, None, None, OSError('down'), OSError('down')]
+    assert rp.main(['watchdog', '--name', 'train-1']) == 0
+    out = capsys.readouterr().out
+    assert out.count('the watchdog stays while the account cannot be read') == 2
+    assert lab['clock'].sleeps == [60, 60, 60] and 'the watchdog ends' in out.strip().splitlines()[-1]
+
+
+def test_a_pod_another_record_holds_does_not_keep_the_watchdog_alive(lab, capsys):
+    make_record(lab, hours=1, dollars=50)
+    make_record(lab, name='run-b', pod_id='pod2')
+    lab['cloud'].add_pod('pod1', 'RUNNING')
+    lab['cloud'].add_pod('pod2', 'RUNNING', name='run-b')
+    assert rp.main(['watchdog', '--name', 'train-1']) == 0
+    out = capsys.readouterr().out
+    assert 'UNGUARDED' not in out and 'removed: pod pod1 is gone' in out
+    assert lab['cloud'].pods['pod2']['status'] == 'RUNNING'
+
+
+@pytest.mark.parametrize('pods, shown', [(['pod1'], 'pod1 (train-1, RUNNING'), ([], 'none')])
+def test_remove_by_id_of_an_id_the_provider_never_knew_prints_no_proof_and_fails(lab, capsys, pods, shown):
+    for pod_id in pods:
+        lab['cloud'].add_pod(pod_id, 'RUNNING')
+    message = failed(['remove', '--id', 'pod11'])
+    assert 'pod pod11 is unknown to the provider' in message and f'Alive pods at the account: {shown}' in message
+    assert 'removed: pod' not in capsys.readouterr().out
+    assert all(p['status'] == 'RUNNING' for p in lab['cloud'].pods.values())
+
+
+def test_remove_by_id_of_a_pod_seen_alive_that_then_vanishes_is_proven(lab, capsys):
+    lab['cloud'].add_pod('pod5', 'RUNNING')
+    lab['cloud'].script['DELETE /v2/pods/pod5'] = [(404, {'detail': 'pod not found'})]
+    lab['cloud'].delete_effect = 'vanish'
+    assert rp.main(['remove', '--id', 'pod5']) == 0
+    assert 'removed: pod pod5 is gone' in capsys.readouterr().out
+
+
+OFF_LIST = [301, 302, 404, 408, 409, 413, 418, 451]
+
+
+@pytest.mark.parametrize('status', OFF_LIST)
+def test_a_create_answer_outside_the_refusals_lets_the_list_decide_and_adopts(lab, status):
+    def answered(call):
+        lab['cloud'].default('POST /v2/pods', call)
+        return status, {'detail': 'something'}
+    lab['cloud'].script['POST /v2/pods'] = [answered]
+    assert rp.main([*create_argv(), '--yes']) == 0
+    rec = record(lab)
+    assert rec['state'] == 'adopted' and rec['pod_id'] == 'pod1'
+    assert len(lab['cloud'].requests('POST', '/v2/pods')) == 1
+
+
+@pytest.mark.parametrize('status', OFF_LIST)
+def test_a_create_answer_outside_the_refusals_with_no_pod_keeps_the_record_in_doubt(lab, status):
+    lab['cloud'].script['POST /v2/pods'] = [(status, {'detail': 'something'})]
+    message = failed([*create_argv(), '--yes'])
+    assert f'answered {status}' in message and 'forget' in message
+    assert record(lab)['state'] == 'not-created'
+    assert len(lab['cloud'].requests('GET', '/v2/pods')) == 1 + 3
+
+
+def overpriced_and_stuck(lab, capsys) -> str:
+    lab['cloud'].cost = 2.0
+    lab['cloud'].delete_effect = 'ignore'
+    message = failed([*create_argv(), '--yes'])
+    assert 'removed: pod' not in capsys.readouterr().out
+    lab['cloud'].delete_effect = 'terminate'
+    return message
+
+
+def test_an_unproven_removal_after_the_cost_check_names_the_command_to_run_now(lab, capsys):
+    message = overpriced_and_stuck(lab, capsys)
+    assert 'NOT proven gone' in message and 'run python tools/rent_pod.py remove --id pod1 now' in message
+    assert 'do not start the watchdog and wait as if the create had worked' in message
+    rec = record(lab)
+    assert rec['pod_id'] == 'pod1' and rec['state'] == 'cost-refused' and 'removed' not in rec
+    assert rp.main(['remove', '--name', 'train-1']) == 0
+    assert 'removed: pod pod1 is gone' in capsys.readouterr().out
+
+
+def test_a_watchdog_started_after_a_failed_cost_check_removes_the_pod_at_its_first_poll(lab, capsys):
+    overpriced_and_stuck(lab, capsys)
+    started = lab['clock'].t
+    assert rp.main(['watchdog', '--name', 'train-1']) == 0
+    out = capsys.readouterr().out
+    assert 'the cost check after create failed: removing pod pod1' in out and 'removed: pod pod1 is gone' in out
+    assert [c['at'] for c in lab['cloud'].requests('DELETE') if c['at'] >= started][0] == started
+
+
+@pytest.mark.parametrize('text', ['{not json', '[1, 2]', '"x"', ''])
+def test_a_file_that_is_not_a_record_blocks_create_and_forget_frees_it_by_the_file_age(lab, capsys, text):
+    lab['records'].mkdir(parents=True)
+    path = lab['records'] / 'old-1.json'
+    path.write_text(text)
+    set_mtime(path, START - timedelta(minutes=5))
+    message = failed([*create_argv(), '--yes'])
+    assert 'old-1.json (not readable as a record)' in message and 'forget' in message
+    no_create(lab)
+    message = failed(['forget', '--name', 'old-1'])
+    assert '5 min old' in message and 'unexpected' not in message
+    set_mtime(path, START - timedelta(minutes=11))
+    lab['cloud'].add_pod('late1', 'RUNNING', name='other')
+    assert 'late1' in failed(['forget', '--name', 'old-1'])
+    lab['cloud'].pods['late1']['status'] = 'TERMINATED'
+    assert rp.main(['forget', '--name', 'old-1']) == 0
+    assert 'not readable as a record' in capsys.readouterr().out
+    assert not path.exists() and len(list(lab['records'].glob('old-1.*.forgotten'))) == 1
+    assert rp.main([*create_argv(), '--yes']) == 0
+
+
+@pytest.mark.parametrize('created', [None, 'not a time', '2026-11-16T07:00:00', 7])
+def test_forget_takes_the_file_age_when_the_record_cannot_say(lab, created):
+    rec = make_record(lab, name='old-1', pod_id=None, state='creating')
+    if created is None:
+        del rec['created']
+    else:
+        rec['created'] = created
+    path = lab['records'] / 'old-1.json'
+    path.write_text(json.dumps(rec))
+    set_mtime(path, START - timedelta(minutes=5))
+    assert '5 min old' in failed(['forget', '--name', 'old-1'])
+    set_mtime(path, START - timedelta(minutes=11))
+    assert rp.main(['forget', '--name', 'old-1']) == 0
+
+
+@pytest.mark.parametrize('argv', [['status', '--name', 'train-1'], ['remove', '--name', 'train-1'],
+                                  ['watchdog', '--name', 'train-1'], ['wait', '--name', 'train-1'],
+                                  ['deadman', '--name', 'train-1']])
+def test_a_record_that_is_not_json_gives_a_plain_refusal(lab, argv):
+    lab['records'].mkdir(parents=True)
+    (lab['records'] / 'train-1.json').write_text('{not json')
+    message = failed(argv)
+    assert 'unexpected' not in message and 'not readable as a record' in message
+    assert lab['cloud'].calls == []

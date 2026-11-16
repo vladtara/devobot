@@ -16,8 +16,9 @@ The API key is the value of the `key=` line of ~/.config/devobot/gpu_key, read f
 never printed. create refuses a name with a record, a record in doubt (a create whose outcome is not known), any
 pod of the account not TERMINATED, an account that spends already, a GPU without an on-demand price now, a cost at
 H hours above D, D above the balance minus 5 dollars, and H above 12 or D above 60 (ceilings in the code, no flag
-passes them). Without --yes it only prints the plan. Each pod has a record in results/rent/pods/NAME.json; remove
-prints `removed: pod ID is gone` only after the proof.
+passes them). Without --yes it only prints the plan. Each pod has a record in results/rent/pods/NAME.json of the
+main checkout ~/dev/devobot, and every command refuses to run from any other copy of this file; remove prints
+`removed: pod ID is gone` only after the proof.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import http.client
 import json
 import math
 import os
+import pwd
 import re
 import shlex
 import socket
@@ -40,9 +42,13 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve()
+# Records, the doubt block and the create lock guard only when every run shares them. A fixed path rather than the
+# git common directory, which joins the worktrees of one clone but would give a second clone its own records and
+# lock. The home comes from the password database, so a changed HOME does not move it and no login is written here.
+MAIN_CHECKOUT = (Path(pwd.getpwuid(os.getuid()).pw_dir) / 'dev' / 'devobot').resolve()
 KEY_FILE = Path.home() / '.config' / 'devobot' / 'gpu_key'
-RECORDS = ROOT / 'results' / 'rent' / 'pods'
+RECORDS = MAIN_CHECKOUT / 'results' / 'rent' / 'pods'
 REST = 'https://api.runpod.io'
 GRAPHQL = 'https://api.runpod.io/graphql'
 USER_AGENT = 'pod-client/1.0'
@@ -61,6 +67,8 @@ MAX_WAIT_MINUTES = 60
 PROOF_SECONDS = 120
 PROOF_POLL_SECONDS = 10
 LOST_CREATE_LISTINGS = 3
+# Answers to the create that prove nothing was created; any other answer may hide a pod, so the list decides.
+CREATE_REFUSALS = (400, 401, 402, 403, 422, 429)
 # States of a record with no pod id whose create may still land; each blocks every create until forget.
 DOUBTFUL = ('creating', 'unknown', 'not-created', 'queued', 'duplicate')
 FORGET_AFTER_MINUTES = 10
@@ -85,6 +93,10 @@ class ApiError(Exception):
 
 class NoAnswer(ApiError):
     """No HTTP answer came back, so a request that changes something may or may not have taken effect."""
+
+
+class UnknownPod(ApiError):
+    """remove --id named an id the provider never showed alive and never accepted a DELETE for: perhaps a typo."""
 
 
 def now() -> datetime:
@@ -280,13 +292,23 @@ def save(record: dict) -> None:
     os.replace(tmp, path)
 
 
+def read_record(path: Path) -> dict | None:
+    """The record in the file, or None when the file is not JSON or not a JSON object."""
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
 def load(name: str, live: bool = True) -> dict:
     path = record_path(name)
     if not path.is_file():
         raise SystemExit(f'no record {path}')
-    record = json.loads(path.read_text())
-    if not isinstance(record, dict):
-        raise SystemExit(f'{path} is not a record')
+    record = read_record(path)
+    if record is None:
+        raise SystemExit(f'{path} is not readable as a record (not JSON, or not a JSON object); run list, remove '
+                         f'any alive pod with remove --id, then python tools/rent_pod.py forget --name {name}')
     if live and not record.get('pod_id'):
         raise SystemExit(f'{path} holds no pod id (state {record.get("state")}); run list and use remove --id')
     return record
@@ -295,23 +317,12 @@ def load(name: str, live: bool = True) -> dict:
 def latest(record: dict) -> dict:
     """The record as it is on disk now: a long-running command must not save its own old copy over what remove,
     wait or another command wrote since."""
-    try:
-        on_disk = json.loads(record_path(record['name']).read_text())
-    except (OSError, ValueError):
-        return record
-    return on_disk if isinstance(on_disk, dict) else record
+    return read_record(record_path(record['name'])) or record
 
 
 def all_records() -> list[tuple[Path, dict | None]]:
     """Every record file, with None for one that cannot be read as a record."""
-    found = []
-    for path in sorted(RECORDS.glob('*.json')) if RECORDS.is_dir() else []:
-        try:
-            rec = json.loads(path.read_text())
-        except (OSError, ValueError):
-            rec = None
-        found.append((path, rec if isinstance(rec, dict) else None))
-    return found
+    return [(path, read_record(path)) for path in (sorted(RECORDS.glob('*.json')) if RECORDS.is_dir() else [])]
 
 
 def say(text: str) -> None:
@@ -348,39 +359,46 @@ def spend(record: dict, at: datetime, live_cost=None) -> float:
     return hours * (max(rates) + storage)
 
 
-def gone_now(pod_id: str) -> tuple[bool, bool, str]:
+def gone_now(pod_id: str) -> tuple[bool, bool, bool, str]:
     """Both checks of the proof: the pod answers 404 or TERMINATED (by id), and the list no longer has it alive.
-    Gives (proven, gone by id, what was seen)."""
+    Gives (proven, gone by id, seen alive by either check, what was seen)."""
     status, pod = get_pod(pod_id)
     by_id = status == 404 or (status == 200 and pod.get('status') == 'TERMINATED')
     seen = f'GET answered {status}' + (f' status {pod.get("status")}' if status == 200 else '')
     listed = [p for p in list_pods() if p.get('id') == pod_id and alive(p)]
     seen += f', list shows it {listed[0].get("status")}' if listed else ', list does not show it alive'
-    return by_id and not listed, by_id, seen
+    return by_id and not listed, by_id, bool(listed) or (status == 200 and not by_id), seen
 
 
-def remove_pod(pod_id: str) -> None:
+def remove_pod(pod_id: str, known: bool = True) -> None:
     """DELETE, then the proof, repeated for up to PROOF_SECONDS; the DELETE goes again while the pod is still seen
-    alive, since a lost or refused DELETE leaves it billing."""
+    alive, since a lost or refused DELETE leaves it billing. With known False (an id no record holds), an id that
+    no check ever showed alive and no DELETE was accepted for is reported as unknown, not as removed."""
     start = now()
-    rounds, delete = [], True
+    rounds, delete, accepted, seen_alive = [], True, False, False
     while True:
-        seen = []
+        seen, proven = [], False
         if delete:
             try:
                 status, payload = rest('DELETE', f'/v2/pods/{check_id(pod_id)}')
+                accepted = accepted or status in (200, 202, 204)
                 seen.append(f'DELETE answered {status}' + ('' if status in (200, 202, 204, 404)
                                                            else f' ({problem(payload)})'))
             except NoAnswer as exc:
                 seen.append(str(exc))
         try:
-            proven, by_id, what = gone_now(pod_id)
+            proven, by_id, was_alive, what = gone_now(pod_id)
             seen.append(what)
-            if proven:
-                return
+            seen_alive = seen_alive or was_alive
             delete = not by_id
         except ApiError as exc:
             seen.append(str(exc))
+        if proven:
+            if known or accepted or seen_alive:
+                return
+            raise UnknownPod(f'pod {pod_id} is unknown to the provider: no DELETE was accepted and neither GET nor '
+                             f'the list showed it alive ({"; ".join(seen)}). It may be a wrong id; nothing is '
+                             f'proven removed')
         rounds.append('; '.join(seen))
         if (now() - start).total_seconds() >= PROOF_SECONDS:
             raise ApiError(f'pod {pod_id} is NOT proven gone after {PROOF_SECONDS} s; it may still bill. Last seen: '
@@ -388,8 +406,8 @@ def remove_pod(pod_id: str) -> None:
         sleep(PROOF_POLL_SECONDS)
 
 
-def removed(pod_id: str, record: dict | None) -> None:
-    remove_pod(pod_id)
+def removed(pod_id: str, record: dict | None, known: bool = True) -> None:
+    remove_pod(pod_id, known)
     at = now()
     if record is not None:
         record = latest(record)
@@ -564,14 +582,13 @@ def plan_and_create(args: argparse.Namespace) -> int:
         raise SystemExit(f'POST /v2/pods answered 202: the provider queued the request although no queue was '
                          f'asked; a pod named {args.name} may still appear. Run list every minute and remove it '
                          f'with remove --id. {blocks(record)}')
-    # Any other 2xx, like a 5xx, may have created a pod: the list decides.
-    if status >= 500 or 200 <= status < 300 and status != 201 or (
-            status == 201 and not (isinstance(pod.get('id'), str) and POD_ID.fullmatch(pod['id']))):
-        return after_lost_create(record, f'POST /v2/pods answered {status}: {problem(payload)}')
-    if status != 201:
+    if status in CREATE_REFUSALS:
         path.unlink()
         raise SystemExit(f'the provider refused the create with {status}: {problem(payload)}; nothing was created '
                          f'and nothing is retried')
+    # Any other answer (a 3xx, a 404, 408 or 409, a 2xx other than 201, a 5xx) may hide a pod: the list decides.
+    if status != 201 or not (isinstance(pod.get('id'), str) and POD_ID.fullmatch(pod['id'])):
+        return after_lost_create(record, f'POST /v2/pods answered {status}: {problem(payload)}')
     record.update(pod_id=pod['id'], cost=number(pod.get('cost')), state='created')
     save(record)
     print(f'created: pod {pod["id"]}, record {path}', flush=True)
@@ -579,33 +596,35 @@ def plan_and_create(args: argparse.Namespace) -> int:
 
 
 def after_lost_create(record: dict, why: str) -> int:
-    """The POST may have created a pod although no answer said so. It is never sent again: the list decides."""
-    print(f'{why}; looking for a pod named {record["name"]} instead of sending the create again', flush=True)
-    mine, errors, listed = [], [], False
+    """The POST may have created a pod although no answer said so. It is never sent again: the list decides. No pod
+    was alive a moment before, so every alive pod counts, whatever name the provider lists it under."""
+    name = record['name']
+    print(f'{why}; looking for any alive pod of the account (none was alive before the request) instead of sending '
+          f'the create again', flush=True)
+    found, errors, listed = [], [], False
     for i in range(LOST_CREATE_LISTINGS):
         if i:
             sleep(PROOF_POLL_SECONDS)
         try:
-            mine = [p for p in list_pods() if p.get('name') == record['name'] and alive(p)]
+            found = [p for p in list_pods() if alive(p)]
             listed = True
         except ApiError as exc:
             errors.append(str(exc))
             continue
-        if mine:
+        if found:
             break
     if not listed:
         record['state'] = 'unknown'
         save(record)
         raise SystemExit(f'{why}; the pod list could not be read either ({errors[-1]}). Whether a pod was created is '
-                         f'unknown: run list now and remove any pod named {record["name"]} with remove --id. '
-                         f'{blocks(record)}')
-    if not mine:
+                         f'unknown: run list now and remove any alive pod with remove --id. {blocks(record)}')
+    if not found:
         record['state'] = 'not-created'
         save(record)
-        raise SystemExit(f'{why}; no pod named {record["name"]} is listed, so nothing was created. The request may '
-                         f'still land late, so run list again in a few minutes. {blocks(record)}')
-    if len(mine) > 1:
-        ids = [str(p.get('id')) for p in mine]
+        raise SystemExit(f'{why}; no pod is alive at the account, so nothing was created. The request may still land '
+                         f'late, so run list again in a few minutes. {blocks(record)}')
+    if len(found) > 1:
+        ids = [str(p.get('id')) for p in found]
         record['state'] = 'duplicate'
         save(record)
         left = []
@@ -616,30 +635,48 @@ def after_lost_create(record: dict, why: str) -> int:
             except (ApiError, SystemExit) as exc:
                 left.append(f'{pod_id} ({exc})')
         if left:
-            raise SystemExit(f'{len(ids)} pods named {record["name"]} appeared ({", ".join(ids)}); NOT proven gone: '
-                             f'{"; ".join(left)}. Run remove --id for each. {blocks(record)}')
+            raise SystemExit(f'{len(ids)} pods appeared after one create of {name} ({", ".join(ids)}); NOT proven '
+                             f'gone: {"; ".join(left)}. Run remove --id for each. {blocks(record)}')
         record['state'] = 'duplicate-removed'
         save(record)
-        raise SystemExit(f'{len(ids)} pods named {record["name"]} appeared ({", ".join(ids)}); all were removed')
-    pod = mine[0]
+        raise SystemExit(f'{len(ids)} pods appeared after one create of {name} ({", ".join(ids)}); all were removed')
+    pod = found[0]
     record.update(pod_id=check_id(pod.get('id')), cost=number(pod.get('cost')), state='adopted')
+    note = ''
+    if pod.get('name') != name:
+        record['listed_name'] = pod.get('name')
+        note = f', listed as {pod.get("name")}, not {name}'
     save(record)
-    print(f'adopted: pod {pod["id"]} ({pod.get("status")}) into {record_path(record["name"])}', flush=True)
+    print(f'adopted: pod {pod["id"]} ({pod.get("status")}{note}) into {record_path(name)}', flush=True)
     return started(record)
 
 
 def blocks(record: dict) -> str:
     return (f'The record stays and blocks every create; after {FORGET_AFTER_MINUTES} min, when list shows no pod '
-            f'named {record["name"]} alive, run python tools/rent_pod.py forget --name {record["name"]}.')
+            f'alive, run python tools/rent_pod.py forget --name {record["name"]}.')
 
 
 def started(record: dict) -> int:
     """The cost check after a create: a pod billing more than 5 percent above the listed price is removed."""
     cost, price = number(record.get('cost')), record['price']
     if cost is None or cost > price * (1 + COST_TOLERANCE):
+        pod_id, name = record['pod_id'], record['name']
         print(f'the pod costs {cost} dollars per hour against the listed {price}: removing it', flush=True)
-        removed(record['pod_id'], record)
-        raise SystemExit(f'pod {record["pod_id"]} removed: its cost {cost} per hour is more than '
+        # Written before the removal, so a watchdog started after a failed removal removes the pod at once.
+        record = latest(record)
+        record['state'] = 'cost-refused'
+        save(record)
+        try:
+            removed(pod_id, record)
+        except (ApiError, SystemExit) as exc:
+            text = exc.code if isinstance(exc, SystemExit) else exc
+            raise SystemExit(f'{text}. Pod {pod_id} costs {cost} dollars per hour against the listed {price} and may '
+                             f'still bill: run python tools/rent_pod.py remove --id {pod_id} now, and again until it '
+                             f'prints "removed: pod {pod_id} is gone"; do not start the watchdog and wait as if the '
+                             f'create had worked. The record keeps pod {pod_id} (state cost-refused), so remove '
+                             f'--name {name} works too, and a watchdog started for it removes the pod at its first '
+                             f'poll.') from None
+        raise SystemExit(f'pod {pod_id} removed: its cost {cost} per hour is more than '
                          f'{COST_TOLERANCE:.0%} above the listed price {price}')
     name = record['name']
     print(f'cost {cost:.2f} dollars per hour, deadline {record["deadline"]}\n'
@@ -747,10 +784,13 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def unguarded(pod_id: str) -> list[str]:
-    """Pods alive at the account besides this record's: no watchdog, deadline or deadman covers them."""
+    """Pods alive at the account that neither this record nor another record not yet removed holds: no watchdog,
+    deadline or deadman covers them."""
+    held = {pod_id} | {rec['pod_id'] for _, rec in all_records()
+                       if rec is not None and rec.get('pod_id') and not rec.get('removed')}
     return [f'UNGUARDED POD {p.get("id")} ({p.get("name")}, {p.get("status")}, {money(p.get("cost"))}/h): nothing '
             f'here watches it; remove it with python tools/rent_pod.py remove --id {p.get("id")}'
-            for p in list_pods() if p.get('id') != pod_id and alive(p)]
+            for p in list_pods() if p.get('id') not in held and alive(p)]
 
 
 def heartbeat_path(name: str) -> Path:
@@ -778,7 +818,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
         for _, candidate in all_records():
             if candidate is not None and candidate.get('pod_id') == pod_id:
                 record = candidate
-    removed(check_id(pod_id), record)
+    try:
+        removed(check_id(pod_id), record, known=record is not None)
+    except UnknownPod as exc:
+        try:
+            shown = ', '.join(f'{p.get("id")} ({p.get("name")}, {p.get("status")})'
+                              for p in list_pods() if alive(p)) or 'none'
+        except ApiError as err:
+            shown = f'not read ({err}); run list'
+        raise SystemExit(f'{exc}. Alive pods at the account: {shown}') from None
     return 0
 
 
@@ -788,51 +836,66 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
     record = load(args.name, live=True)
     pod_id = check_id(record['pod_id'])
     deadline, dollars = limits(record)
-    gone_polls = 0
+    cost_refused = record.get('state') == 'cost-refused'
+    gone_polls, own_gone = 0, False
     # The loop catches SystemExit too: read_key raises it, and a key file unreadable for a while must not end the
     # guard. Ctrl-C still ends it.
     while True:
         at, live, state, gone = now(), None, None, False
-        try:
-            status, pod = get_pod(pod_id)
-            if status == 404 or (status == 200 and pod.get('status') == 'TERMINATED'):
-                gone, _, seen = gone_now(pod_id)
-                state = 'gone by both checks' if gone else f'not proven gone ({seen})'
-            elif status == 200:
-                state, live = str(pod.get('status')), pod.get('cost')
-            else:
-                state = f'poll failed: GET answered {status}: {problem(pod)}'
-        except (Exception, SystemExit) as exc:  # noqa: BLE001 - the loop must outlive any one bad poll
-            state = f'poll failed: {failure(exc)}'
+        if not own_gone:
+            try:
+                status, pod = get_pod(pod_id)
+                if status == 404 or (status == 200 and pod.get('status') == 'TERMINATED'):
+                    gone, _, _, seen = gone_now(pod_id)
+                    state = 'gone by both checks' if gone else f'not proven gone ({seen})'
+                elif status == 200:
+                    state, live = str(pod.get('status')), pod.get('cost')
+                else:
+                    state = f'poll failed: GET answered {status}: {problem(pod)}'
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 - the loop must outlive any one bad poll
+                state = f'poll failed: {failure(exc)}'
+            # Twice in a row, so one stale answer right after create cannot end the guard of a running pod.
+            gone_polls = gone_polls + 1 if gone else 0
+            if gone_polls >= 2:
+                own_gone = True
+                say(f'{clock(at)} pod {pod_id} is gone on two polls in a row')
+                current = latest(record)
+                if not current.get('removed'):
+                    current['gone_seen'] = iso(at)
+                    try:
+                        save(current)
+                    except OSError:
+                        pass
         beat(args.name, at, args.poll_seconds)
-        # Twice in a row, so one stale answer right after create cannot end the guard of a running pod.
-        gone_polls = gone_polls + 1 if gone else 0
-        if gone_polls >= 2:
-            say(f'{clock(at)} pod {pod_id} is gone on two polls in a row; the watchdog ends')
-            current = latest(record)
-            if not current.get('removed'):
-                current['gone_seen'] = iso(at)
-                try:
-                    save(current)
-                except OSError:
-                    pass
-            return 0
         try:
-            others = unguarded(pod_id)
+            others, looked = unguarded(pod_id), True
         except (Exception, SystemExit) as exc:  # noqa: BLE001
-            others = [f'other pods not checked: {failure(exc)}']
+            others, looked = [f'other pods not checked: {failure(exc)}'], False
+        if own_gone:
+            # A last look before the guard ends: a pod no record holds may be a create that landed under another
+            # name or id, and nothing else on this machine watches it.
+            if looked and not others:
+                say(f'{clock(at)} no other pod is alive at the account; the watchdog ends')
+                return 0
+            why = 'another pod is alive that no record guards' if looked else 'the account cannot be read'
+            say(f'{clock(at)} pod {pod_id} is gone; the watchdog stays while {why}')
+            for line in others:
+                say(f'{clock(at)} {line}')
+            sleep(args.poll_seconds)
+            continue
         estimate = spend(record, at, live)
         left = (deadline - at).total_seconds() / 60
         say(f'{clock(at)} {state}, {left:.0f} min left, spend {estimate:.2f} of {dollars:.2f} dollars')
         for line in others:
             say(f'{clock(at)} {line}')
-        reason = 'the deadline passed' if at >= deadline else 'the spend ceiling passed' if estimate > dollars \
-            else None
+        reason = 'the cost check after create failed' if cost_refused else 'the deadline passed' \
+            if at >= deadline else 'the spend ceiling passed' if estimate > dollars else None
         if reason:
             say(f'{clock(at)} {reason}: removing pod {pod_id}')
             try:
                 removed(pod_id, record)
-                return 0
+                own_gone = True
+                continue
             except (Exception, SystemExit) as exc:  # noqa: BLE001
                 say(f'{clock(now())} REMOVAL NOT PROVEN: {failure(exc)}; trying again at the next poll')
         sleep(args.poll_seconds)
@@ -892,23 +955,40 @@ def cmd_deadman(args: argparse.Namespace) -> int:
     return 0
 
 
+def created_at(record: dict | None) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(record['created'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return at if at.tzinfo else None
+
+
 def cmd_forget(args: argparse.Namespace) -> int:
-    """Frees a record in doubt, so create works again; only when its create cannot plausibly land any more."""
-    record = load(args.name, live=False)
-    if record.get('pod_id'):
+    """Frees a record in doubt, or a file that cannot be read as a record, so create works again; only when a late
+    create cannot plausibly land any more and no pod is alive at the account."""
+    path = record_path(args.name)
+    if not path.is_file():
+        raise SystemExit(f'no record {path}')
+    record = read_record(path)
+    if record is not None and record.get('pod_id'):
         raise SystemExit(f'record {args.name} holds pod {record["pod_id"]}; use remove')
-    age = (now() - datetime.fromisoformat(record['created'])).total_seconds() / 60
+    created, since = created_at(record), 'its created time'
+    if created is None:
+        # A file edited since is younger by this measure, which errs on the side of waiting.
+        created, since = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc), "the file's modification time"
+    age = (now() - created).total_seconds() / 60
     if age < FORGET_AFTER_MINUTES:
-        raise SystemExit(f'record {args.name} is {age:.0f} min old; a late create may still land, so forget it '
-                         f'after {FORGET_AFTER_MINUTES} min')
-    mine = [p for p in list_pods() if p.get('name') == record['name'] and alive(p)]
-    if mine:
-        shown = ', '.join(f'{p.get("id")} ({p.get("status")})' for p in mine)
-        raise SystemExit(f'pods named {args.name} are alive: {shown}; remove them with remove --id first')
+        raise SystemExit(f'record {args.name} is {age:.0f} min old (from {since}); a late create may still land, so '
+                         f'forget it after {FORGET_AFTER_MINUTES} min')
+    others = [p for p in list_pods() if alive(p)]
+    if others:
+        shown = ', '.join(f'{p.get("id")} ({p.get("name")}, {p.get("status")})' for p in others)
+        raise SystemExit(f'pods are alive at the account: {shown}; a create in doubt may have landed under any name, '
+                         f'so remove them with remove --id first')
     kept = RECORDS / f'{args.name}.{int(now().timestamp())}.forgotten'
-    os.replace(record_path(args.name), kept)
-    print(f'forgotten: record {args.name} (state {record.get("state")}) moved to {kept}; no pod of that name is '
-          f'alive')
+    os.replace(path, kept)
+    what = 'not readable as a record' if record is None else f'state {record.get("state")}'
+    print(f'forgotten: record {args.name} ({what}) moved to {kept}; no pod is alive at the account')
     return 0
 
 
@@ -954,14 +1034,24 @@ def parser() -> argparse.ArgumentParser:
     m.add_argument('--name', required=True)
     m.add_argument('--identity', default=DEFAULT_IDENTITY, help='private key path for the printed ssh command')
     m.set_defaults(fn=cmd_deadman)
-    f = sub.add_parser('forget', allow_abbrev=False, help='free a record in doubt once no pod of its name is alive')
+    f = sub.add_parser('forget', allow_abbrev=False, help='free a record in doubt once no pod is alive')
     f.add_argument('--name', required=True)
     f.set_defaults(fn=cmd_forget)
     return ap
 
 
+def check_checkout() -> None:
+    """Only the main checkout's own file runs: a copy in a worktree, even one nested inside the main checkout, or in
+    another clone would look for records and the lock in the right place yet run code that may differ."""
+    main_file = MAIN_CHECKOUT / 'tools' / 'rent_pod.py'
+    if HERE != main_file:
+        raise SystemExit(f'refused: this is {HERE}; run {main_file}, the file of the main checkout, so that the '
+                         f'records, the doubt block and the create lock in {RECORDS} are the same for every run')
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    check_checkout()
     try:
         return args.fn(args)
     except ApiError as exc:
