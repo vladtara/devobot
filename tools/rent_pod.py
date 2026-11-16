@@ -75,7 +75,8 @@ FORGET_AFTER_MINUTES = 10
 CREATE_LOCK = '.create.lock'
 DEADMAN_LOG = '/workspace/deadman.log'
 # The options tools/rent_gpu.py uses, so the deadman's ssh behaves like the other ssh calls.
-SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', '-o', 'StrictHostKeyChecking=accept-new')
+SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o',
+               'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 POD_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 # The owner's file writes the line as `key=...`; `key: ...` is accepted too.

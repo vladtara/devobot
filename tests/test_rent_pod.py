@@ -800,6 +800,13 @@ def deadman_command(lab, capsys, *extra) -> tuple[str, list[str], str]:
     return out, shlex.split(command), command
 
 
+def test_the_deadman_ssh_has_the_options_of_the_gpu_tool_with_its_connect_and_alive_limits():
+    import rent_gpu
+    assert rp.SSH_OPTIONS == rent_gpu.SSH_OPTIONS
+    for option in ('ConnectTimeout=20', 'ServerAliveInterval=15', 'ServerAliveCountMax=3'):
+        assert option in rp.SSH_OPTIONS
+
+
 def test_deadman_prints_the_whole_ssh_command_so_nothing_runs_on_this_machine(lab, capsys):
     make_record(lab, hours=2, **SSH_AT)
     lab['clock'].t = START + timedelta(minutes=30)

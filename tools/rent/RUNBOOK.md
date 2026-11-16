@@ -52,12 +52,12 @@ The clock starts when the owner starts the machine. Times are estimates, not mea
 | 1 | `status` | One `nvidia-smi` row with the card name and its memory. | 1 min |
 | 2 | `push --bundle <folder>` | `push: 11 files match bundle.json`. | 1 min |
 | 3 | `setup` | `started setup`. The script runs detached. | under 1 min |
-| 4 | `tail --log setup` (repeat) | Wait for the last line to read `setup: ok`. On the way, in this order: the card, the free disk, the versions, `torch on the card: ... bf16 product 64`, the result of the tests, the download, one `sha256  name` row per model file. The software is checked before the download, so a broken image fails in the first minutes. | 10 to 20 min |
+| 4 | `follow --label setup --every 60` | It ends when the setup process has ended. Setup prints no `rent:` lines, so `follow` ends with exit 3 and prints the last 30 log lines: the last one must read `setup: ok`, and the line after them says `follow: setup passed` or `follow: setup did not pass`. In those lines, in this order: the card, the free disk, the versions, `torch on the card: ... bf16 product 64`, the result of the tests, the download, one `sha256  name` row per model file. The software is checked before the download, so a broken image fails in the first minutes. | 10 to 20 min |
 | 5 | `probe --label probe1 --train-minutes 18 --time-limit-minutes 40` | `started probe1`. | under 1 min |
-| 6 | `tail --log probe1` (repeat) | The lines below, in order. | 25 to 35 min |
+| 6 | `follow --label probe1` | The lines below, in order, each once with its UTC time in front. Exit 0 means the run ended with `verdict PASS`. | 25 to 35 min |
 | 7 | `pull --label probe1 --out results/rent/probe1` | The check line (`0 problems`), the verdict, the measure rows, the projection, the overfit rule. | 1 to 3 min |
 
-What step 6 prints, and the rule for each line:
+What step 6 prints, and the rule for each line (`tail --log probe1` shows the same log at any time):
 
 - `rent: load seconds=...`: the served weights loaded and dequantized on the card.
 - `rent: targets modules=... trainable=...`: the picked modules match `config.json` and the adapter is attached.
@@ -102,14 +102,28 @@ no stage starts after minute 40 of the run. Together they leave time for the exp
 
    The recipe values are the defaults: learning rate 1e-4 with cosine decay, warm-up 0.04, accumulation 8,
    2 epochs, at most 15 million token passes, rank 16 and alpha 16, a checkpoint every 200 steps (`--save-every`).
-4. Follow it with `status` (is `train1` running) and `tail --log train1` (one `step n/N loss=...` line per step).
-   A dropped connection does not stop the run; connect again and run `status`.
-5. When `status` shows `train1 ended`, read the end of the log: `train stop=plan` (or `stop=hook` if the time
-   guard stopped it), `export ... ok`, `compare problems=0 ok`, five canary rows, `heldout base=... adapter=...`
-   and the verdict.
+4. Follow it to its end with one command, its output kept in a file that can be read while it runs:
+
+   ```
+   mkdir -p results/rent
+   .venv/bin/python tools/rent_gpu.py follow --label train1 --max-minutes <L + 30> > results/rent/train1.follow 2>&1
+   echo "follow exit $?"
+   ```
+
+   Every 120 seconds (`--every`) one poll prints whether the run lives with its last `step n/N loss=...` line, and
+   every `rent:` line of the log once, with the UTC time in front. A poll that fails or times out prints
+   `follow: poll failed (...)` and the next poll comes as planned; a dropped connection does not stop the run. It
+   ends with exit 0 when the run has ended with `rent: verdict PASS`, exit 3 when it has ended without one (it then
+   prints the last 30 log lines), and exit 4 at `--max-minutes` (default 600), when the run may still be alive: run
+   `status`, then `follow` again. A second `follow` prints all `rent:` lines from the start again.
+5. When it ends, read the end of the log: `train stop=plan` (or `stop=hook` if the time guard stopped it),
+   `export ... ok`, `compare problems=0 ok`, five canary rows, `heldout base=... adapter=...` and the verdict.
 6. `pull --label train1 --out results/rent/train1`. The check must print `0 problems`. Gate G3, item 3, needs the
    held-out loss with the adapter at least 5 percent below the base. That gate and the serving canary run on Kaggle;
-   they are not covered here.
+   they are not covered here. A failed pull prints `retry: <command>`: run that line. When the transfer fails, a
+   folder this pull made that holds nothing is removed; a folder that holds part of the run is kept, and the retry
+   line then ends in `--resume`, which continues into it. Without `--resume`, `pull` takes only a new or empty
+   folder.
 
 ### The held-out curve and the best step (`--eval-every`)
 
@@ -156,6 +170,23 @@ keeps 13 checkpoints, about 0.9 GB.
 `rent.json` holds `eval_every`, `eval_windows`, `heldout_base`, `heldout_curve` (one row per evaluation, with its
 checkpoint, or `error` when it failed), `heldout_best` and `folders` (which folder holds which step).
 
+## Time limits and exit codes
+
+Every remote call has a time limit, so no command can sit in ssh for long. The short calls (`status`, `tail`, a
+`follow` poll, the start lines of `setup`, `probe` and `train`, the checks of `push` and `pull`, `wipe`) stop after
+90 seconds, each `rsync` after 1,800. `--ssh-timeout SECONDS` and `--transfer-timeout SECONDS` change them. A call
+past its limit is stopped together with its children (SIGTERM, so rsync keeps the file in flight for `--resume`,
+then SIGKILL after 5 seconds), the tool prints one line `<kind>: no answer within <N> s` and ends with exit 124.
+Every command ends with a nonzero code when its remote call or its transfer failed, so check `$?` even when the
+output goes to a file.
+
+A start line past its limit is different: the remote process may have started anyway. The same holds when ssh
+itself ends with exit 255, which it does on a lost connection, often before the limit. In both cases the tool says
+the state is unknown and ends with 124 or 255. Run `status` before starting anything again. If `status` lists the
+label as `running`, `follow` it; if it lists it as `ended`, read its log with `tail --log <label>`; if the label is
+not listed, nothing started, and the same command may run again (the remote guard still refuses a label whose log
+exists). Only a refusal of the remote guard (a used label, no venv) prints `the remote command did not start`.
+
 ## When a step fails
 
 | Where | What it prints | What to do |
@@ -175,6 +206,11 @@ checkpoint, or `error` when it failed), `heldout_best` and `folders` (which fold
 | probe | `overfit ... FAIL` | Gate G3, item 2, does not hold. Do not start the full run. Pull, wipe, report. |
 | any | `skipped at minute ..., past the time limit` | The stages after it did not run. A new run needs a new label and the owner's yes. |
 | any | `<label> was used ...; choose a new label` | Each run needs a new label. Nothing was started. |
+| any | `<kind>: no answer within <N> s` (exit 124) | Run the command again. If it repeats, the connection is down: check it with `status`. |
+| setup, probe, train | `... The state is unknown` (exit 124 or 255) | Run `status` first, as above. Never start a second run without it. |
+| `push` | `push check: ssh ended with exit 255` or `push sums: ...` | The connection, not the files: check it with `status`, then push again. |
+| `pull` | `retry: ...` | Run the retry line. A kept folder is continued with `--resume`. |
+| `pull` | `rsync temporary files ...` or `Remove them before the folder is used: ...` | An rsync was killed and left its hidden `.name.XXXXXX` files. They are not part of the run; remove the named files before the folder is packed or used. |
 
 ## The last step, every time
 
