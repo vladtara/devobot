@@ -811,11 +811,11 @@ def test_deadman_prints_the_whole_ssh_command_so_nothing_runs_on_this_machine(la
     assert subprocess.run(['sh', '-n', '-c', command]).returncode == 0
     assert subprocess.run(['sh', '-n', '-c', line]).returncode == 0
     assert 'sleep' in line and '5400' in line and str(int((START + timedelta(hours=2)).timestamp())) in line
-    assert 'runpodctl pod delete "$id"' in line
+    assert 'runpodctl remove pod "$id" || runpodctl pod delete "$id"' in line
     assert 'curl' in line and '-X DELETE' in line and 'Bearer $RUNPOD_API_KEY' in line
     assert 'https://api.runpod.io/v2/pods/$id' in line and '/workspace/' in line
     assert line.startswith('nohup setsid sh -c ') and line.rstrip().endswith('/workspace/deadman.log')
-    assert 'not documented' in out and 'watchdog' in out and 'id from the environment' in out
+    assert 'not documented' in out and 'runpodctl remove pod' in out and 'watchdog' in out and 'id from the environment' in out
     assert lab['cloud'].calls == []
 
 
@@ -844,13 +844,13 @@ def run_script(script, tmp_path, pod_env, codes=(0, 0)):
 def test_the_deadman_armed_line_says_the_id_came_from_the_pod(lab, capsys, tmp_path):
     out = run_script(deadman_script(lab, capsys), tmp_path, {'RUNPOD_POD_ID': 'pod1'})
     assert 'deadman armed: pod pod1 (id from the environment) is removed in 0 s' in out
-    assert 'runpodctl pod delete pod1' in out
+    assert 'runpodctl remove pod pod1' in out and 'runpodctl pod delete' not in out
 
 
 def test_the_deadman_falls_back_to_curl_then_to_stop(lab, capsys, tmp_path):
     out = run_script(deadman_script(lab, capsys), tmp_path, {'RUNPOD_POD_ID': 'pod1', 'RUNPOD_API_KEY': 'k'}, (1, 22))
-    assert out.index('runpodctl pod delete pod1') < out.index('curl -fsS -X DELETE') < out.index(
-        'runpodctl pod stop pod1')
+    assert out.index('runpodctl remove pod pod1') < out.index('runpodctl pod delete pod1') < out.index(
+        'curl -fsS -X DELETE') < out.index('runpodctl stop pod pod1')
 
 
 def test_the_deadman_does_not_arm_on_another_pod(lab, capsys, tmp_path):

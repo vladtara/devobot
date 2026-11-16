@@ -935,8 +935,11 @@ def cmd_deadman(args: argparse.Namespace) -> int:
               f's=$(( {epoch} - $(date +%s) )); [ "$s" -le {seconds} ] || s={seconds}; [ "$s" -ge 0 ] || s=0; '
               f'echo "$(date -u +%FT%TZ) deadman armed: pod $id (id from the $from) is removed in $s s"; '
               f'sleep "$s"; echo "$(date -u +%FT%TZ) removing pod $id"; '
-              f'runpodctl pod delete "$id" || curl -fsS -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" '
-              f'"https://api.runpod.io/v2/pods/$id" || runpodctl pod stop "$id"')
+              # runpodctl 1.14.15 of the image knows only the first form (it removed its own pod on 2026-11-16);
+              # the documentation names the second.
+              f'runpodctl remove pod "$id" || runpodctl pod delete "$id" || '
+              f'curl -fsS -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" '
+              f'"https://api.runpod.io/v2/pods/$id" || runpodctl stop pod "$id"')
     line = (f'nohup setsid sh -c {shlex.quote(script)} < /dev/null >> {DEADMAN_LOG} 2>&1 & sleep 1; '
             f'tail -n 1 {DEADMAN_LOG}')
     host, port = address
@@ -948,10 +951,11 @@ def cmd_deadman(args: argparse.Namespace) -> int:
           f'the pod at {iso(deadline)} ({seconds} s from now), which works even when this machine is offline. It '
           f'prints the armed line from {DEADMAN_LOG}, which must read "deadman armed: pod {pod_id} (id from the '
           f'environment)". "id from the record" means the pod\'s environment has no RUNPOD_POD_ID, so the in-pod '
-          f'removal is less likely to work; "NOT armed" or no line means nothing is armed.\nWhether the pod\'s own '
-          f'RUNPOD_API_KEY may remove its own pod is not documented by the provider; the line tries runpodctl pod '
-          f'delete, then the same DELETE with curl, then runpodctl pod stop, and logs each step to {DEADMAN_LOG}. '
-          f'The watchdog on this machine stays the main guard.')
+          f'removal is less likely to work; "NOT armed" or no line means nothing is armed.\nThat a pod may remove '
+          f'itself is not documented by the provider; "runpodctl remove pod" did it on 2026-11-16 (runpodctl '
+          f'1.14.15). The line tries that, then runpodctl pod delete, then the same DELETE with curl, then '
+          f'runpodctl stop pod, and logs each step to {DEADMAN_LOG}. The watchdog on this machine stays the main '
+          f'guard.')
     return 0
 
 
