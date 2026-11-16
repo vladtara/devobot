@@ -3,6 +3,7 @@ import getpass
 import json
 import os
 import pwd
+import re
 import shlex
 import socket
 import subprocess
@@ -42,6 +43,11 @@ CHECKED_BODY = {
     'startSsh': True,
 }
 DIRECT = {'host': '195.26.233.3', 'port': 34446, 'username': 'root', 'command': 'ssh root@195.26.233.3 -p 34446'}
+PROXY = {'command': 'ssh 7xk2pod-64411f2a@ssh.runpod.io', 'host': 'ssh.runpod.io', 'port': 22,
+         'username': '7xk2pod-64411f2a'}
+# Taken before the fixture below replaces them, for the one test of the socket function on loopback.
+REAL_TCP_CHECK = rp.tcp_check
+REAL_CREATE_CONNECTION = socket.create_connection
 
 
 class Cloud:
@@ -55,6 +61,8 @@ class Cloud:
         self.pods = {}
         self.script = {}
         self.gpus = [H100, L40S, A40, SMALL]
+        self.data_centers = ['US-GA-2', 'EUR-IS-4', 'CA-MTL-3', 'EUR-IS-5']
+        self.stock = {'NVIDIA L40S': {'EUR-IS-5': (1.09, 'Low'), 'CA-MTL-3': (1.19, 'High')}}
         self.balance, self.spend_now = 150, 0
         self.cost = None
         self.delete_effect = 'terminate'
@@ -78,7 +86,9 @@ class Cloud:
         self.calls.append(call)
         route = f'{method} {path.split("?")[0]}'
         if url == rp.GRAPHQL:
-            route = 'graphql ' + ('myself' if 'myself' in payload['query'] else 'gpuTypes')
+            query = payload['query']
+            route = 'graphql ' + ('myself' if 'myself' in query else 'dataCenterPrices' if 'dataCenterId:' in query
+                                  else 'dataCenters' if 'dataCenters' in query else 'gpuTypes')
         queue = self.script.get(route)
         if queue:
             answer = queue.pop(0)
@@ -96,6 +106,18 @@ class Cloud:
                                              'spendLimit': 80}}}
         if route == 'graphql gpuTypes':
             return 200, {'data': {'gpuTypes': self.gpus}}
+        if route == 'graphql dataCenters':
+            return 200, {'data': {'dataCenters': [{'id': d} for d in self.data_centers]}}
+        if route == 'graphql dataCenterPrices':
+            query = call['body']['query']
+            gpu = re.search(r'gpuTypes\(input: \{id: "([^"]*)"\}\)', query).group(1)
+            fields = {}
+            for alias, dc in re.findall(r'(d[0-9]+): lowestPrice\(input: \{gpuCount: 1, secureCloud: true, '
+                                        r'dataCenterId: "([^"]*)"\}\)', query):
+                price, stock = self.stock.get(gpu, {}).get(dc, (None, None))
+                fields[alias] = {'uninterruptablePrice': price, 'stockStatus': stock}
+            known = gpu in {g['id'] for g in self.gpus}
+            return 200, {'data': {'gpuTypes': [{'id': gpu, **fields}] if known else []}}
         if route == 'GET /v2/pods':
             listed = [{**p, 'ssh': {'proxy': None, 'direct': None}, 'runtime': None} for p in self.pods.values()]
             return 200, {'pods': listed, 'pagination': {'nextCursor': None, 'hasNextPage': False}}
@@ -105,6 +127,8 @@ class Cloud:
             price = next(g['lowestPrice']['uninterruptablePrice'] for g in self.gpus if g['id'] == body['gpu']['id'])
             pod = self.add_pod(f'pod{self.serial}', 'PROVISIONING', body['name'], self.cost or price,
                                body['gpu']['id'])
+            if body.get('dataCenterIds'):
+                pod['dataCenterId'] = body['dataCenterIds'][0]
             return 201, dict(pod)
         pod_id = call['path'].rsplit('/', 1)[-1]
         pod = self.pods.get(pod_id)
@@ -165,12 +189,12 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(rp, 'sleep', clock.sleep)
     cloud = Cloud(clock)
     monkeypatch.setattr(rp, 'transport', cloud)
-    tcp = {'open': True, 'calls': []}
+    tcp = {'word': 'open', 'words': [], 'calls': []}
 
-    def tcp_open(host, port):
+    def tcp_check(host, port):
         tcp['calls'].append((host, port))
-        return tcp['open']
-    monkeypatch.setattr(rp, 'tcp_open', tcp_open)
+        return tcp['words'].pop(0) if tcp['words'] else tcp['word']
+    monkeypatch.setattr(rp, 'tcp_check', tcp_check)
     return {'tmp': tmp_path, 'cloud': cloud, 'clock': clock, 'tcp': tcp, 'records': tmp_path / 'records'}
 
 
@@ -311,7 +335,7 @@ def test_no_flag_of_create_reaches_the_ceilings(lab, capsys):
     options = {o for a in rp.parser()._subparsers._group_actions[0].choices['create']._actions
                for o in a.option_strings}
     assert options == {'-h', '--help', '--name', '--gpu', '--max-hours', '--max-dollars', '--cloud', '--image',
-                       '--volume-gb', '--disk-gb', '--yes'}
+                       '--volume-gb', '--disk-gb', '--data-center', '--yes'}
     failed([*create_argv(), '--cloud', 'COMMUNITY'])
     assert 'COMMUNITY' in capsys.readouterr().err and lab['cloud'].calls == []
 
@@ -408,7 +432,8 @@ def test_the_dry_run_prints_the_plan_and_sends_no_post(lab, capsys):
     out = capsys.readouterr().out
     assert out.rstrip().endswith('dry run: nothing was created')
     for piece in ('NVIDIA L40S', '48 GB', '1.09 dollars per hour', 'SECURE', rp.DEFAULT_IMAGE, '150 GB',
-                  'cost at 4 h', '4.47 dollars', 'ceiling      10.00', '150.00 dollars now', '140.00 after'):
+                  'cost at 4 h', '4.47 dollars', 'ceiling      10.00', '150.00 dollars now', '140.00 after',
+                  'data center: the scheduler chooses'):
         assert piece in out
     no_create(lab)
     for call in lab['cloud'].requests('POST'):
@@ -545,7 +570,6 @@ def test_wait_polls_until_running_with_ssh_and_an_open_port(lab, capsys):
         if p['status'] == 'RUNNING' and lab['clock'].sleeps.count(10) >= 2:
             p['ssh'] = {'proxy': None, 'direct': DIRECT}
     lab['cloud'].on_get = advance
-    lab['tcp']['open'] = True
     assert rp.main(['wait', '--name', 'train-1', '--identity', '/k/id']) == 0
     out = capsys.readouterr().out
     assert '--host 195.26.233.3 --port 34446 --user root --identity /k/id' in out
@@ -559,8 +583,8 @@ def test_wait_polls_until_running_with_ssh_and_an_open_port(lab, capsys):
 def test_wait_keeps_polling_while_the_port_is_closed(lab, monkeypatch):
     make_record(lab)
     lab['cloud'].add_pod('pod1', 'RUNNING')['ssh'] = {'proxy': None, 'direct': DIRECT}
-    answers = iter([False, False, True])
-    monkeypatch.setattr(rp, 'tcp_open', lambda host, port: next(answers))
+    answers = iter(['refused', 'timed out', 'open'])
+    monkeypatch.setattr(rp, 'tcp_check', lambda host, port: next(answers))
     assert rp.main(['wait', '--name', 'train-1']) == 0
     assert lab['clock'].sleeps == [10, 10]
 
@@ -1388,3 +1412,375 @@ def test_a_record_that_is_not_json_gives_a_plain_refusal(lab, argv):
     message = failed(argv)
     assert 'unexpected' not in message and 'not readable as a record' in message
     assert lab['cloud'].calls == []
+
+
+# T16: the data center of a pod, and why a pod is not reachable
+
+
+def test_prices_for_one_gpu_gives_each_data_center_with_a_price_now_in_id_order(lab, capsys):
+    lab['cloud'].stock['NVIDIA L40S'] = {'US-GA-2': (1.29, 'Medium'), 'CA-MTL-3': (1.19, 'High'),
+                                         'EUR-IS-5': (1.09, 'Low')}
+    assert rp.main(['prices', '--gpu', 'NVIDIA L40S']) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split() == ['data', 'center', 'now', 'stock']
+    assert [r.split() for r in lines[1:]] == [['CA-MTL-3', '1.19', 'High'], ['EUR-IS-5', '1.09', 'Low'],
+                                              ['US-GA-2', '1.29', 'Medium']]
+    calls = lab['cloud'].calls
+    assert len(calls) == 2 and calls[0]['body']['query'] == 'query { dataCenters { id } }'
+    query = calls[1]['body']['query']
+    assert query.startswith('query { gpuTypes(input: {id: "NVIDIA L40S"}) { id d0: lowestPrice(input: {gpuCount: 1, '
+                            'secureCloud: true, dataCenterId: "CA-MTL-3"}) { uninterruptablePrice stockStatus }')
+    assert re.findall(r'dataCenterId: "([^"]+)"', query) == ['CA-MTL-3', 'EUR-IS-4', 'EUR-IS-5', 'US-GA-2']
+
+
+@pytest.mark.parametrize('gpu', ['NVIDIA A40', 'NVIDIA NO SUCH CARD'])
+def test_prices_for_one_gpu_says_so_when_no_data_center_lists_it(lab, capsys, gpu):
+    assert rp.main(['prices', '--gpu', gpu]) == 0
+    assert capsys.readouterr().out.strip() == f'no data center lists {gpu} now'
+    assert len(lab['cloud'].calls) == 2
+
+
+def test_prices_for_one_gpu_passes_over_an_alias_answered_null(lab, capsys):
+    def answer(call):
+        return 200, {'data': {'gpuTypes': [{'id': 'NVIDIA L40S', 'd0': None, 'd1': 'odd',
+                                            'd2': {'uninterruptablePrice': 1.09, 'stockStatus': 'Low'}}]}}
+    lab['cloud'].data_centers = ['CA-MTL-3', 'EUR-IS-4', 'EUR-IS-5']
+    lab['cloud'].script['graphql dataCenterPrices'] = [answer]
+    rp.main(['prices', '--gpu', 'NVIDIA L40S'])
+    assert [r.split()[0] for r in capsys.readouterr().out.splitlines()[1:]] == ['EUR-IS-5']
+
+
+def test_prices_without_gpu_is_as_before(lab, capsys):
+    assert rp.main(['prices']) == 0
+    assert len(lab['cloud'].calls) == 1 and 'gpuTypes { id displayName' in lab['cloud'].calls[0]['body']['query']
+
+
+def test_the_create_body_with_a_data_center_gains_only_its_id(lab, capsys):
+    rec = created(lab, '--data-center', 'EUR-IS-5', '--yes')
+    body = lab['cloud'].requests('POST', '/v2/pods')[0]['body']
+    expected = {**CHECKED_BODY, 'dataCenterIds': ['EUR-IS-5']}
+    assert sorted(body) == sorted(expected)
+    for key, value in expected.items():
+        assert body[key] == value, key
+    assert 'data center: EUR-IS-5' in capsys.readouterr().out
+    assert rec['price'] == 1.09
+
+
+def test_create_refuses_a_data_center_without_a_price_now_and_names_those_with_one(lab):
+    message = failed([*create_argv(), '--data-center', 'EUR-IS-4', '--yes'])
+    assert 'no on-demand price in EUR-IS-4 now' in message and 'CA-MTL-3, EUR-IS-5' in message
+    assert 'nothing was created' in message
+    no_create(lab)
+
+
+def test_create_in_a_data_center_names_none_when_no_data_center_has_the_gpu(lab):
+    lab['cloud'].stock = {}
+    assert 'data centers with one now: none' in failed([*create_argv(), '--data-center', 'EUR-IS-5'])
+    no_create(lab)
+
+
+@pytest.mark.parametrize('dc', ['eur-is-5', 'EUR-IS-123', 'EUR_IS_5', 'EUR-IS-5 ', 'E-IS-5', 'EURO1-IS-5',
+                                'EUR-IS-5"}) { x', ''])
+def test_create_refuses_a_malformed_data_center_before_any_request(lab, dc):
+    assert 'data center' in failed([*create_argv(), '--data-center', dc, '--yes'])
+    assert lab['cloud'].calls == []
+
+
+def test_the_cost_check_uses_the_price_of_the_chosen_data_center(lab, capsys):
+    lab['cloud'].stock['NVIDIA L40S']['US-GA-2'] = (2.50, 'Low')
+    message = failed([*create_argv(dollars='10'), '--data-center', 'US-GA-2', '--yes'])
+    assert '2.50 dollars per hour' in message and 'above the ceiling 10.00' in message
+    no_create(lab)
+    lab['cloud'].cost = 2.5
+    rec = created(lab, '--data-center', 'US-GA-2', '--max-dollars', '11', '--yes')
+    assert rec['price'] == 2.5 and rec['cost'] == 2.5 and lab['cloud'].requests('DELETE') == []
+    assert '2.50 dollars per hour (secure on-demand now in US-GA-2, stock Low)' in capsys.readouterr().out
+
+
+def test_a_cost_above_the_data_center_price_removes_the_pod(lab):
+    lab['cloud'].stock['NVIDIA L40S']['US-GA-2'] = (2.50, 'Low')
+    lab['cloud'].cost = 2.7
+    message = failed([*create_argv(dollars='12'), '--data-center', 'US-GA-2', '--yes'])
+    assert '2.7' in message and '2.5' in message and lab['cloud'].requests('DELETE', '/v2/pods/pod1')
+
+
+def test_the_record_takes_the_data_center_from_the_create_answer(lab, capsys):
+    rec = created(lab, '--data-center', 'EUR-IS-5', '--yes')
+    assert rec['data_center'] == 'EUR-IS-5' and rec['data_center_asked'] == 'EUR-IS-5'
+    assert lab['cloud'].requests('GET', '/v2/pods/pod1') == []
+    assert 'created: pod pod1 in EUR-IS-5' in capsys.readouterr().out
+
+
+def test_an_adopted_pod_takes_the_data_center_of_its_list_entry(lab, capsys):
+    cloud = lab['cloud']
+
+    def lost(call):
+        cloud.add_pod('podX', 'PROVISIONING')['dataCenterId'] = 'EUR-IS-5'
+        raise TimeoutError('timed out')
+    cloud.script['POST /v2/pods'] = [lost]
+    assert rp.main([*create_argv(), '--yes']) == 0
+    rec = record(lab)
+    assert rec['state'] == 'adopted' and rec['data_center'] == 'EUR-IS-5'
+    assert cloud.requests('GET', '/v2/pods/podX') == []
+
+
+def test_status_names_an_unknown_data_center_the_same_way_for_a_live_and_a_gone_pod(lab, capsys):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'RUNNING')
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    assert 'in data center not known,' in capsys.readouterr().out
+    del lab['cloud'].pods['pod1']
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    assert 'not found by the provider (gone), data center not known\n' in capsys.readouterr().out
+
+
+def test_the_record_takes_the_data_center_from_the_first_get_and_status_and_list_print_it(lab, capsys):
+    rec = created(lab, '--yes')
+    assert rec['data_center'] is None and rec['data_center_asked'] is None
+    lab['cloud'].on_get = lambda pod: pod.update(status='RUNNING', dataCenterId='EUR-IS-4',
+                                                 ssh={'proxy': PROXY, 'direct': DIRECT})
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    assert 'pod pod1 RUNNING in data center EUR-IS-4' in capsys.readouterr().out
+    assert record(lab)['data_center'] == 'EUR-IS-4'
+    lab['cloud'].pods['pod1'].pop('dataCenterId')
+    lab['cloud'].on_get = None
+    assert rp.main(['list']) == 0
+    assert capsys.readouterr().out.split() == ['pod1', 'train-1', 'RUNNING', '1.09/h', 'NVIDIA', 'L40S', 'EUR-IS-4']
+
+
+def test_wait_saves_the_data_center_of_its_first_get(lab, capsys):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'RUNNING').update(dataCenterId='EUR-IS-4', ssh={'proxy': PROXY, 'direct': DIRECT})
+    assert rp.main(['wait', '--name', 'train-1']) == 0
+    assert record(lab)['data_center'] == 'EUR-IS-4'
+
+
+def test_the_watchdog_saves_the_data_center_too(lab, capsys):
+    make_record(lab, hours=1, dollars=50)
+    lab['cloud'].add_pod('pod1', 'RUNNING')['dataCenterId'] = 'EUR-IS-4'
+    assert rp.main(['watchdog', '--name', 'train-1']) == 0
+    rec = record(lab)
+    assert rec['data_center'] == 'EUR-IS-4' and 'removed' in rec
+
+
+def test_wait_names_the_three_tcp_outcomes_and_the_data_center_on_each_poll(lab, capsys):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'RUNNING').update(dataCenterId='EUR-IS-4', ssh={'proxy': PROXY, 'direct': DIRECT})
+    lab['tcp']['words'] = ['timed out', 'refused']
+    assert rp.main(['wait', '--name', 'train-1']) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1] == '08:00:00 UTC RUNNING, TCP to 195.26.233.3:34446 timed out, data center EUR-IS-4'
+    assert lines[2] == '08:00:10 UTC RUNNING, TCP to 195.26.233.3:34446 refused, data center EUR-IS-4'
+    assert lines[3] == 'ssh ready: pod pod1 at 195.26.233.3:34446 (TCP open), data center EUR-IS-4'
+
+
+def test_a_poll_line_before_the_data_center_is_known_does_not_name_one(lab, capsys):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'STARTING')
+    lab['cloud'].on_get = lambda pod: pod.update(status='RUNNING', ssh={'proxy': None, 'direct': DIRECT}) \
+        if lab['clock'].sleeps else None
+    assert rp.main(['wait', '--name', 'train-1']) == 0
+    assert capsys.readouterr().out.splitlines()[1] == '08:00:00 UTC status STARTING, ssh.direct not set yet'
+
+
+def test_the_tcp_check_tells_open_and_refused_on_loopback_only(monkeypatch):
+    def loopback_only(address, *args, **kwargs):
+        assert address[0] == '127.0.0.1'
+        return REAL_CREATE_CONNECTION(address, *args, **kwargs)
+    monkeypatch.setattr(socket, 'create_connection', loopback_only)
+    with socket.socket() as listening, socket.socket() as closed:
+        listening.bind(('127.0.0.1', 0))
+        listening.listen(1)
+        # Bound but not listening: the kernel answers a connect with a reset, as a host with no sshd does.
+        closed.bind(('127.0.0.1', 0))
+        assert REAL_TCP_CHECK('127.0.0.1', listening.getsockname()[1]) == 'open'
+        assert REAL_TCP_CHECK('127.0.0.1', closed.getsockname()[1]) == 'refused'
+
+
+@pytest.mark.parametrize('error, word', [(socket.timeout('timed out'), 'timed out'),
+                                         (TimeoutError('timed out'), 'timed out'),
+                                         (ConnectionRefusedError(111, 'refused'), 'refused'),
+                                         (OSError(113, 'No route to host'), 'unreachable'),
+                                         (socket.gaierror(-2, 'Name or service not known'), 'unreachable')])
+def test_the_tcp_check_keeps_its_connect_limit_and_names_the_outcome(monkeypatch, error, word):
+    seen = []
+
+    def connect(address, timeout=None):
+        seen.append(timeout)
+        raise error
+    monkeypatch.setattr(socket, 'create_connection', connect)
+    assert REAL_TCP_CHECK('195.26.233.3', 34446) == word
+    assert seen == [5] and rp.TCP_SECONDS == 5
+
+
+def stuck(lab, address_after=60, word='refused', hours=4):
+    make_record(lab, hours=hours)
+    pod = lab['cloud'].add_pod('pod1', 'RUNNING')
+    pod.update(dataCenterId='EUR-IS-4', ssh={'proxy': PROXY, 'direct': None})
+    lab['tcp']['word'] = word
+    lab['cloud'].on_get = lambda p: p['ssh'].update(direct=DIRECT) \
+        if lab['clock'].t >= START + timedelta(seconds=address_after) else None
+    return pod
+
+
+def test_wait_says_why_at_its_limit_with_the_proxy_line_and_removes_the_pod(lab, capsys):
+    stuck(lab)
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '3'])
+    assert 'no SSH after 3 min' in message and 'pod pod1 was removed' in message
+    assert 'The last TCP check of 195.26.233.3:34446 gave refused' in message
+    assert 'the host answers and nothing listens on the port' in message
+    assert re.search(r'\. [a-z]', message) is None
+    assert 'the address was known since 08:01:00 UTC (2 min)' in message
+    assert 'ssh 7xk2pod-64411f2a@ssh.runpod.io' in message
+    assert "opens a shell through the provider's relay and carries no rsync or scp" in message
+    assert 'to look inside, not to run the chain' in message
+    assert lab['cloud'].requests('DELETE', '/v2/pods/pod1')
+    assert 'removed: pod pod1 is gone' in capsys.readouterr().out
+
+
+def test_wait_at_its_limit_says_when_no_address_was_ever_given(lab, capsys):
+    stuck(lab, address_after=10 ** 6, word='open')
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '1'])
+    assert 'The answers never gave an address in ssh.direct, so no TCP check was made' in message
+    assert re.search(r'\. [a-z]', message) is None
+    assert 'ssh 7xk2pod-64411f2a@ssh.runpod.io' in message and lab['tcp']['calls'] == []
+
+
+def test_wait_at_its_limit_names_a_timed_out_check(lab, capsys):
+    stuck(lab, word='timed out')
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '2'])
+    assert 'gave timed out (no answer within 5 s)' in message
+
+
+def test_wait_at_its_limit_explains_an_unreachable_word_without_claiming_a_cause(lab):
+    stuck(lab, word='unreachable')
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '2'])
+    assert 'gave unreachable (the connect failed otherwise: no route, a name that does not resolve, or a reset)' \
+        in message
+
+
+def heartbeat(lab, age_seconds=0, pid=None, poll=60, name='train-1'):
+    lab['records'].mkdir(parents=True, exist_ok=True)
+    stamp = (lab['clock'].t - timedelta(seconds=age_seconds)).isoformat()
+    (lab['records'] / f'{name}.heartbeat').write_text(f'{stamp} {os.getpid() if pid is None else pid} {poll}\n')
+
+
+class FreshBeat:
+    """Plays a watchdog of this process that polled at every step of the fake clock."""
+
+    def __init__(self, lab):
+        self.lab, self.sleep = lab, lab['clock'].sleep
+        heartbeat(lab)
+
+    def __call__(self, seconds):
+        self.sleep(seconds)
+        heartbeat(self.lab)
+
+
+def test_wait_with_keep_on_timeout_sends_no_delete_and_says_so_in_capitals(lab, capsys, monkeypatch):
+    stuck(lab)
+    monkeypatch.setattr(rp, 'sleep', FreshBeat(lab))
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '2', '--keep-on-timeout'])
+    assert 'POD pod1 IS KEPT, NOT REMOVED' in message and '238 MIN LEFT TO ITS DEADLINE' in message
+    assert 'watchdog last polled 0 min ago' in message and 'STALE' not in message
+    assert 'The last TCP check of 195.26.233.3:34446 gave refused' in message
+    assert 'ssh 7xk2pod-64411f2a@ssh.runpod.io' in message and 'watchdog' in message
+    assert 'remove --name train-1' in message
+    assert lab['cloud'].requests('DELETE') == [] and 'removed' not in record(lab)
+    assert 'removed: pod' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('beat, why', [(None, 'no watchdog heartbeat for train-1'),
+                                       ({'age_seconds': 181}, 'the watchdog heartbeat of train-1 is stale (3 min old'),
+                                       ({'age_seconds': -60}, 'the watchdog heartbeat of train-1 is stale'),
+                                       ({'poll': 'nan'}, 'the watchdog heartbeat of train-1 is stale'),
+                                       ({'pid': 2 ** 31 - 1}, 'the watchdog process 2147483647 of train-1 is not'),
+                                       ({'pid': 0}, 'the watchdog process 0 of train-1 is not running'),
+                                       ({'pid': -1}, 'the watchdog process -1 of train-1 is not running')])
+def test_keep_on_timeout_removes_the_pod_when_no_watchdog_polls_for_it(lab, capsys, beat, why):
+    stuck(lab)
+    if beat is not None:
+        # Written at the end of the wait, so only what the case names makes it unfit.
+        lab['cloud'].script['GET /v2/pods/pod1'] = [None] * 12 + [lambda call: heartbeat(lab, **beat)]
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '2', '--keep-on-timeout'])
+    assert 'KEPT' not in message and 'pod pod1 was removed' in message
+    assert f'The pod is not kept (--keep-on-timeout): {why}' in message
+    assert 'and nothing else would remove it' in message
+    assert lab['cloud'].requests('DELETE', '/v2/pods/pod1') and 'removed' in record(lab)
+    assert why in capsys.readouterr().out
+
+
+def test_keep_on_timeout_does_not_keep_a_pod_past_its_deadline(lab, capsys, monkeypatch):
+    stuck(lab, hours=1)
+    lab['clock'].t = START + timedelta(minutes=58)
+    monkeypatch.setattr(rp, 'sleep', FreshBeat(lab))
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '15', '--keep-on-timeout'])
+    assert 'was removed' in message and 'KEPT' not in message and 'its deadline has come' in message
+    assert lab['cloud'].requests('DELETE', '/v2/pods/pod1')
+
+
+def test_keep_on_timeout_still_removes_a_pod_that_went_to_error(lab):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'ERROR')
+    assert 'ERROR' in failed(['wait', '--name', 'train-1', '--keep-on-timeout'])
+    assert lab['cloud'].requests('DELETE', '/v2/pods/pod1')
+
+
+@pytest.mark.parametrize('extra, end', [([], 'at that limit it removes the pod'),
+                                        (['--keep-on-timeout'], 'at that limit it keeps the pod')])
+def test_wait_first_states_its_limit_and_what_it_does_there(lab, capsys, extra, end):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'RUNNING')['ssh'] = {'proxy': None, 'direct': DIRECT}
+    assert rp.main(['wait', '--name', 'train-1', *extra]) == 0
+    first = capsys.readouterr().out.splitlines()[0]
+    assert first.startswith('08:00:00 UTC wait: polls pod pod1 every 10 s until 08:15:00 UTC (15 min); ')
+    assert end in first and 'guard' not in first
+
+
+def test_wait_first_line_says_at_once_whether_a_watchdog_would_let_it_keep_the_pod(lab, capsys):
+    make_record(lab)
+    lab['cloud'].add_pod('pod1', 'RUNNING')['ssh'] = {'proxy': None, 'direct': DIRECT}
+    assert rp.main(['wait', '--name', 'train-1', '--keep-on-timeout']) == 0
+    first = capsys.readouterr().out.splitlines()[0]
+    assert 'only if a watchdog still polls for it then, and removes it otherwise' in first
+    assert first.endswith('now: no watchdog heartbeat for train-1')
+    heartbeat(lab)
+    assert rp.main(['wait', '--name', 'train-1', '--keep-on-timeout']) == 0
+    assert 'now: watchdog last polled 0 min ago' in capsys.readouterr().out.splitlines()[0]
+
+
+def test_wait_first_line_names_the_deadline_when_it_comes_first(lab, capsys):
+    make_record(lab, hours=1)
+    lab['clock'].t = START + timedelta(minutes=50)
+    lab['cloud'].add_pod('pod1', 'RUNNING')['ssh'] = {'proxy': None, 'direct': DIRECT}
+    assert rp.main(['wait', '--name', 'train-1']) == 0
+    assert 'until 09:00:00 UTC (the deadline of the pod)' in capsys.readouterr().out.splitlines()[0]
+
+
+def test_a_proxy_line_with_odd_characters_is_not_printed(lab):
+    stuck(lab).update(ssh={'proxy': {'command': 'ssh x@y; rm -rf ~'}, 'direct': None})
+    message = failed(['wait', '--name', 'train-1', '--timeout-min', '1'])
+    assert 'rm -rf' not in message and 'no proxy line' in message
+
+
+def test_the_key_appears_in_no_output_of_the_new_paths(lab, capsys):
+    outputs = []
+    lab['cloud'].script['graphql dataCenters'] = [(200, {'data': {'dataCenters': [{'id': 'EUR-IS-5'}]},
+                                                         'note': KEY})]
+    assert rp.main(['prices', '--gpu', 'NVIDIA L40S']) == 0
+    outputs.append(failed([*create_argv(), '--data-center', 'EUR-IS-4']))
+    lab['cloud'].script['POST /v2/pods'] = [lambda call: (201, {**lab['cloud'].default('POST /v2/pods', call)[1],
+                                                                'dataCenterId': 'EUR-IS-5'})]
+    created(lab, '--data-center', 'EUR-IS-5', '--yes')
+    lab['cloud'].pods['pod1'].update(status='RUNNING', ssh={'proxy': PROXY, 'direct': DIRECT})
+    lab['tcp']['word'] = 'refused'
+    lab['cloud'].script['GET /v2/pods/pod1'] = [(500, {'detail': f'echo {KEY}'}), OSError(f'Bearer {KEY}')]
+    outputs.append(failed(['wait', '--name', 'train-1', '--timeout-min', '1', '--keep-on-timeout']))
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    assert rp.main(['list']) == 0
+    outputs.append(failed(['wait', '--name', 'train-1', '--timeout-min', '1']))
+    out = capsys.readouterr()
+    written = ''.join(p.read_text() for p in lab['records'].rglob('*'))
+    for text in (out.out, out.err, written, *outputs):
+        assert KEY not in text and KEY[4:] not in text and S3_SECRET not in text
+    assert '<key>' in out.out

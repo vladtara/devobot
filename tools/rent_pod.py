@@ -2,10 +2,10 @@
 tools/rent_gpu.py then works on the pod over SSH. See .docs/research/2026-11-15-runpod/check.md for the API facts.
 
   python tools/rent_pod.py balance
-  python tools/rent_pod.py prices [--min-gb N]
+  python tools/rent_pod.py prices [--min-gb N | --gpu "GPU ID"]
   python tools/rent_pod.py list
-  python tools/rent_pod.py create --name NAME --gpu "GPU ID" --max-hours H --max-dollars D [--yes]
-  python tools/rent_pod.py wait --name NAME [--timeout-min 15] [--identity PATH]
+  python tools/rent_pod.py create --name NAME --gpu "GPU ID" --max-hours H --max-dollars D [--data-center ID] [--yes]
+  python tools/rent_pod.py wait --name NAME [--timeout-min 15] [--identity PATH] [--keep-on-timeout]
   python tools/rent_pod.py status --name NAME
   python tools/rent_pod.py remove --name NAME | --id ID
   python tools/rent_pod.py watchdog --name NAME [--poll-seconds 60]
@@ -16,9 +16,12 @@ The API key is the value of the `key=` line of ~/.config/devobot/gpu_key, read f
 never printed. create refuses a name with a record, a record in doubt (a create whose outcome is not known), any
 pod of the account not TERMINATED, an account that spends already, a GPU without an on-demand price now, a cost at
 H hours above D, D above the balance minus 5 dollars, and H above 12 or D above 60 (ceilings in the code, no flag
-passes them). Without --yes it only prints the plan. Each pod has a record in results/rent/pods/NAME.json of the
-main checkout ~/dev/devobot, and every command refuses to run from any other copy of this file; remove prints
-`removed: pod ID is gone` only after the proof.
+passes them). With --data-center the price of that data center counts, and a data center without one now is
+refused; prices --gpu lists the data centers with a price now. Without --yes it only prints the plan. wait removes
+the pod at its limit unless --keep-on-timeout is given and a watchdog polls for the pod, and says whether the SSH
+port refused or did not answer.
+Each pod has a record in results/rent/pods/NAME.json of the main checkout ~/dev/devobot, and every command refuses
+to run from any other copy of this file; remove prints `removed: pod ID is gone` only after the proof.
 """
 
 from __future__ import annotations
@@ -62,6 +65,10 @@ STORAGE_PER_GB_HOUR = 0.10 / 730
 DEFAULT_IMAGE = 'runpod/pytorch:2.1.0-cu1281-torch2121-ubuntu2404'
 DEFAULT_IDENTITY = '~/.ssh/zenBook'
 REQUEST_SECONDS = 30
+TCP_SECONDS = 5
+TCP_MEANING = {'refused': 'the host answers and nothing listens on the port',
+               'timed out': f'no answer within {TCP_SECONDS} s',
+               'unreachable': 'the connect failed otherwise: no route, a name that does not resolve, or a reset'}
 WAIT_POLL_SECONDS = 10
 MAX_WAIT_MINUTES = 60
 PROOF_SECONDS = 120
@@ -83,9 +90,15 @@ POD_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 KEY_LINE = re.compile(r'\s*key\s*[:=]\s*(.*?)\s*')
 KEY_VALUE = re.compile(r'[A-Za-z0-9_-]{8,256}')
 HOST = re.compile(r'[A-Za-z0-9.:-]{1,255}')
+DATA_CENTER = re.compile(r'[A-Z]{2,4}-[A-Z]{2,4}-[0-9]{1,2}')
+# A provider value is only shown and stored, so a looser form than the option's is taken.
+DATA_CENTER_SEEN = re.compile(r'[A-Za-z0-9_-]{1,32}')
+# Printed for a person to paste, so a line with shell syntax in it is not shown.
+PROXY_COMMAND = re.compile(r'ssh [A-Za-z0-9._@:-]{1,200}( -[A-Za-z] [A-Za-z0-9._@:/~-]{1,200})*')
 BALANCE_QUERY = 'query { myself { clientBalance currentSpendPerHr spendLimit } }'
 GPU_QUERY = ('query { gpuTypes { id displayName memoryInGb secureCloud communityCloud securePrice communityPrice '
              'lowestPrice(input: {gpuCount: 1, secureCloud: true}) { uninterruptablePrice stockStatus } } }')
+DATA_CENTERS_QUERY = 'query { dataCenters { id } }'
 
 
 class ApiError(Exception):
@@ -235,6 +248,40 @@ def now_price(gpu: dict) -> float | None:
     if price is None or price <= 0 or not low.get('stockStatus'):
         return None
     return price
+
+
+def data_center_query(gpu: str, ids: list[str]) -> str:
+    """One alias per data center; json.dumps gives a GraphQL string literal, so no id or GPU name can end it."""
+    fields = ' '.join(f'd{i}: lowestPrice(input: {{gpuCount: 1, secureCloud: true, dataCenterId: {json.dumps(dc)}}}) '
+                      f'{{ uninterruptablePrice stockStatus }}' for i, dc in enumerate(ids))
+    return f'query {{ gpuTypes(input: {{id: {json.dumps(gpu)}}}) {{ id {fields} }} }}'
+
+
+def data_center_prices(gpu: str) -> dict[str, tuple[float, str]]:
+    """Data center id to (secure on-demand price, stock word) of one GPU type, for those with a price now. Two
+    requests: the ids, then one query with an alias per data center."""
+    listed = graphql(DATA_CENTERS_QUERY).get('dataCenters')
+    if not isinstance(listed, list):
+        raise ApiError('GraphQL dataCenters gave no list')
+    ids = sorted({d['id'] for d in listed if isinstance(d, dict) and isinstance(d.get('id'), str)
+                  and DATA_CENTER_SEEN.fullmatch(d['id'])})
+    if not ids:
+        return {}
+    types = graphql(data_center_query(gpu, ids)).get('gpuTypes')
+    if not isinstance(types, list):
+        raise ApiError('GraphQL gpuTypes gave no list')
+    card = next((t for t in types if isinstance(t, dict) and t.get('id') == gpu), {})
+    found = {}
+    for i, dc in enumerate(ids):
+        price = now_price({'lowestPrice': card.get(f'd{i}')})
+        if price is not None:
+            found[dc] = (price, str(card[f'd{i}']['stockStatus']))
+    return found
+
+
+def data_center_of(pod: dict) -> str | None:
+    dc = pod.get('dataCenterId')
+    return dc if isinstance(dc, str) and DATA_CENTER_SEEN.fullmatch(dc) else None
 
 
 def list_pods() -> list[dict]:
@@ -407,6 +454,22 @@ def remove_pod(pod_id: str, known: bool = True) -> None:
         sleep(PROOF_POLL_SECONDS)
 
 
+def learn_data_center(record: dict, pod: dict) -> dict:
+    """The record as on disk, with the data center of a GET answer saved when it had none. A failed save is passed
+    over: the data center only informs, and the guards must not stop for it."""
+    dc = data_center_of(pod)
+    if dc is None or record.get('data_center'):
+        return record
+    try:
+        record = latest(record)
+        if not record.get('data_center'):
+            record['data_center'] = dc
+            save(record)
+    except OSError:
+        pass
+    return record
+
+
 def removed(pod_id: str, record: dict | None, known: bool = True) -> None:
     remove_pod(pod_id, known)
     at = now()
@@ -441,6 +504,8 @@ def money(value) -> str:
 
 
 def cmd_prices(args: argparse.Namespace) -> int:
+    if args.gpu is not None:
+        return prices_by_data_center(args.gpu)
     rows = [t for t in gpu_types() if (number(t.get('memoryInGb')) or 0) >= args.min_gb]
     rows.sort(key=lambda t: (number(t.get('securePrice')) is None, number(t.get('securePrice')) or 0))
     width = max([len(str(t.get('id'))) for t in rows] + [2])
@@ -455,14 +520,29 @@ def cmd_prices(args: argparse.Namespace) -> int:
     return 0
 
 
+def prices_by_data_center(gpu: str) -> int:
+    found = data_center_prices(gpu)
+    if not found:
+        print(f'no data center lists {gpu} now')
+        return 0
+    width = max(len(dc) for dc in [*found, 'data center'])
+    print(f'{"data center":<{width}}  {"now":>6}  stock')
+    for dc in sorted(found):
+        price, stock = found[dc]
+        print(f'{dc:<{width}}  {price:>6.2f}  {stock}')
+    return 0
+
+
 def gpu_id(pod: dict) -> str:
     return str(pod['gpu'].get('id')) if isinstance(pod.get('gpu'), dict) else '-'
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     pods = list_pods()
+    recorded = {rec['pod_id']: rec.get('data_center') for _, rec in all_records() if rec and rec.get('pod_id')}
     for p in pods:
-        print(f'{p.get("id")}  {p.get("name")}  {p.get("status")}  {money(p.get("cost"))}/h  {gpu_id(p)}')
+        dc = data_center_of(p) or recorded.get(p.get('id')) or '-'
+        print(f'{p.get("id")}  {p.get("name")}  {p.get("status")}  {money(p.get("cost"))}/h  {gpu_id(p)}  {dc}')
     if not pods:
         print('no pods')
     return 0
@@ -475,9 +555,12 @@ def refuse(text: str) -> None:
 def create_body(args: argparse.Namespace) -> dict:
     """The fields of the checked sequence (check.md, step 2) and no others. No env: the account's registered key
     reaches the pod through startSsh, and the key's comment is personal."""
-    return {'name': args.name, 'image': args.image, 'cloud': args.cloud, 'gpu': {'id': args.gpu, 'count': 1},
+    body = {'name': args.name, 'image': args.image, 'cloud': args.cloud, 'gpu': {'id': args.gpu, 'count': 1},
             'disk': args.disk_gb, 'mounts': {'persistent': {'size': args.volume_gb, 'path': '/workspace'}},
             'ports': ['22/tcp'], 'startSsh': True}
+    if args.data_center is not None:
+        body['dataCenterIds'] = [args.data_center]
+    return body
 
 
 def cmd_create(args: argparse.Namespace) -> int:
@@ -513,6 +596,9 @@ def plan_and_create(args: argparse.Namespace) -> int:
         refuse(f'--cloud {args.cloud}: only SECURE, whose on-demand price and stock the price query reads')
     if args.volume_gb < 10 or args.disk_gb < 1:
         refuse('--volume-gb needs at least 10 and --disk-gb at least 1')
+    dc = args.data_center
+    if dc is not None and not DATA_CENTER.fullmatch(dc):
+        refuse(f'--data-center {dc!r}: a data center id has the form EUR-IS-5 (see prices --gpu)')
     path = record_path(args.name)
     if path.exists():
         refuse(f'a record {path} exists; choose a new name')
@@ -527,9 +613,17 @@ def plan_and_create(args: argparse.Namespace) -> int:
     gpu = next((t for t in gpu_types() if t.get('id') == args.gpu), None)
     if gpu is None:
         refuse(f'GPU {args.gpu!r} is not in the price list; see the prices command for the ids')
-    price = now_price(gpu)
-    if price is None:
-        refuse(f'GPU {args.gpu!r} has no on-demand price now (no stock on the secure cloud)')
+    if dc is None:
+        price, where = now_price(gpu), 'the scheduler chooses'
+        if price is None:
+            refuse(f'GPU {args.gpu!r} has no on-demand price now (no stock on the secure cloud)')
+        stock = gpu['lowestPrice']['stockStatus']
+    else:
+        there, where = data_center_prices(args.gpu), dc
+        if dc not in there:
+            refuse(f'GPU {args.gpu!r} has no on-demand price in {dc} now; data centers with one now: '
+                   f'{", ".join(sorted(there)) or "none"}')
+        price, stock = there[dc]
     storage = (args.volume_gb + args.disk_gb) * STORAGE_PER_GB_HOUR
     cost = (price + storage) * hours
     if cost > dollars:
@@ -544,8 +638,9 @@ def plan_and_create(args: argparse.Namespace) -> int:
                f'pod here; find it at the provider first, or wait a few minutes after a removal')
     print(f'plan: pod {args.name}\n'
           f'  gpu          {args.gpu}, {gpu.get("memoryInGb")} GB\n'
-          f'  price        {price:.2f} dollars per hour (secure on-demand now, stock '
-          f'{gpu["lowestPrice"]["stockStatus"]})\n'
+          f'  price        {price:.2f} dollars per hour (secure on-demand now{"" if dc is None else f" in {dc}"}, '
+          f'stock {stock})\n'
+          f'  data center: {where}\n'
           f'  disks        {args.volume_gb} GB volume at /workspace, {args.disk_gb} GB container disk, '
           f'{storage:.3f} dollars per hour\n'
           f'  cloud        {args.cloud}\n'
@@ -560,7 +655,8 @@ def plan_and_create(args: argparse.Namespace) -> int:
     record = {'name': args.name, 'pod_id': None, 'state': 'creating', 'gpu': args.gpu, 'price': price,
               'cost': None, 'cloud': args.cloud, 'image': args.image, 'volume_gb': args.volume_gb,
               'disk_gb': args.disk_gb, 'storage_per_hour': storage, 'created': iso(created), 'max_hours': hours,
-              'max_dollars': dollars, 'deadline': iso(created + timedelta(hours=hours))}
+              'max_dollars': dollars, 'deadline': iso(created + timedelta(hours=hours)), 'data_center': None,
+              'data_center_asked': dc}
     RECORDS.mkdir(parents=True, exist_ok=True)
     try:
         # Exclusive, so a second create of the same name cannot send its own POST.
@@ -590,9 +686,12 @@ def plan_and_create(args: argparse.Namespace) -> int:
     # Any other answer (a 3xx, a 404, 408 or 409, a 2xx other than 201, a 5xx) may hide a pod: the list decides.
     if status != 201 or not (isinstance(pod.get('id'), str) and POD_ID.fullmatch(pod['id'])):
         return after_lost_create(record, f'POST /v2/pods answered {status}: {problem(payload)}')
-    record.update(pod_id=pod['id'], cost=number(pod.get('cost')), state='created')
+    seen = data_center_of(pod)
+    record.update(pod_id=pod['id'], cost=number(pod.get('cost')), state='created', data_center=seen)
     save(record)
-    print(f'created: pod {pod["id"]}, record {path}', flush=True)
+    print(f'created: pod {pod["id"]}{f" in {seen}" if seen else ""}, record {path}', flush=True)
+    if dc and seen and seen != dc:
+        print(f'note: the provider placed the pod in {seen}, not in {dc} as asked', flush=True)
     return started(record)
 
 
@@ -642,7 +741,8 @@ def after_lost_create(record: dict, why: str) -> int:
         save(record)
         raise SystemExit(f'{len(ids)} pods appeared after one create of {name} ({", ".join(ids)}); all were removed')
     pod = found[0]
-    record.update(pod_id=check_id(pod.get('id')), cost=number(pod.get('cost')), state='adopted')
+    record.update(pod_id=check_id(pod.get('id')), cost=number(pod.get('cost')), state='adopted',
+                  data_center=data_center_of(pod))
     note = ''
     if pod.get('name') != name:
         record['listed_name'] = pod.get('name')
@@ -698,12 +798,40 @@ def ssh_address(direct) -> tuple[str, int] | None:
     return str(direct['host']), port
 
 
-def tcp_open(host: str, port: int) -> bool:
+def tcp_check(host: str, port: int) -> str:
+    """'open', 'refused' (the host answers, nothing listens), 'timed out' (no answer within TCP_SECONDS), or
+    'unreachable' for any other error of the connect: no route, a name that does not resolve, a reset."""
     try:
-        with socket.create_connection((host, port), timeout=5):
-            return True
+        with socket.create_connection((host, port), timeout=TCP_SECONDS):
+            return 'open'
+    except ConnectionRefusedError:
+        return 'refused'
+    except (socket.timeout, TimeoutError):
+        return 'timed out'
     except OSError:
-        return False
+        return 'unreachable'
+
+
+def proxy_line(proxy) -> str | None:
+    command = proxy.get('command') if isinstance(proxy, dict) else None
+    return command if isinstance(command, str) and PROXY_COMMAND.fullmatch(command) else None
+
+
+def why_no_ssh(word: str | None, address: tuple[str, int] | None, since: datetime | None, proxy: str | None) -> str:
+    """What wait saw, for the message at its limit: the last TCP outcome, since when the address was known, and the
+    provider's relay line, which reaches the pod even when its public port does not answer."""
+    if address is None:
+        text = 'The answers never gave an address in ssh.direct, so no TCP check was made'
+    else:
+        host, port = address
+        known = f'the address was known since {clock(since)} ({(now() - since).total_seconds() / 60:.0f} min)'
+        text = (f'The answers gave {host}:{port} in ssh.direct but the pod was not RUNNING at a poll, so no TCP '
+                f'check was made; {known}' if word is None else
+                f'The last TCP check of {host}:{port} gave {word} ({TCP_MEANING.get(word, word)}); {known}')
+    if proxy is None:
+        return f'{text}. There is no proxy line to show (none in the answer, or one with shell characters in it).'
+    return (f"{text}. Proxy line of the answer: {proxy}\nIt opens a shell through the provider's relay and carries no "
+            f'rsync or scp, so it serves to look inside, not to run the chain.')
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
@@ -714,12 +842,30 @@ def cmd_wait(args: argparse.Namespace) -> int:
     pod_id = record['pod_id']
     deadline, _ = limits(record)
     end = min(now() + timedelta(minutes=minutes), deadline)
+    # Stated before the first poll, so the limit and what happens at it are seen before it comes (2026-11-16: two
+    # pods were removed at it).
+    at_limit = 'removes the pod'
+    if args.keep_on_timeout:
+        at_limit = ('keeps the pod (--keep-on-timeout) only if a watchdog still polls for it then, and removes it '
+                    f'otherwise; now: {no_guard(record["name"], now()) or watchdog_seen(record["name"], now())}')
+    print(f'{clock(now())} wait: polls pod {pod_id} every {WAIT_POLL_SECONDS} s until {clock(end)} '
+          f'({"the deadline of the pod" if end == deadline else f"{minutes:g} min"}); at that limit it {at_limit}',
+          flush=True)
+    dc = record.get('data_center')
+    word = address = since = proxy = None
     while True:
         ended = None
         try:
             status, pod = get_pod(pod_id)
             state = pod.get('status')
-            direct = (pod.get('ssh') or {}).get('direct') if isinstance(pod.get('ssh'), dict) else None
+            ssh = pod.get('ssh') if isinstance(pod.get('ssh'), dict) else {}
+            direct = ssh.get('direct')
+            if status == 200:
+                record = learn_data_center(record, pod)
+                dc = record.get('data_center') or data_center_of(pod) or dc
+                proxy = proxy_line(ssh.get('proxy')) or proxy
+                if ssh_address(direct) and ssh_address(direct) != address:
+                    address, since, word = ssh_address(direct), now(), None
             if status == 404 or state == 'TERMINATED':
                 seen = ended = f'pod {pod_id} ended before SSH was reachable'
             elif status != 200:
@@ -727,32 +873,58 @@ def cmd_wait(args: argparse.Namespace) -> int:
             elif state in ('ERROR', 'EXITED'):
                 seen = ended = f'pod {pod_id} went to {state}'
             elif state == 'RUNNING' and ssh_address(direct):
-                host, port = ssh_address(direct)
-                if tcp_open(host, port):
+                host, port = address
+                word = tcp_check(host, port)
+                if word == 'open':
                     user = direct.get('username') if NAME.fullmatch(str(direct.get('username'))) else 'root'
                     record = latest(record)
                     record.update(host=host, port=port, user=user)
                     save(record)
                     identity = os.path.expanduser(args.identity)
-                    print(f'ssh ready: pod {pod_id} at {host}:{port}\n'
+                    print(f'ssh ready: pod {pod_id} at {host}:{port} (TCP open)'
+                          f'{f", data center {dc}" if dc else ""}\n'
                           f'--host {host} --port {port} --user {user} --identity {identity}')
                     return 0
-                seen = f'RUNNING, {host}:{port} accepts no connection yet'
+                seen = f'RUNNING, TCP to {host}:{port} {word}'
             else:
                 seen = f'status {state}, ssh.direct {"set" if direct else "not set yet"}'
         except ApiError as exc:
             seen = str(exc)
-        print(f'{clock(now())} {seen}', flush=True)
+        print(f'{clock(now())} {seen}' + (f', data center {dc}' if dc else ''), flush=True)
         if ended:
             print(f'{clock(now())} removing pod {pod_id}', flush=True)
             removed(pod_id, record)
             raise SystemExit(f'{ended}; it was removed')
         if now() >= end:
-            print(f'{clock(now())} no SSH within {minutes:g} min or the deadline came: removing pod {pod_id}',
-                  flush=True)
-            removed(pod_id, record)
-            raise SystemExit(f'no SSH after {minutes:g} min ({seen}); pod {pod_id} was removed')
+            return at_wait_limit(args, record, seen, why_no_ssh(word, address, since, proxy), deadline)
         sleep(WAIT_POLL_SECONDS)
+
+
+def at_wait_limit(args: argparse.Namespace, record: dict, seen: str, why: str, deadline: datetime) -> int:
+    pod_id, name, minutes, at = record['pod_id'], record['name'], args.timeout_min, now()
+    refused = ''
+    if args.keep_on_timeout:
+        unguarded_why = no_guard(name, at)
+        # The deadline is a ceiling of the pod, not of this wait, so --keep-on-timeout does not reach past it.
+        if at >= deadline:
+            refused = 'The pod is not kept (--keep-on-timeout): its deadline has come. '
+        elif unguarded_why:
+            # Only the watchdog process enforces the deadline and the dollar ceiling, and the in-pod timer needs SSH,
+            # which never came: a pod kept without a polling watchdog would bill with no bound.
+            refused = f'The pod is not kept (--keep-on-timeout): {unguarded_why}, and nothing else would remove it. '
+        else:
+            left = (deadline - at).total_seconds() / 60
+            raise SystemExit(f'no SSH after {minutes:g} min ({seen}). {why}\nPOD {pod_id} IS KEPT, NOT REMOVED '
+                             f'(--keep-on-timeout): {left:.0f} MIN LEFT TO ITS DEADLINE {iso(deadline)}. The '
+                             f'watchdog removes it at the deadline or the dollar ceiling; {watchdog_seen(name, at)}. '
+                             f'Remove it with python tools/rent_pod.py remove --name {name}')
+    print(f'{clock(at)} no SSH within {minutes:g} min or the deadline came: removing pod {pod_id}'
+          + (f'. {refused.strip()}' if refused else ''), flush=True)
+    try:
+        removed(pod_id, record)
+    except (ApiError, SystemExit) as exc:
+        raise SystemExit(f'{exc.code if isinstance(exc, SystemExit) else exc}. {refused}{why}') from None
+    raise SystemExit(f'no SSH after {minutes:g} min ({seen}); pod {pod_id} was removed. {refused}{why}')
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -761,16 +933,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     deadline, dollars = limits(record)
     status, pod = get_pod(pod_id)
     if status == 404:
-        print(f'pod {pod_id}: not found by the provider (gone)')
+        print(f'pod {pod_id}: not found by the provider (gone), data center '
+              f'{record.get("data_center") or "not known"}')
         live = None
     elif status != 200:
         raise ApiError(f'GET /v2/pods/{pod_id} answered {status}: {problem(pod)}')
     else:
         live = pod.get('cost')
+        record = learn_data_center(record, pod)
         runtime = pod.get('runtime') if isinstance(pod.get('runtime'), dict) else {}
         uptime = number(runtime.get('uptime'))
-        print(f'pod {pod_id} {pod.get("status")}, up {"-" if uptime is None else f"{uptime / 60:.0f} min"}, '
-              f'{money(live)} dollars per hour')
+        print(f'pod {pod_id} {pod.get("status")} in data center '
+              f'{record.get("data_center") or data_center_of(pod) or "not known"}, '
+              f'up {"-" if uptime is None else f"{uptime / 60:.0f} min"}, {money(live)} dollars per hour')
     left = (deadline - at).total_seconds() / 60
     print(f'estimated spend {spend(record, at, live):.2f} of {dollars:.2f} dollars, {left:.0f} min to the deadline '
           f'{iso(deadline)}' + (f', removed {record["removed"]}' if record.get('removed') else ''))
@@ -798,16 +973,50 @@ def heartbeat_path(name: str) -> Path:
     return RECORDS / f'{check_name(name)}.heartbeat'
 
 
-def watchdog_seen(name: str, at: datetime) -> str:
+def heartbeat(name: str, at: datetime) -> tuple[float, str, float] | None:
+    """Age in seconds, pid and poll seconds of the watchdog's last heartbeat, or None when there is none."""
     try:
         stamp, pid, poll = heartbeat_path(name).read_text().split()[:3]
         age = (at - datetime.fromisoformat(stamp)).total_seconds()
         poll = float(poll)
-    except (OSError, ValueError):
-        return f'no watchdog heartbeat: start python tools/rent_pod.py watchdog --name {name}'
+    except (OSError, ValueError, TypeError):
+        return None
+    return age, pid, poll
+
+
+def stale(age: float, poll: float) -> bool:
     # Two missed polls and a minute of slack: the watchdog process is gone or this machine slept.
-    stale = ' STALE: the watchdog is not polling; start it again' if age > 2 * poll + 60 else ''
-    return f'watchdog last polled {age / 60:.0f} min ago (pid {pid}, every {poll:g} s){stale}'
+    return not (math.isfinite(poll) and 0 <= age <= 2 * poll + 60)
+
+
+def watchdog_seen(name: str, at: datetime) -> str:
+    seen = heartbeat(name, at)
+    if seen is None:
+        return f'no watchdog heartbeat: start python tools/rent_pod.py watchdog --name {name}'
+    age, pid, poll = seen
+    late = ' STALE: the watchdog is not polling; start it again' if stale(age, poll) else ''
+    return f'watchdog last polled {age / 60:.0f} min ago (pid {pid}, every {poll:g} s){late}'
+
+
+def no_guard(name: str, at: datetime) -> str | None:
+    """Why no watchdog guards the pod of this record now, or None when one does: a fresh heartbeat written by a
+    process still running on this machine."""
+    seen = heartbeat(name, at)
+    if seen is None:
+        return f'no watchdog heartbeat for {name}'
+    age, pid, poll = seen
+    if stale(age, poll):
+        return f'the watchdog heartbeat of {name} is stale ({age / 60:.0f} min old, polls every {poll:g} s)'
+    # Signal 0 only asks whether the process exists; 0 and negative pids would name process groups instead.
+    try:
+        if not (pid.isdigit() and int(pid) > 0):
+            raise ValueError(pid)
+        os.kill(int(pid), 0)
+    except PermissionError:
+        pass
+    except (ProcessLookupError, ValueError, OverflowError):
+        return f'the watchdog process {pid} of {name} is not running'
+    return None
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
@@ -851,6 +1060,7 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
                     state = 'gone by both checks' if gone else f'not proven gone ({seen})'
                 elif status == 200:
                     state, live = str(pod.get('status')), pod.get('cost')
+                    record = learn_data_center(record, pod)
                 else:
                     state = f'poll failed: GET answered {status}: {problem(pod)}'
             except (Exception, SystemExit) as exc:  # noqa: BLE001 - the loop must outlive any one bad poll
@@ -1004,7 +1214,9 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser('balance', allow_abbrev=False, help='balance, spend per hour, spend limit').set_defaults(
         fn=cmd_balance)
     p = sub.add_parser('prices', allow_abbrev=False, help='GPU types with their prices and stock')
-    p.add_argument('--min-gb', type=int, default=40)
+    one = p.add_mutually_exclusive_group()
+    one.add_argument('--min-gb', type=int, default=40)
+    one.add_argument('--gpu', help='one GPU type id: its price and stock in each data center that has it now')
     p.set_defaults(fn=cmd_prices)
     sub.add_parser('list', allow_abbrev=False, help='every pod of the account').set_defaults(fn=cmd_list)
     c = sub.add_parser('create', allow_abbrev=False, help='plan, and with --yes create, one pod')
@@ -1016,12 +1228,16 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument('--image', default=DEFAULT_IMAGE)
     c.add_argument('--volume-gb', type=int, default=150)
     c.add_argument('--disk-gb', type=int, default=50)
+    c.add_argument('--data-center', help='one data center id from prices --gpu; without it the scheduler chooses')
     c.add_argument('--yes', action='store_true', help='create the pod; without it only the plan is printed')
     c.set_defaults(fn=cmd_create)
-    w = sub.add_parser('wait', allow_abbrev=False, help='poll until SSH answers; remove the pod on ERROR or timeout')
+    w = sub.add_parser('wait', allow_abbrev=False,
+                       help='poll until SSH answers; remove the pod on ERROR, and at the limit unless kept')
     w.add_argument('--name', required=True)
     w.add_argument('--timeout-min', type=finite, default=15)
     w.add_argument('--identity', default=DEFAULT_IDENTITY, help='private key path printed for rent_gpu.py')
+    w.add_argument('--keep-on-timeout', action='store_true',
+                   help='at the limit keep the pod instead of removing it, only while a watchdog polls for it')
     w.set_defaults(fn=cmd_wait)
     s = sub.add_parser('status', allow_abbrev=False, help='status, spend so far, minutes left, balance')
     s.add_argument('--name', required=True)
