@@ -4,7 +4,8 @@ tools/rent_gpu.py then works on the pod over SSH. See .docs/research/2026-11-15-
   python tools/rent_pod.py balance
   python tools/rent_pod.py prices [--min-gb N | --gpu "GPU ID"]
   python tools/rent_pod.py list
-  python tools/rent_pod.py create --name NAME --gpu "GPU ID" --max-hours H --max-dollars D [--data-center ID] [--yes]
+  python tools/rent_pod.py create --name NAME --gpu "GPU ID" --max-hours H --max-dollars D [--data-center ID]
+      [--serve-port PORT] [--yes]
   python tools/rent_pod.py wait --name NAME [--timeout-min 15] [--identity PATH] [--keep-on-timeout]
   python tools/rent_pod.py status --name NAME
   python tools/rent_pod.py remove --name NAME | --id ID
@@ -19,7 +20,8 @@ H hours above D, D above the balance minus 5 dollars, and H above 12 or D above 
 passes them). With --data-center the price of that data center counts, and a data center without one now is
 refused; prices --gpu lists the data centers with a price now. Without --yes it only prints the plan. wait removes
 the pod at its limit unless --keep-on-timeout is given and a watchdog polls for the pod, and says whether the SSH
-port refused or did not answer.
+port refused or did not answer. --serve-port also asks a public TCP port for that port of the pod, and status then
+prints `serve address: http://IP:PORT` once the pod's answer maps it.
 Each pod has a record in results/rent/pods/NAME.json of the main checkout ~/dev/devobot, and every command refuses
 to run from any other copy of this file; remove prints `removed: pod ID is gone` only after the proof.
 """
@@ -558,6 +560,8 @@ def create_body(args: argparse.Namespace) -> dict:
     body = {'name': args.name, 'image': args.image, 'cloud': args.cloud, 'gpu': {'id': args.gpu, 'count': 1},
             'disk': args.disk_gb, 'mounts': {'persistent': {'size': args.volume_gb, 'path': '/workspace'}},
             'ports': ['22/tcp'], 'startSsh': True}
+    if args.serve_port is not None:
+        body['ports'].append(f'{args.serve_port}/tcp')
     if args.data_center is not None:
         body['dataCenterIds'] = [args.data_center]
     return body
@@ -599,6 +603,8 @@ def plan_and_create(args: argparse.Namespace) -> int:
     dc = args.data_center
     if dc is not None and not DATA_CENTER.fullmatch(dc):
         refuse(f'--data-center {dc!r}: a data center id has the form EUR-IS-5 (see prices --gpu)')
+    if args.serve_port is not None and not (0 < args.serve_port < 65536 and args.serve_port != 22):
+        refuse(f'--serve-port {args.serve_port}: give a TCP port from 1 to 65535 other than 22')
     path = record_path(args.name)
     if path.exists():
         refuse(f'a record {path} exists; choose a new name')
@@ -648,6 +654,8 @@ def plan_and_create(args: argparse.Namespace) -> int:
           f'  cost at {hours:g} h  {cost:.2f} dollars\n'
           f'  ceiling      {dollars:.2f} dollars (the watchdog removes the pod above it or after {hours:g} h)\n'
           f'  balance      {balance:.2f} dollars now, {balance - dollars:.2f} after the ceiling', flush=True)
+    if args.serve_port is not None:
+        print(f'  serve port   {args.serve_port}/tcp beside 22/tcp; status prints its public address', flush=True)
     if not args.yes:
         print('dry run: nothing was created')
         return 0
@@ -798,6 +806,25 @@ def ssh_address(direct) -> tuple[str, int] | None:
     return str(direct['host']), port
 
 
+def serve_addresses(pod: dict) -> list[tuple[int, str, int]]:
+    """For each other TCP port the pod asked for, its public address once the answer maps it: runtime.ports holds
+    {private, public, type, ip} as it does for 22 (api.md), checked the way ssh_address checks ssh.direct; like
+    there, a port given as a string of digits is taken too."""
+    asked = [int(p.split('/')[0]) for p in pod.get('ports') or [] if isinstance(p, str)
+             and re.fullmatch(r'[0-9]{1,5}/tcp', p) and p != '22/tcp']
+    runtime = pod.get('runtime') if isinstance(pod.get('runtime'), dict) else {}
+    found = []
+    for port in asked:
+        for entry in runtime.get('ports') or []:
+            if (isinstance(entry, dict) and str(entry.get('private')) == str(port) and entry.get('type') == 'tcp'
+                    and isinstance(entry.get('ip'), str)):
+                address = ssh_address({'host': entry.get('ip'), 'port': entry.get('public')})
+                if address:
+                    found.append((port, *address))
+                    break
+    return found
+
+
 def tcp_check(host: str, port: int) -> str:
     """'open', 'refused' (the host answers, nothing listens), 'timed out' (no answer within TCP_SECONDS), or
     'unreachable' for any other error of the connect: no route, a name that does not resolve, a reset."""
@@ -946,6 +973,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f'pod {pod_id} {pod.get("status")} in data center '
               f'{record.get("data_center") or data_center_of(pod) or "not known"}, '
               f'up {"-" if uptime is None else f"{uptime / 60:.0f} min"}, {money(live)} dollars per hour')
+        for _, host, port in serve_addresses(pod):
+            print(f'serve address: http://{host}:{port}')
     left = (deadline - at).total_seconds() / 60
     print(f'estimated spend {spend(record, at, live):.2f} of {dollars:.2f} dollars, {left:.0f} min to the deadline '
           f'{iso(deadline)}' + (f', removed {record["removed"]}' if record.get('removed') else ''))
@@ -1229,6 +1258,7 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument('--volume-gb', type=int, default=150)
     c.add_argument('--disk-gb', type=int, default=50)
     c.add_argument('--data-center', help='one data center id from prices --gpu; without it the scheduler chooses')
+    c.add_argument('--serve-port', type=int, help='also ask a public TCP port for this port of the pod, beside 22')
     c.add_argument('--yes', action='store_true', help='create the pod; without it only the plan is printed')
     c.set_defaults(fn=cmd_create)
     w = sub.add_parser('wait', allow_abbrev=False,

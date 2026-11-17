@@ -335,7 +335,7 @@ def test_no_flag_of_create_reaches_the_ceilings(lab, capsys):
     options = {o for a in rp.parser()._subparsers._group_actions[0].choices['create']._actions
                for o in a.option_strings}
     assert options == {'-h', '--help', '--name', '--gpu', '--max-hours', '--max-dollars', '--cloud', '--image',
-                       '--volume-gb', '--disk-gb', '--data-center', '--yes'}
+                       '--volume-gb', '--disk-gb', '--data-center', '--serve-port', '--yes'}
     failed([*create_argv(), '--cloud', 'COMMUNITY'])
     assert 'COMMUNITY' in capsys.readouterr().err and lab['cloud'].calls == []
 
@@ -450,6 +450,26 @@ def test_the_create_body_is_the_checked_sequence_without_env(lab):
         assert body[key] == value, key
     assert 'env' not in body and 'queue' not in body and 'dataCenterIds' not in body
     assert posts[0]['headers']['Content-Type'] == 'application/json'
+
+
+def test_create_with_a_serve_port_asks_that_tcp_port_beside_ssh_and_nothing_else(lab):
+    created(lab, '--serve-port', '8000', '--yes')
+    [post] = lab['cloud'].requests('POST', '/v2/pods')
+    assert post['body'] == {**CHECKED_BODY, 'ports': ['22/tcp', '8000/tcp']}
+
+
+def test_the_dry_run_names_the_serve_port_only_when_one_is_asked(lab, capsys):
+    assert rp.main(create_argv()) == 0
+    assert 'serve port' not in capsys.readouterr().out
+    assert rp.main([*create_argv(), '--serve-port', '8000']) == 0
+    assert '  serve port   8000/tcp beside 22/tcp' in capsys.readouterr().out
+    no_create(lab)
+
+
+@pytest.mark.parametrize('port', ['22', '0', '65536'])
+def test_create_refuses_a_serve_port_that_is_ssh_or_no_port(lab, port):
+    assert 'serve-port' in failed([*create_argv(), '--serve-port', port, '--yes'])
+    no_create(lab)
 
 
 def test_the_queries_are_the_ones_measured(lab):
@@ -812,6 +832,32 @@ def test_status_shows_the_spend_and_the_minutes_left(lab, capsys):
     assert 'RUNNING' in out and 'up 30 min' in out and '1.09 dollars per hour' in out
     assert f'spend {spend:.2f} of 10.00 dollars' in out and '120 min to the deadline' in out
     assert 'balance 150.00' in out
+
+
+def test_status_prints_the_serve_address_once_the_answer_maps_the_port(lab, capsys):
+    make_record(lab)
+    pod = lab['cloud'].add_pod('pod1', 'RUNNING')
+    pod['ports'] = ['22/tcp', '8000/tcp']
+    pod['runtime'] = {'uptime': 600, 'ports': [{'private': 22, 'public': 34446, 'type': 'tcp', 'ip': '195.26.233.3'}]}
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    assert 'serve address' not in capsys.readouterr().out
+    pod['runtime']['ports'].append({'private': 8000, 'public': 41234, 'type': 'tcp', 'ip': '195.26.233.3'})
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith('serve address')]
+    assert lines == ['serve address: http://195.26.233.3:41234']
+    pod['runtime']['ports'][-1].update(private='8000', public='41234')
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith('serve address')]
+    assert lines == ['serve address: http://195.26.233.3:41234']
+
+
+def test_status_prints_no_serve_address_for_a_pod_with_ssh_only(lab, capsys):
+    make_record(lab)
+    pod = lab['cloud'].add_pod('pod1', 'RUNNING')
+    pod['ports'] = ['22/tcp']
+    pod['runtime'] = {'uptime': 600, 'ports': [{'private': 22, 'public': 34446, 'type': 'tcp', 'ip': '195.26.233.3'}]}
+    assert rp.main(['status', '--name', 'train-1']) == 0
+    assert 'serve address' not in capsys.readouterr().out
 
 
 SSH_AT = {'host': '195.26.233.3', 'port': 34446, 'user': 'root'}

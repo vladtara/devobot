@@ -31,11 +31,21 @@ Outputs under the working folder, per arm: calls.jsonl, sessions.jsonl, tools/<s
 summary.json; run_meta.json and results.tar.gz at the top.
 The roots come from DEVOBOT_KAGGLE_INPUT, DEVOBOT_KAGGLE_WORKING and DEVOBOT_TMP, and DEVOBOT_TEACHER_API_BASE
 sends every arm to another endpoint, so the tests can run the kernel against a local stand-in for the model.
+
+A served run (run.json has "served": {base, model}) sends its one arm to a vLLM server the controller started on a
+rented card, as the scorer's harness sends its calls to its own server: model openai/<id>, the server's base and
+token, no router pins, no budget guard. The token is served_token.txt of the run dataset, whose sha256 the push tool
+writes into EXPECTED_TOKEN_SHA256; it takes the key's place everywhere the key is withheld. A served run never reads
+TEACHER_API_KEY and refuses a mounted devobot-teacher-key. Before any session GET <base>/models must list the id. Each
+call row also holds sent_params, the parameters LiteLLM sent, in the form of the eval kernel's request records, and
+each session row the agent loop's own ending (agent: its error and whether submit_patch ran), which verification
+would otherwise overwrite.
 """
 
 import asyncio
 import contextvars
 import glob
+import http.client
 import importlib
 import io
 import json
@@ -49,6 +59,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -118,6 +130,17 @@ PIP_OPTIONS = tuple(json.loads(os.environ.get('DEVOBOT_PIP_OPTIONS', '[]')))
 KEEP_INSTALLS = os.environ.get('DEVOBOT_KEEP_INSTALLS') == '1'
 # tools/kaggle_teacher.py writes the sha256 of the uploaded run.json here in the copy it pushes.
 EXPECTED_RUN_SHA256 = ''
+# And, for a served run, the sha256 of the uploaded served_token.txt.
+EXPECTED_TOKEN_SHA256 = ''
+SERVED_TOKEN_FILE = 'served_token.txt'
+SERVED_BASE = re.compile(r'http://[A-Za-z0-9.-]+:[0-9]{1,5}/v1'
+                         r'|https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*/v1')
+SERVED_MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+# The statuses the harness's retry plugin retries (adk_eval_core/plugins/retry_plugin.py) and its delays.
+SERVED_RETRY_STATUSES = (429, 500, 502, 503, 504)
+SERVED_RETRY_SECONDS = (3, 6, 12, 24, 48)
+# LiteLLM's optional params as the eval kernel records them, without what is not a sampling field.
+SENT_PARAMS_SKIP = ('tools', 'api_key', 'headers', 'extra_headers')
 
 
 def log(msg: str) -> None:
@@ -1038,13 +1061,36 @@ def one_mount(name: str) -> Path:
     return mounts[0]
 
 
+def served_arm(model_id: str) -> dict:
+    """The one arm of a served run, as tools/kaggle_teacher.py builds it: no router pins, no prices."""
+    return {'name': f'served-{model_id}', 'model': f'openai/{model_id}', 'price_in': 0, 'price_out': 0}
+
+
+def served_problems(cfg: dict) -> list[str]:
+    served = cfg['served']
+    if not isinstance(served, dict) or set(served) != {'base', 'model'}:
+        return ['served must be {"base": ..., "model": ...}']
+    problems = []
+    if not isinstance(served['base'], str) or not SERVED_BASE.fullmatch(served['base']):
+        problems.append(f'served base {served["base"]!r}: expected http://HOST:PORT/v1 or https://.../v1')
+    if not isinstance(served['model'], str) or not SERVED_MODEL.fullmatch(served['model']):
+        problems.append(f'served model {served["model"]!r}: use letters, digits, dot, underscore, hyphen')
+    elif cfg.get('arms') != [served_arm(served['model'])]:
+        problems.append(f'a served run has exactly the arm {served_arm(served["model"])}')
+    if 'budget_usd' in cfg:
+        problems.append('a served run has no budget_usd: no dollar guard stops it')
+    return problems
+
+
 def checked_run(cfg: dict) -> dict:
     """run.json with every key the kernel relies on checked; refuses the run on the first problem."""
     problems = []
     if not isinstance(cfg.get('label'), str) or not LABEL.fullmatch(cfg['label']):
         problems.append(f'label {cfg.get("label")!r}: use letters, digits, dot, underscore, hyphen')
     arms = cfg.get('arms')
-    if not isinstance(arms, list) or not arms or not all(isinstance(a, dict) for a in arms):
+    if 'served' in cfg:
+        problems += served_problems(cfg)
+    elif not isinstance(arms, list) or not arms or not all(isinstance(a, dict) for a in arms):
         problems.append('arms must be a non-empty list of objects')
     else:
         problems += [p for arm in arms for p in arm_problems(arm)]
@@ -1058,7 +1104,7 @@ def checked_run(cfg: dict) -> dict:
         if not isinstance(cfg.get(key), int) or isinstance(cfg.get(key), bool) or cfg[key] < 1:
             problems.append(f'{key} must be a whole number of at least 1, not {cfg.get(key)!r}')
     budget = cfg.get('budget_usd')
-    if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0:
+    if 'served' not in cfg and (not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0):
         problems.append(f'budget_usd must be a positive number of dollars, not {budget!r}')
     minutes = cfg.get('max_time_minutes')
     if minutes is not None and (not isinstance(minutes, (int, float)) or minutes <= 0):
@@ -1115,6 +1161,46 @@ def read_key() -> tuple[str, str]:
     refuse('no key: attach the secret TEACHER_API_KEY to this kernel or mount devobot-teacher-key with key.txt')
 
 
+def served_token(path: Path) -> str:
+    """The token of the rented server: the one line of served_token.txt. No message shows any of it."""
+    try:
+        lines = path.read_text().strip().splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        refuse(f'cannot read {path.name}: {type(e).__name__}')
+    if len(lines) != 1 or not lines[0].strip() or any(c.isspace() for c in lines[0].strip()):
+        refuse(f'{path.name} must hold one line without spaces')
+    return lines[0].strip()
+
+
+def served_check(base: str, model_id: str, token: str) -> None:
+    """GET <base>/models with the token before any session: the served id must be listed. A status or a lost
+    connection that the harness's retry plugin retries is tried again after its delays; anything else refuses."""
+    url = base.rstrip('/') + '/models'
+    request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
+    for attempt, delay in enumerate((*SERVED_RETRY_SECONDS, None)):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                listing = json.loads(response.read())
+            break
+        except urllib.error.HTTPError as e:
+            if e.code not in SERVED_RETRY_STATUSES or delay is None:
+                refuse(f'GET {url} answered {e.code}')
+            why = f'answered {e.code}'
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            if delay is None:
+                refuse(f'GET {url} failed: {type(e).__name__}: {getattr(e, "reason", e)}')
+            why = f'failed: {type(e).__name__}'
+        except ValueError:
+            refuse(f'GET {url} answered with a body that is not JSON')
+        log(f'served check: GET {url} {why}; try {attempt + 2} in {delay} s')
+        time.sleep(delay)
+    data = listing.get('data') if isinstance(listing, dict) else None
+    ids = [m.get('id') for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+    if model_id not in ids:
+        refuse(f'GET {url} does not list the served model {model_id!r}; it lists {ids}')
+    log(f'served check: {url} lists {model_id!r} among {ids}')
+
+
 for gold in GOLD_DATASETS:
     if dataset_mounts(gold):
         refuse(f'{gold} is mounted; the agent\'s commands could read the gold patches')
@@ -1125,8 +1211,16 @@ TRAIN_DIR = one_mount('devobot-train')
 run_cfg = checked_run(json.loads((RUN_DIR / 'run.json').read_text()))
 label = run_cfg['label']
 ARMS = run_cfg['arms']
-BUDGET = float(run_cfg['budget_usd'])
-ARM_CAP = arm_cap(BUDGET, len(ARMS))
+SERVED = run_cfg.get('served')
+if SERVED:
+    # The teacher's key must never reach the rented server, so it is not even mounted beside the token.
+    if dataset_mounts('devobot-teacher-key'):
+        refuse('devobot-teacher-key is mounted in a served run; push the served run without --key-dataset')
+    guard_run_file(RUN_DIR / SERVED_TOKEN_FILE, EXPECTED_TOKEN_SHA256, log, refuse)
+    BUDGET = ARM_CAP = None
+else:
+    BUDGET = float(run_cfg['budget_usd'])
+    ARM_CAP = arm_cap(BUDGET, len(ARMS))
 log(f'run config: {json.dumps(run_cfg)}')
 
 SWEEP_ARM = run_cfg.get('sweep_arm', 'plain')
@@ -1167,12 +1261,25 @@ TIMEOUT_SECONDS, MAX_TOOL_CALLS, MAX_TIME_MINUTES, MAX_TURNS = read_budgets(run_
 log(f'submission model {DECLARED_MODEL}; budgets: {TIMEOUT_SECONDS}s cmd, {MAX_TOOL_CALLS} calls, '
     f'{MAX_TIME_MINUTES} min, {MAX_TURNS} turns')
 
-KEY, KEY_SOURCE = read_key()
+if SERVED:
+    # The token takes the key's place, so every request, record and log line withholds it as it would the key.
+    KEY, KEY_SOURCE = served_token(RUN_DIR / SERVED_TOKEN_FILE), f'{SERVED_TOKEN_FILE} of the run dataset'
+else:
+    KEY, KEY_SOURCE = read_key()
 if len(KEY) < 8:
     refuse(f'the key from {KEY_SOURCE} has {len(KEY)} characters, too few for a key')
 sys.stdout.secret = sys.stderr.secret = KEY
 log(f'key from {KEY_SOURCE}, length {len(KEY)}')
-if API_BASE:
+if SERVED:
+    from adk_submission.resolvers.generation import install_litellm_reasoning_patch  # noqa: E402
+
+    # The scorer's registry installs it before it builds its models (adk_submission/server.py).
+    install_litellm_reasoning_patch()
+    if API_BASE:
+        log('DEVOBOT_TEACHER_API_BASE is not used in a served run')
+    log(f'the arm is sent to {SERVED["base"]}, model {SERVED["model"]}')
+    served_check(SERVED['base'], SERVED['model'], KEY)
+elif API_BASE:
     log(f'every arm is sent to {API_BASE}')
 
 # The session a model call belongs to: (arm, task id, sample). Set around each session, read by the client.
@@ -1264,6 +1371,9 @@ class WireTap(CustomLogger):
             body = (kwargs.get('additional_args') or {}).get('complete_input_dict')
             if isinstance(body, dict):
                 holder['body'] = jsonable({k: body.get(k) for k in ('messages', 'tools')})
+            if SERVED and isinstance(kwargs.get('optional_params'), dict):
+                holder['params'] = jsonable({k: v for k, v in kwargs['optional_params'].items()
+                                             if k not in SENT_PARAMS_SKIP})
         except Exception as e:
             holder['error'] = type(e).__name__
 
@@ -1323,6 +1433,9 @@ def record_call(arm: dict, out: Path, messages, tools, kwargs: dict, response, s
            'latency_s': round(ended - started, 3), 'end_ts': round(ended, 3), 'dollars': charge['dollars'],
            'cost_source': charge['cost_source'], 'model': kwargs.get('model'),
            'request_source': 'sent' if body else 'harness'}
+    if SERVED:
+        # What LiteLLM sent, in the form of the eval kernel's request records, to compare with the scorer's call.
+        row['sent_params'] = wire.get('params')
     append_line(out / 'calls.jsonl', row)
     stats = STATS[arm_name]
     stats[f'{kind}_calls'] += 1
@@ -1334,10 +1447,12 @@ class RecordingClient(LiteLLMClient):
 
     def __init__(self, arm: dict, out: Path):
         super().__init__()
-        self.arm, self.out, self.pins = arm, out, arm_extra_body(arm)
+        # A served call goes as the scorer's goes: no router pins.
+        self.arm, self.out, self.pins = arm, out, {} if SERVED else arm_extra_body(arm)
 
     async def acompletion(self, model, messages, tools, **kwargs):
-        kwargs['extra_body'] = {**(kwargs.get('extra_body') or {}), **self.pins}
+        if self.pins:
+            kwargs['extra_body'] = {**(kwargs.get('extra_body') or {}), **self.pins}
         # An agent command can print key.txt, and a model can echo what it read; neither goes back out.
         clean = withhold(messages, KEY)
         if clean is not messages:
@@ -1386,6 +1501,16 @@ class TeacherEvaluator(Evaluator):
         earlier = [finished(a['name']) for a in ARMS[:next(i for i, a in enumerate(ARMS) if a is self.arm)]]
         return guard_mean(finished(self.arm['name']), earlier)
 
+    async def _run_agent_sandbox(self, *args, **kwargs):
+        patch, agent_error, trace = await super()._run_agent_sandbox(*args, **kwargs)
+        # Verification overwrites TaskResult.error whenever the session left a patch, so how the agent loop ended
+        # (its time cap, call limit, turn limit, an exception, or none) is kept from here for served-report.
+        session = SESSIONS.get(CURRENT.get())
+        if session is not None:
+            session['agent'] = {'error': str(agent_error)[:300] if agent_error else None,
+                                'patch_submitted': bool(getattr(kwargs.get('context'), 'patch_submitted', False))}
+        return patch, agent_error, trace
+
     def session_row(self, task, session: dict, **fields) -> dict:
         return {'task': task.instance_id, 'sample': self.sample, 'repo': task.repo,
                 'base_commit': getattr(task, 'base_commit', None), 'dollars': round(session['dollars'], 6),
@@ -1394,12 +1519,13 @@ class TeacherEvaluator(Evaluator):
     async def evaluate_task(self, task, *args, **kwargs):
         name = self.arm['name']
         session = SESSIONS.setdefault((name, task.instance_id, self.sample), new_session())
-        while self.expected_mean() is None and self.running > 0:
+        # A served arm costs nothing here; waiting for a mean of priced sessions would run its sessions one by one.
+        while not SERVED and self.expected_mean() is None and self.running > 0:
             await asyncio.sleep(2)
         mean = self.expected_mean() or 0.0
         arm_spent = STATS[name]['dollars']
-        if self.arm.get('stopped') is None and not session_allowed(arm_spent, SPENT['dollars'], mean, ARM_CAP, BUDGET,
-                                                                   self.running):
+        if not SERVED and self.arm.get('stopped') is None and not session_allowed(
+                arm_spent, SPENT['dollars'], mean, ARM_CAP, BUDGET, self.running):
             self.arm['stopped'] = (f'budget: {arm_spent:.4f} dollars spent of the arm\'s {ARM_CAP:g} '
                                    f'({SPENT["dollars"]:.4f} of the run\'s {BUDGET:g}), {self.running} sessions '
                                    f'running and a mean session of {mean:.4f} leave no room')
@@ -1436,6 +1562,12 @@ class TeacherEvaluator(Evaluator):
             else:
                 error = getattr(result, 'error', None) if result is not None else 'raised'
                 extra = {'install_seconds': install['seconds']} if install is not None else {}
+                if SERVED:
+                    # The harness's own counts and the patch, for how the session ended (served-report).
+                    extra.update(tool_calls=getattr(result, 'tool_calls', None),
+                                 llm_calls=getattr(result, 'total_llm_calls', None),
+                                 patch_chars=len(getattr(result, 'agent_patch', None) or '')
+                                 if result is not None else None, agent=session.get('agent'))
                 append_line(self.out / 'sessions.jsonl', self.session_row(
                     task, session, resolved=bool(getattr(result, 'resolved', False)), skipped=None,
                     error=str(error)[:300] if error else None, model_error=session['model_error'],
@@ -1448,8 +1580,14 @@ class TeacherEvaluator(Evaluator):
 
 
 def arm_registry(arm: dict, out: Path) -> ModelRegistry:
-    extra = {'api_base': API_BASE} if API_BASE else {}
     models = ModelRegistry()
+    if SERVED:
+        # The arguments the scorer's registry gives LiteLlm for its own vLLM server (create_model_registry of
+        # adk_submission/server.py); the client only records, it adds nothing to a request.
+        models.register(DECLARED_MODEL, LiteLlm(model=arm['model'], api_base=SERVED['base'], api_key=KEY,
+                                                llm_client=RecordingClient(arm, out)))
+        return models
+    extra = {'api_base': API_BASE} if API_BASE else {}
     models.register(DECLARED_MODEL, LiteLlm(model=arm['model'], api_key=KEY, num_retries=5,
                                             llm_client=RecordingClient(arm, out), **extra))
     return models
@@ -1496,8 +1634,9 @@ def arm_summary(arm: dict, wall_s: float, failure: str | None) -> dict:
         rows = [json.loads(line) for line in sessions_file.read_text().splitlines() if line.strip()]
     ran = [r for r in rows if not r.get('skipped')]
     stats = STATS[arm['name']]
-    return {'arm': arm['name'], 'model': arm['model'], 'provider': arm['provider'],
-            'quantization': arm['quantization'], 'reasoning': arm['reasoning'], 'cap_usd': round(ARM_CAP, 6),
+    return {'arm': arm['name'], 'model': arm['model'], 'provider': arm.get('provider'),
+            'quantization': arm.get('quantization'), 'reasoning': arm.get('reasoning'),
+            'cap_usd': None if ARM_CAP is None else round(ARM_CAP, 6),
             'sessions': len(ran),
             'skipped_sessions': sum(1 for r in rows if r.get('skipped') and r.get('skipped') != 'install'),
             'install_skipped': sum(1 for r in rows if r.get('skipped') == 'install'),
@@ -1579,8 +1718,8 @@ for arm in ARMS:
         f'not run by the budget guard, {summary["install_skipped"]} for a failed install, {summary["failed_sessions"]} failed on a model call ({summary["transient_model_errors"]} '
         f'transient model errors recovered), {summary["calls"]} calls '
         f'({summary["thought_calls"]} with thought text, {summary["unrecorded_calls"]} not recorded), '
-        f'{summary["dollars"]:.4f} of {ARM_CAP:g} dollars ({summary["cost_fallback_calls"]} calls priced by '
-        f'fallback)')
+        f'{summary["dollars"]:.4f} {"dollars, no cap" if ARM_CAP is None else f"of {ARM_CAP:g} dollars"} '
+        f'({summary["cost_fallback_calls"]} calls priced by fallback)')
 
 for install in INSTALLS.values():
     drop_place(install['place'], KEEP_INSTALLS)

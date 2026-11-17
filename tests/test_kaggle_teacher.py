@@ -1240,3 +1240,515 @@ def test_the_install_step_of_the_teacher_sees_neither_key_and_leaves_no_folder(d
     assert not list((deps_run['tmp'] / 'tmp' / 'installs').iterdir())
     for path in (p for p in deps_run['working'].rglob('*') if p.is_file()):
         assert KEY.encode() not in path.read_bytes(), path
+
+
+# Served runs: the harness against a vLLM server on a rented card
+
+
+TOKEN = 'served-token-0123456789abcdef'
+MADE_UP_TEACHER_KEY = 'made-up-teacher-key-7777'
+G31_ENTRY = ROOT / 'candidates' / 'v3-cap39'
+E4B_ENTRY = ROOT / 'candidates' / 'e4b-t0v3'
+# The params of results/kaggle/probe16-on/output/results/requests/request_0000.json, a call the eval kernel recorded
+# on Kaggle with the organizers' build for the sampling file of the 31B entry (names and values only).
+SCORER_31B_PARAMS = {'temperature': 0.2, 'top_p': 0.95, 'max_completion_tokens': 5120,
+                     'extra_body': {'chat_template_kwargs': {'enable_thinking': True}, 'thinking_token_budget': 2048,
+                                    'top_k': 64.0}}
+# The same for the E4B entry's sampling file (thinking_budget 0), from apply_thinking_config_to_model of
+# adk_submission/resolvers/generation.py: thinking off and no thinking_token_budget. No scorer record exists.
+E4B_PARAMS = {'temperature': 0.2, 'top_p': 0.95, 'max_completion_tokens': 4096,
+              'extra_body': {'chat_template_kwargs': {'enable_thinking': False}, 'top_k': 64.0}}
+ROUTER_PINS = ('provider', 'reasoning', 'usage')
+# Imported only by read_key; a served run must never get there.
+KAGGLE_SECRETS_STUB = '''import os
+from pathlib import Path
+
+Path(os.environ['DEVOBOT_SECRETS_MARKER']).write_text('read_key was reached')
+
+
+class UserSecretsClient:
+    def get_secret(self, name):
+        return os.environ.get('TEACHER_API_KEY')
+'''
+
+
+class ServedStandIn(BaseHTTPRequestHandler):
+    """A vLLM server behind a token: GET /v1/models lists `listed`, after `models_fail` answers of 503; chat
+    completions fix the task in three calls (edit, submit, a closing text) with vLLM's usage and no cost."""
+
+    seen: list = []
+    listed = ('g31a', 'gemma-base')
+    models_fail = 0
+    models_garbled = 0
+
+    def reply(self, status: int, payload: dict) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authorised(self) -> bool:
+        if self.headers.get('Authorization') == f'Bearer {TOKEN}':
+            return True
+        self.reply(401, {'error': 'Unauthorized'})
+        return False
+
+    def do_GET(self):
+        cls = type(self)
+        cls.seen.append({'method': 'GET', 'path': self.path, 'auth': self.headers.get('Authorization')})
+        if not self.authorised():
+            return
+        if cls.models_garbled > 0:
+            # A proxy that answers without a status line: http.client raises BadStatusLine, not an OSError.
+            cls.models_garbled -= 1
+            self.wfile.write(b'garbled\r\n')
+            self.close_connection = True
+            return
+        if cls.models_fail > 0:
+            cls.models_fail -= 1
+            self.reply(503, {'error': 'starting'})
+            return
+        self.reply(200, {'object': 'list', 'data': [{'id': i, 'object': 'model'} for i in cls.listed]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        type(self).seen.append({'method': 'POST', 'path': self.path, 'body': body,
+                                'auth': self.headers.get('Authorization')})
+        if not self.authorised():
+            return
+        messages = body['messages']
+        done = any(m.get('role') == 'tool' and 'patch_size' in str(m.get('content')) for m in messages)
+        edited = any(m.get('role') == 'tool' for m in messages)
+        if done or messages[-1].get('role') != 'tool' and edited:
+            message, reason = {'role': 'assistant', 'content': 'The patch is submitted.'}, 'stop'
+        elif edited:
+            message, reason = {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'call_b', 'type': 'function', 'function': {'name': 'submit_patch', 'arguments': '{}'}}]}, \
+                'tool_calls'
+        else:
+            message, reason = {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'call_a', 'type': 'function', 'function': {'name': 'edit_file', 'arguments': json.dumps(
+                    {'filepath': 'devset_synth_flat/__init__.py', 'old_string': 'return 41',
+                     'new_string': 'return 42'})}}]}, 'tool_calls'
+        self.reply(200, {'id': f'r{len(type(self).seen)}', 'object': 'chat.completion', 'created': 1,
+                         'model': body['model'], 'usage': {'prompt_tokens': 900, 'completion_tokens': 40,
+                                                           'total_tokens': 940},
+                         'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]})
+
+    def log_message(self, *args):
+        pass
+
+
+def served_kernel_run(tmp: Path, entry: Path, model_id: str = 'g31a', listed=('g31a', 'gemma-base'),
+                      models_fail: int = 0, token_sha: str | None = None, key_dataset: bool = False,
+                      models_garbled: int = 0) -> dict:
+    """The kernel script on one synthetic task as a served run against ServedStandIn, with the run.json the launcher
+    writes; token_sha None stamps the sha256 of the mounted token file, '' leaves the guard line as it is."""
+    owned = tmp / 'input' / 'datasets' / 'own'
+    task = synthetic_task(tmp / 'repos' / 'synth__flat-1', 'synth__flat-1')
+    hashes = train_dataset(owned / 'devobot-train', [task[0]], {'synth__flat-1': task[1]})
+    runs = owned / 'devobot-teacher-runs'
+    runs.mkdir(parents=True)
+    zip_dir(entry, runs / 'submission.zip')
+    handler = type('Served', (ServedStandIn,), {'seen': [], 'listed': tuple(listed), 'models_fail': models_fail,
+                                                'models_garbled': models_garbled})
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_port}/v1'
+    run_cfg = {'label': 'served-dry', 'arms': [kt.served_arm(model_id)], 'task_ids': ['synth__flat-1'], 'samples': 1,
+               'seed': 0, 'concurrency': 1, 'sweep_arm': 'plain', **hashes,
+               'served': {'base': base, 'model': model_id}}
+    (runs / 'run.json').write_text(json.dumps(run_cfg, indent=1))
+    (runs / 'served_token.txt').write_text(TOKEN + '\n')
+    if key_dataset:
+        (owned / 'devobot-teacher-key').mkdir()
+        (owned / 'devobot-teacher-key' / 'key.txt').write_text(MADE_UP_TEACHER_KEY + '\n')
+    stub = tmp / 'stub'
+    stub.mkdir()
+    (stub / 'sitecustomize.py').write_text(LOCAL_LITELLM_STUB)
+    (stub / 'kaggle_secrets.py').write_text(KAGGLE_SECRETS_STUB)
+    script = tmp / 'kernel' / 'teacher.py'
+    script.parent.mkdir()
+    text = TEACHER.read_text()
+    if token_sha != '':
+        sha = token_sha or hashlib.sha256((runs / 'served_token.txt').read_bytes()).hexdigest()
+        text = kt.stamp_token_sha(text, sha, TEACHER)
+    script.write_text(text)
+    marker = tmp / 'secrets-marker'
+    env = {k: v for k, v in os.environ.items() if k != 'DEVOBOT_TEACHER_API_BASE'}
+    env.update({'DEVOBOT_KAGGLE_INPUT': str(tmp / 'input'), 'DEVOBOT_KAGGLE_WORKING': str(tmp / 'working'),
+                'DEVOBOT_TMP': str(tmp / 'tmp'), 'PYTHONPATH': str(stub), 'TEACHER_API_KEY': MADE_UP_TEACHER_KEY,
+                'DEVOBOT_SECRETS_MARKER': str(marker)})
+    try:
+        run = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=900)
+    finally:
+        server.shutdown()
+    return {'run': run, 'working': tmp / 'working', 'seen': list(handler.seen), 'marker': marker, 'base': base,
+            'arm': tmp / 'working' / f'served-{model_id}'}
+
+
+@pytest.fixture(scope='module')
+def served_31b(tmp_path_factory):
+    return served_kernel_run(tmp_path_factory.mktemp('served-31b'), G31_ENTRY, models_fail=1)
+
+
+@pytest.fixture(scope='module')
+def served_e4b(tmp_path_factory):
+    return served_kernel_run(tmp_path_factory.mktemp('served-e4b'), E4B_ENTRY, model_id='e4b1',
+                             listed=('e4b1', 'gemma-e4b'), models_garbled=1)
+
+
+def all_output_bytes(result: dict) -> list[tuple[str, bytes]]:
+    """Every file of the working folder, every member of results.tar.gz, and the kernel's log."""
+    working, run = result['working'], result['run']
+    found = [(str(p), p.read_bytes()) for p in working.rglob('*') if p.is_file()]
+    if (working / 'results.tar.gz').is_file():
+        with tarfile.open(working / 'results.tar.gz') as tar:
+            found += [(m.name, tar.extractfile(m).read()) for m in tar.getmembers() if m.isfile()]
+    return found + [('stdout', run.stdout.encode()), ('stderr', run.stderr.encode())]
+
+
+def flat_body(params: dict) -> dict:
+    """The JSON body fields of a call's params: the OpenAI client merges extra_body into the body."""
+    return {**{k: v for k, v in params.items() if k != 'extra_body'}, **params.get('extra_body', {})}
+
+
+@pytest.mark.parametrize('fixture, expected', [('served_31b', SCORER_31B_PARAMS), ('served_e4b', E4B_PARAMS)])
+def test_a_served_call_carries_the_scorer_parameters_and_no_router_pin(request, fixture, expected):
+    result = request.getfixturevalue(fixture)
+    run = result['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    posts = [s for s in result['seen'] if s['method'] == 'POST']
+    assert len(posts) == 3
+    model_id = result['arm'].name.removeprefix('served-')
+    for post in posts:
+        body = post['body']
+        assert post['path'] == '/v1/chat/completions' and post['auth'] == f'Bearer {TOKEN}'
+        assert body['model'] == model_id and not set(ROUTER_PINS) & set(body)
+        assert {k: v for k, v in body.items() if k not in ('model', 'messages', 'tools')} == flat_body(expected)
+    rows = read_jsonl(result['arm'] / 'calls.jsonl')
+    assert len(rows) == 3 and all(row['sent_params'] == expected for row in rows)
+    assert 'extra_body' not in expected or all(set(row['params']['extra_body']).isdisjoint(ROUTER_PINS) for row in rows)
+
+
+def test_the_31b_parameters_equal_the_recorded_scorer_call_where_it_is_on_disk():
+    recorded = ROOT / 'results' / 'kaggle' / 'probe16-on' / 'output' / 'results' / 'requests' / 'request_0000.json'
+    if not recorded.is_file():
+        pytest.skip('the recorded scorer call is not in this checkout')
+    assert json.loads(recorded.read_text())['params'] == SCORER_31B_PARAMS
+
+
+def test_a_served_run_checks_the_listing_first_and_retries_a_503(served_31b):
+    seen, run = served_31b['seen'], served_31b['run']
+    assert [s['method'] for s in seen[:3]] == ['GET', 'GET', 'POST']
+    assert all(s['path'] == '/v1/models' and s['auth'] == f'Bearer {TOKEN}' for s in seen[:2])
+    assert 'answered 503; try 2 in 3 s' in run.stdout and "lists 'g31a'" in run.stdout
+
+
+def test_a_served_check_retries_an_answer_without_a_status_line(served_e4b):
+    run = served_e4b['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    assert 'failed: BadStatusLine; try 2 in 3 s' in run.stdout and "lists 'e4b1'" in run.stdout
+    assert [s['method'] for s in served_e4b['seen'][:3]] == ['GET', 'GET', 'POST']
+
+
+def test_a_served_run_never_reaches_the_teacher_key(served_31b, served_e4b):
+    for result in (served_31b, served_e4b):
+        assert not result['marker'].exists(), 'read_key was reached in a served run'
+        assert 'key from served_token.txt of the run dataset' in result['run'].stdout
+        for where, data in all_output_bytes(result):
+            assert MADE_UP_TEACHER_KEY.encode() not in data, where
+        for received in result['seen']:
+            assert MADE_UP_TEACHER_KEY not in json.dumps(received)
+
+
+def test_the_teacher_key_is_read_only_on_the_hosted_branch():
+    tree = ast.parse(TEACHER.read_text())
+    reads = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, 'id', None) == 'read_key']
+    assert len(reads) == 1
+    branch = next(n for n in tree.body if isinstance(n, ast.If) and 'read_key()' in ast.unparse(n))
+    assert ast.unparse(branch.test) == 'SERVED' and 'read_key()' not in ast.unparse(branch.body)
+    assert 'read_key()' in ast.unparse(branch.orelse)
+
+
+def test_the_token_reaches_no_output_file_record_or_log_line(served_31b):
+    run, working = served_31b['run'], served_31b['working']
+    assert run.returncode == 0
+    found = all_output_bytes(served_31b)
+    assert any(name.endswith('calls.jsonl') for name, _ in found)
+    for where, data in found:
+        assert TOKEN.encode() not in data, where
+    meta = json.loads((working / 'run_meta.json').read_text())
+    assert meta['run_cfg']['served']['model'] == 'g31a' and meta['key_source'] == 'served_token.txt of the run dataset'
+
+
+def test_a_served_session_row_has_the_harness_counts_and_no_dollar_guard(served_31b):
+    [session] = read_jsonl(served_31b['arm'] / 'sessions.jsonl')
+    assert session['resolved'] is True and session['skipped'] is None and session['calls'] == 3
+    assert session['llm_calls'] == 3 and session['tool_calls'] >= 1 and session['patch_chars'] > 0
+    assert session['agent'] == {'error': None, 'patch_submitted': True}
+    summary = json.loads((served_31b['arm'] / 'summary.json').read_text())
+    assert summary['cap_usd'] is None and summary['stopped'] is None and summary['dollars'] == 0
+    assert 'dollars, no cap' in served_31b['run'].stdout
+
+
+def test_a_served_report_of_a_kernel_run_reads_the_model_s_own_ending(served_31b):
+    report = kt.served_report(served_31b['working'], 'served-g31a', SCORER_31B_PARAMS)
+    [row] = report['sessions']
+    assert row['ending'] == 'submitted' and row['model_calls'] == 3 and row['patch_empty'] is False
+    assert report['sent_params'] == [{'params': SCORER_31B_PARAMS, 'calls': 3, 'differs_from_scorer': []}]
+
+
+def test_a_served_run_refuses_when_the_server_does_not_list_the_model(tmp_path):
+    result = served_kernel_run(tmp_path, G31_ENTRY, listed=('gemma-base', 'other'))
+    run = result['run']
+    assert run.returncode == 1
+    lines = [line for line in run.stdout.splitlines() if 'run refused, nothing run:' in line]
+    assert len(lines) == 1 and "'g31a'" in lines[0] and "['gemma-base', 'other']" in lines[0]
+    assert [s['method'] for s in result['seen']] == ['GET']
+    assert TOKEN not in run.stdout + run.stderr and not result['marker'].exists()
+
+
+def test_a_served_run_refuses_a_stale_token_file_before_the_check_call(tmp_path):
+    result = served_kernel_run(tmp_path, G31_ENTRY, token_sha=hashlib.sha256(b'earlier-token\n').hexdigest())
+    run = result['run']
+    assert run.returncode == 1 and 'run refused, nothing run: the mounted served_token.txt is not the pushed one' \
+        in run.stdout
+    assert result['seen'] == [] and TOKEN not in run.stdout + run.stderr
+
+
+def test_a_served_run_refuses_a_mounted_teacher_key_dataset(tmp_path):
+    result = served_kernel_run(tmp_path, G31_ENTRY, key_dataset=True)
+    run = result['run']
+    assert run.returncode == 1 and 'devobot-teacher-key is mounted in a served run' in run.stdout
+    assert result['seen'] == [] and not result['marker'].exists()
+    assert MADE_UP_TEACHER_KEY not in run.stdout + run.stderr
+
+
+def served_args(lists, token_text=TOKEN + '\n', base='http://203.0.113.7:41234/v1', model='g31a', submission=None,
+                kernel='devobot-served', **flags) -> list[str]:
+    (lists['tmp'] / 'tasks.txt').write_text('o__r0-0\n')
+    token_file = lists['tmp'] / 'token.txt'
+    token_file.write_text(token_text)
+    argv = ['run', '--label', 'teacher-x', '--tasks', str(lists['tmp'] / 'tasks.txt'),
+            '--submission', str(submission or lists['tmp'] / 'missing.zip'), '--kernel', kernel,
+            '--served-base', base, '--served-model', model, '--served-token-file', str(token_file)]
+    for flag, value in flags.items():
+        argv += [f'--{flag.replace("_", "-")}', *([] if value is True else [value])]
+    return argv
+
+
+def test_a_served_run_uploads_the_token_only_into_the_run_dataset_and_pins_its_hash(train_lists, monkeypatch,
+                                                                                       tmp_path, capsys):
+    seen, uploaded = [], {}
+    serving = serving_kaggle(seen)
+
+    def fake_kaggle(*args, check=True, capture=False):
+        if args[:2] in (('datasets', 'create'), ('datasets', 'version')):
+            folder = Path(args[args.index('-p') + 1])
+            uploaded.update({p.name: p.read_bytes() for p in folder.iterdir()})
+        return serving(*args, check=check, capture=capture)
+
+    monkeypatch.setattr(kt.ke, 'kaggle', fake_kaggle)
+    zipped = zip_dir(G31_ENTRY, tmp_path / 'submission.zip')
+    kt.main(served_args(train_lists, submission=zipped, concurrency='3'))
+    run_dir = kt.RUNS_DIR / 'teacher-x'
+    run = json.loads((run_dir / 'run.json').read_text())
+    assert run['arms'] == [{'name': 'served-g31a', 'model': 'openai/g31a', 'price_in': 0, 'price_out': 0}]
+    assert run['served'] == {'base': 'http://203.0.113.7:41234/v1', 'model': 'g31a'} and 'budget_usd' not in run
+    assert run['concurrency'] == 3 and run['task_ids'] == ['o__r0-0']
+    assert uploaded['served_token.txt'] == (TOKEN + '\n').encode() and TOKEN.encode() not in uploaded['run.json']
+    assert not (run_dir / 'upload' / 'served_token.txt').exists()
+    push = next(a for a in seen if a[:2] == ('kernels', 'push'))
+    kernel_dir = Path(push[push.index('-p') + 1])
+    text = (kernel_dir / 'teacher.py').read_text()
+    token_sha = hashlib.sha256((TOKEN + '\n').encode()).hexdigest()
+    run_sha = hashlib.sha256(uploaded['run.json']).hexdigest()
+    assert text == TEACHER.read_text().replace(GUARD_LINE, f"EXPECTED_RUN_SHA256 = '{run_sha}'").replace(
+        kt.TOKEN_SHA_LINE, f"EXPECTED_TOKEN_SHA256 = '{token_sha}'")
+    meta = json.loads((kernel_dir / 'kernel-metadata.json').read_text())
+    assert kt.KEY_DATASET not in meta['dataset_sources']
+    out = capsys.readouterr()
+    assert TOKEN not in out.out + out.err
+    for path in (p for p in run_dir.rglob('*') if p.is_file()):
+        assert TOKEN.encode() not in path.read_bytes(), path
+
+
+@pytest.mark.parametrize('change, needle', [
+    ({'arms': 'ARMS'}, '--arms'),
+    ({'budget_usd': '1'}, '--budget-usd'),
+    ({'key_dataset': True}, '--key-dataset'),
+    ({'base': 'http://203.0.113.7/v1'}, '--served-base'),
+    ({'base': 'http://203.0.113.7:8000/v2'}, '--served-base'),
+    ({'model': 'g31a/../x'}, '--served-model'),
+    ({'token_text': 'short\n'}, 'one line'),
+    ({'token_text': f'{TOKEN}\n{TOKEN}\n'}, 'one line'),
+    ({'token_text': f'{TOKEN} more\n'}, 'one line'),
+    ({'max_time_minutes': '10'}, '--max-time-minutes'),
+    ({'kernel': 'devobot-teacher'}, 'devobot-served'),
+    ({'kernel': 'devobot-teacher-b'}, 'devobot-served'),
+], ids=['arms', 'budget', 'key-dataset', 'no-port', 'not-v1', 'model', 'short-token', 'two-lines', 'space',
+        'max-time', 'teacher-kernel', 'teacher-kernel-b'])
+def test_a_served_run_refuses_a_wrong_option_before_any_kaggle_call(train_lists, capsys, change, needle):
+    change = {**change}
+    if change.get('arms') == 'ARMS':
+        change['arms'] = str(train_lists['arms'])
+    with pytest.raises(SystemExit) as exc:
+        kt.main(served_args(train_lists, **change))
+    assert needle in str(exc.value) and TOKEN not in str(exc.value)
+    assert train_lists['calls'] == [] and not (kt.RUNS_DIR / 'teacher-x').exists()
+    out = capsys.readouterr()
+    assert TOKEN not in out.out + out.err
+
+
+@pytest.mark.parametrize('argv', [
+    ['--kernel', 'devobot-served'],
+    ['--kernel', 'devobot-served-g31a'],
+], ids=['served', 'served-suffix'])
+def test_no_hosted_run_or_access_check_goes_to_a_served_kernel(train_lists, argv):
+    with pytest.raises(SystemExit, match='kept for served runs'):
+        kt.main(run_args(train_lists, ['o__r0-0'])[:-2] + argv)
+    with pytest.raises(SystemExit, match='kept for served runs'):
+        kt.main(['access', *argv])
+    assert train_lists['calls'] == []
+
+
+def test_a_served_run_needs_all_three_options_and_a_hosted_run_its_arms_and_budget(train_lists):
+    argv = served_args(train_lists)
+    without_model = argv[:argv.index('--served-model')] + argv[argv.index('--served-model') + 2:]
+    with pytest.raises(SystemExit, match='together'):
+        kt.main(without_model)
+    hosted = run_args(train_lists, ['o__r0-0'])
+    for flag in ('--arms', '--budget-usd'):
+        i = hosted.index(flag)
+        with pytest.raises(SystemExit, match='a hosted run needs --arms and --budget-usd'):
+            kt.main(hosted[:i] + hosted[i + 2:])
+    assert train_lists['calls'] == []
+
+
+def served_call(task, call, tools=(), reason='tool_calls', completion=40, kind='agent', params=None):
+    return {'task': task, 'sample': 0, 'call': call, 'kind': kind, 'shared': 0, 'messages': [],
+            'response_record': {'reasoning': None, 'content': '' if tools else 'text', 'finish_reason': reason,
+                                'tool_calls': [{'name': n, 'arguments': '{}'} for n in tools]},
+            'usage': {'prompt_tokens': 900, 'completion_tokens': completion}, 'latency_s': 1.0, 'dollars': 0.0,
+            'cost_source': 'prices', 'sent_params': params or SCORER_31B_PARAMS}
+
+
+def served_session(task, calls, resolved=False, error=None, model_error=None, tool_calls=None, patch_chars=0,
+                   seconds=60.0, agent='same', submitted=False):
+    """A session row as the kernel writes it. agent is the agent loop's error: 'same' as the result's, as the
+    harness leaves it when the session has no patch; '' none; None a row without the agent part."""
+    row = {'task': task, 'sample': 0, 'repo': 'o/' + task, 'dollars': 0.0, 'calls': calls,
+           'transient_model_errors': 0, 'resolved': resolved, 'skipped': None, 'error': error,
+           'model_error': model_error, 'seconds': seconds, 'tool_calls': tool_calls, 'llm_calls': calls,
+           'patch_chars': patch_chars}
+    if agent is not None:
+        row['agent'] = {'error': error if agent == 'same' else agent or None, 'patch_submitted': submitted}
+    return row
+
+
+def made_up_served_output(out: Path) -> None:
+    """One session for each way the harness ends a session, with the calls that go with it."""
+    nudged = [served_call('nudge', 0, ['edit_file']), *(served_call('nudge', i, reason='stop') for i in range(1, 5))]
+    capped = [served_call('cap', 0, reason='length', completion=5120), served_call('cap', 1, ['run_command']),
+              served_call('cap', 2, kind='compaction', reason='stop', completion=700),
+              served_call('cap', 3, reason='length', completion=5120)]
+    calls = [served_call('own', 0, ['edit_file']), served_call('own', 1, ['submit_patch']),
+             served_call('own', 2, reason='stop', completion=12),
+             *capped,
+             served_call('limit', 0, ['run_command', 'read_file']),
+             served_call('limit', 1, ['run_command', 'edit_file']),
+             *nudged,
+             served_call('fail', 0, ['run_command'], params={**SCORER_31B_PARAMS, 'temperature': 1.0}),
+             served_call('turns', 0, ['run_command'])]
+    sessions = [served_session('own', 3, resolved=True, tool_calls=2, patch_chars=120, seconds=40.0, agent='',
+                               submitted=True),
+                served_session('cap', 4, error='Agent exceeded session timeout (3.9 min)', tool_calls=1),
+                served_session('limit', 2, error='Agent exceeded tool call budget (40 calls)', tool_calls=4,
+                               patch_chars=50),
+                served_session('nudge', 5, error='Agent completed execution without calling submit_patch.',
+                               tool_calls=1),
+                served_session('fail', 1, error='Sandbox execution error: litellm.BadRequestError: 400',
+                               model_error='BadRequestError', tool_calls=1),
+                served_session('turns', 1, error='Agent exceeded turns budget (60 turns)', tool_calls=1),
+                served_session('setup', 0, error='Snapshot file not found: x.tgz', tool_calls=0, agent=None)]
+    write_arm(out, 'served-g31a', sessions, calls)
+
+
+def test_the_served_report_names_each_way_a_session_ended(tmp_path):
+    made_up_served_output(tmp_path)
+    report = kt.served_report(tmp_path, 'served-g31a', SCORER_31B_PARAMS)
+    rows = {r['task']: r for r in report['sessions']}
+    assert {t: r['ending'] for t, r in rows.items()} == {
+        'own': 'submitted', 'cap': 'time cap', 'limit': 'call limit', 'nudge': 'nudge limit', 'fail': 'model error',
+        'turns': 'turn limit', 'setup': 'harness error'}
+    cap = rows['cap']
+    assert cap['length_calls'] == 2 and cap['compaction_completion_tokens'] == [700]
+    assert cap['max_completion_tokens'] == 5120 and cap['patch_empty'] is True and cap['no_tool_calls'] == 2
+    assert rows['limit']['multi_tool_calls'] == 2 and rows['limit']['tool_calls'] == 4
+    assert rows['nudge']['no_tool_calls'] == 4 and rows['own']['patch_empty'] is False
+    totals = report['totals']
+    assert totals['sessions'] == 7 and totals['resolved'] == 1 and totals['compaction_calls'] == 1
+    assert totals['length_calls'] == 2 and totals['multi_tool_calls'] == 2 and totals['max_completion_tokens'] == 5120
+    assert totals['endings'] == {'submitted': 1, 'time cap': 1, 'call limit': 1, 'nudge limit': 1,
+                                 'model error': 1, 'turn limit': 1, 'harness error': 1}
+    assert totals['empty_patches'] == 5 and totals['model_calls'] == 16
+    [same, other] = report['sent_params']
+    assert same['differs_from_scorer'] == [] and same['calls'] == 15
+    assert other['differs_from_scorer'] == ['temperature: sent 1.0, scorer 0.2']
+
+
+CAP = 'Agent exceeded session timeout (3.9 min)'
+LIMIT = 'Agent exceeded tool call budget (40 calls)'
+
+
+@pytest.mark.parametrize('session, ending', [
+    (served_session('a', 6, resolved=True, patch_chars=80, agent=CAP), 'time cap'),
+    (served_session('b', 3, error='Pytest stdout summary indicates zero or no passing tests', patch_chars=80,
+                    agent='', submitted=True), 'submitted'),
+    (served_session('c', 6, error=CAP, model_error='APIConnectionError', patch_chars=80), 'time cap'),
+    (served_session('d', 40, error='Failed to apply agent patch: corrupt patch', patch_chars=80, agent=LIMIT),
+     'call limit'),
+    (served_session('e', 5, resolved=True, patch_chars=80, agent=''), 'nudge limit'),
+    (served_session('f', 2, error='Sandbox execution error: KeyError', agent='same'), 'harness error'),
+    (served_session('g', 2, error='Sandbox execution error: litellm.APIConnectionError', model_error='APIError'),
+     'model error'),
+], ids=['cap-resolved', 'submitted-junit', 'cap-while-retrying', 'limit-patch-fails', 'nudge-resolved',
+        'loop-raised', 'model-raised'])
+def test_the_served_report_reads_the_agent_loop_s_ending_when_verification_overwrote_the_error(tmp_path, session,
+                                                                                                ending):
+    write_arm(tmp_path, 'served-g31a', [session], [served_call(session['task'], 0, ['run_command'])])
+    [row] = kt.served_report(tmp_path, 'served-g31a')['sessions']
+    assert row['ending'] == ending
+
+
+def test_served_report_prints_the_rows_and_writes_its_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(kt, 'RUNS_DIR', tmp_path)
+    out = tmp_path / 'served-x' / 'output'
+    made_up_served_output(out)
+    (out / 'run_meta.json').write_text(json.dumps({'label': 'served-x', 'run_cfg': {
+        'arms': [kt.served_arm('g31a')], 'served': {'base': 'http://203.0.113.7:41234/v1', 'model': 'g31a'}}}))
+    scorer = tmp_path / 'request_0000.json'
+    scorer.write_text(json.dumps({'call': 0, 'model': 'probe', 'messages': [], 'tools': None,
+                                  'params': SCORER_31B_PARAMS}))
+    kt.main(['served-report', '--label', 'served-x', '--scorer-request', str(scorer)])
+    text = capsys.readouterr().out
+    for ending in ('submitted', 'time cap', 'call limit', 'nudge limit', 'model error', 'turn limit'):
+        assert ending in text
+    assert 'totals: 1 of 7 resolved' in text and '2 at the length limit' in text
+    assert "same as the scorer's call" in text and 'temperature: sent 1.0, scorer 0.2' in text
+    assert ('    agent: Sandbox execution error: litellm.BadRequestError: 400; result: Sandbox execution error: '
+            'litellm.BadRequestError: 400; model error: BadRequestError') in text
+    assert '    result: Snapshot file not found: x.tgz' in text
+    written = json.loads((tmp_path / 'served-x' / 'served_report.json').read_text())
+    assert written['label'] == 'served-x' and len(written['sessions']) == 7
+
+
+def test_served_report_refuses_a_hosted_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(kt, 'RUNS_DIR', tmp_path)
+    (tmp_path / 'pilot' / 'output').mkdir(parents=True)
+    (tmp_path / 'pilot' / 'output' / 'run_meta.json').write_text(json.dumps({'run_cfg': {'arms': [arm_entry()]}}))
+    with pytest.raises(SystemExit, match='not a served run'):
+        kt.main(['served-report', '--label', 'pilot'])

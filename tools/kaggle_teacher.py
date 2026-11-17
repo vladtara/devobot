@@ -3,9 +3,12 @@
   python tools/kaggle_teacher.py access --kernel devobot-teacher
   python tools/kaggle_teacher.py run --label L --arms data/train/pilot_arms.json --tasks FILE --submission ZIP \\
       --budget-usd X [--samples 1] [--concurrency 4] [--max-time-minutes M] [--arm deps] --kernel devobot-teacher
+  python tools/kaggle_teacher.py run --label L --served-base http://HOST:PORT/v1 --served-model ID \\
+      --served-token-file FILE --tasks FILE --submission ZIP [--concurrency 3] --kernel devobot-served
   python tools/kaggle_teacher.py status --label L
   python tools/kaggle_teacher.py pull --label L
   python tools/kaggle_teacher.py summarize --label L --token-budget B
+  python tools/kaggle_teacher.py served-report --label L [--scorer-request FILE]
 
 A run is one version of the private dataset <owner>/devobot-teacher-runs (run.json and submission.zip) and one push
 of the CPU kernel notebooks/teacher/teacher.py, which mounts it beside <owner>/devobot-train. `run` refuses a task
@@ -20,6 +23,17 @@ whether a pushed kernel reaches the router and reads the key secret. --key-datas
 the tasks of the sweep arm deps: the kernel installs each task's install lines once, before its first session, and
 every session of the task gets them on its sandbox path; a failed install skips the task's sessions without a model
 call.
+
+A served run sends the harness's calls to a vLLM server on a rented card instead of the router: one arm
+served-<ID> (model openai/<ID>, prices 0, no pins, no dollar guard), built here, so --arms, --budget-usd and
+--key-dataset are refused with it. The token file's content goes into the private run dataset as served_token.txt
+and nowhere else; the pushed kernel copy names its sha256. A served run goes only to a kernel named devobot-served or
+devobot-served-*, and no hosted run or access check goes there: Kaggle attaches a secret to a notebook, not to a
+version, and the agent's commands run as the kernel's user, so a served kernel must be one the teacher key was never
+attached to. --max-time-minutes is refused too, so a served session has the entry's own cap. served-report prints
+per session how it ended (submitted, time cap, call limit, turn limit, nudge limit, model error) and what its calls
+looked like, and the parameters the calls sent, compared with a recorded call of the eval kernel when
+--scorer-request names one.
 
 summarize reads the pulled output and writes results/teacher/<label>/summary.json. Per arm: the verified task ids
 (resolved in a session without a network command), sessions, dollars, the share of calls with thought text in
@@ -38,6 +52,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import statistics
 import sys
@@ -63,6 +78,14 @@ THOUGHT_MAX = 2048
 TASK_CAP = 2
 REPO_CAP = 16
 PATH_ARGUMENTS = ('filepath', 'path', 'file_path')
+SERVED_TOKEN_FILE = 'served_token.txt'
+TOKEN_SHA_LINE = "EXPECTED_TOKEN_SHA256 = ''"
+TOKEN = re.compile(r'[A-Za-z0-9._~+/=-]{16,512}')
+# The forms the kernel takes (SERVED_BASE and SERVED_MODEL of notebooks/teacher/teacher.py).
+SERVED_BASE = re.compile(r'http://[A-Za-z0-9.-]+:[0-9]{1,5}/v1'
+                         r'|https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*/v1')
+SERVED_MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+SERVED_KERNEL = re.compile(r'devobot-served(-[a-z0-9-]+)?')
 
 
 def check_label(label: str) -> str:
@@ -158,7 +181,7 @@ def kernel_metadata(name: str, code_file: str, key_dataset: bool) -> dict:
 
 
 def prepare_kernel(dest: Path, name: str, code_file: str = 'teacher.py', key_dataset: bool = False,
-                   run_sha: str | None = None) -> Path:
+                   run_sha: str | None = None, token_sha: str | None = None) -> Path:
     meta = kernel_metadata(name, code_file, key_dataset)
     if dest.exists():
         shutil.rmtree(dest)
@@ -167,18 +190,87 @@ def prepare_kernel(dest: Path, name: str, code_file: str = 'teacher.py', key_dat
         shutil.copyfile(KERNEL_DIR / code_file, dest / code_file)
     else:
         source = KERNEL_DIR / code_file
-        (dest / code_file).write_text(ke.stamp_run_sha(source.read_text(), run_sha, source))
+        text = ke.stamp_run_sha(source.read_text(), run_sha, source)
+        if token_sha is not None:
+            text = stamp_token_sha(text, token_sha, source)
+        (dest / code_file).write_text(text)
     (dest / 'kernel-metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
     return dest
+
+
+def served_arm(model_id: str) -> dict:
+    """The one arm of a served run; the kernel refuses a run.json whose arms are not exactly this."""
+    return {'name': f'served-{model_id}', 'model': f'openai/{model_id}', 'price_in': 0, 'price_out': 0}
+
+
+def read_token(path: Path) -> bytes:
+    """The bytes of the token file, checked; no message shows any of the token."""
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise SystemExit(f'--served-token-file {path}: {type(e).__name__}: {e.strerror}')
+    lines = data.decode('utf-8', 'replace').strip().splitlines()
+    if len(lines) != 1 or not TOKEN.fullmatch(lines[0].strip()):
+        raise SystemExit(f'--served-token-file {path}: expected one line of 16 to 512 letters, digits or ._~+/=-')
+    return data
+
+
+def served_options(args: argparse.Namespace) -> dict | None:
+    """The served part of run.json, or None for a hosted run; refuses a mix of the two."""
+    given = [args.served_base, args.served_model, args.served_token_file]
+    if not any(v is not None for v in given):
+        if args.arms is None or args.budget_usd is None:
+            raise SystemExit('a hosted run needs --arms and --budget-usd')
+        return None
+    if None in given:
+        raise SystemExit('a served run needs --served-base, --served-model and --served-token-file together')
+    clash = [flag for flag, value in (('--arms', args.arms), ('--budget-usd', args.budget_usd),
+                                      ('--key-dataset', args.key_dataset or None),
+                                      ('--max-time-minutes', args.max_time_minutes)) if value is not None]
+    if clash:
+        raise SystemExit(f'a served run takes no {", ".join(clash)}: its one arm is built here, no dollar guard '
+                         'or teacher key belongs to it, and its sessions keep the entry\'s own time cap')
+    if not SERVED_BASE.fullmatch(args.served_base):
+        raise SystemExit(f'--served-base {args.served_base!r}: expected http://HOST:PORT/v1 or https://.../v1')
+    if not SERVED_MODEL.fullmatch(args.served_model):
+        raise SystemExit(f'--served-model {args.served_model!r}: the id the server lists, letters, digits, dot, '
+                         'underscore, hyphen')
+    return {'base': args.served_base, 'model': args.served_model}
+
+
+def check_kernel_use(name: str, served: bool) -> None:
+    """A served run only on a devobot-served kernel, and nothing else there, so that kernel never holds the teacher
+    key secret that the agent's commands, run as the kernel's user, could reach."""
+    if served and not SERVED_KERNEL.fullmatch(name):
+        raise SystemExit(f'--kernel {name}: a served run goes to a kernel named devobot-served or devobot-served-*, '
+                         'which the teacher key secret was never attached to')
+    if not served and SERVED_KERNEL.fullmatch(name):
+        raise SystemExit(f'--kernel {name}: devobot-served kernels are kept for served runs, without the teacher key '
+                         'secret; use another kernel name')
+
+
+def stamp_token_sha(text: str, token_sha: str, where: Path) -> str:
+    if text.split('\n').count(TOKEN_SHA_LINE) != 1:
+        raise SystemExit(f'{where} holds the line {TOKEN_SHA_LINE!r} other than once; nothing pushed')
+    return text.replace(TOKEN_SHA_LINE, f"EXPECTED_TOKEN_SHA256 = '{token_sha}'")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
     label = check_label(args.label)
     name = ke.validate_kernel_name(args.kernel)
-    ke.check_run_sha_line((KERNEL_DIR / 'teacher.py').read_text(), KERNEL_DIR / 'teacher.py')
-    arms = read_arms(Path(args.arms))
+    kernel_text = (KERNEL_DIR / 'teacher.py').read_text()
+    ke.check_run_sha_line(kernel_text, KERNEL_DIR / 'teacher.py')
+    served = served_options(args)
+    check_kernel_use(name, served is not None)
+    token = None
+    if served is not None:
+        stamp_token_sha(kernel_text, '', KERNEL_DIR / 'teacher.py')
+        token = read_token(Path(args.served_token_file))
+        arms = [served_arm(served['model'])]
+    else:
+        arms = read_arms(Path(args.arms))
     task_ids = read_tasks(Path(args.tasks), args.arm)
-    if not 0 < args.budget_usd <= BUDGET_CAP:
+    if served is None and not 0 < args.budget_usd <= BUDGET_CAP:
         raise SystemExit(f'--budget-usd {args.budget_usd:g}: a teacher run spends more than 0 and at most '
                          f'{BUDGET_CAP:g} dollars (A4)')
     if args.samples < 1 or args.concurrency < 1:
@@ -189,6 +281,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     run_cfg = {'label': label, 'arms': arms, 'task_ids': task_ids, 'samples': args.samples, 'seed': args.seed,
                'concurrency': args.concurrency, 'budget_usd': args.budget_usd, 'sweep_arm': args.arm,
                **train_hashes(args.arm)}
+    if served is not None:
+        del run_cfg['budget_usd']
+        run_cfg['served'] = served
     if args.max_time_minutes is not None:
         run_cfg['max_time_minutes'] = args.max_time_minutes
     run_dir = RUNS_DIR / label
@@ -206,14 +301,21 @@ def cmd_run(args: argparse.Namespace) -> None:
         {'title': DATASET_NAME, 'id': DATASET, 'licenses': [{'name': 'CC0-1.0'}]}, indent=1))
     (run_dir / 'run.json').write_text(run_json)
     print(f'run config: {run_json}')
-    if ke.dataset_exists(DATASET):
-        ke.kaggle('datasets', 'version', '-p', str(upload), '-m', label, '--dir-mode', 'zip')
-    else:
-        ke.kaggle('datasets', 'create', '-p', str(upload), '--dir-mode', 'zip')
+    if token is not None:
+        (upload / SERVED_TOKEN_FILE).write_bytes(token)
+    try:
+        if ke.dataset_exists(DATASET):
+            ke.kaggle('datasets', 'version', '-p', str(upload), '-m', label, '--dir-mode', 'zip')
+        else:
+            ke.kaggle('datasets', 'create', '-p', str(upload), '--dir-mode', 'zip')
+    finally:
+        # The private dataset is the token's only copy outside the owner's file.
+        (upload / SERVED_TOKEN_FILE).unlink(missing_ok=True)
     ke.wait_dataset_ready(dataset=DATASET)
     ke.wait_dataset_serves(run_json, dataset=DATASET)
     kernel_dir = prepare_kernel(run_dir / 'kernel', name, key_dataset=args.key_dataset,
-                                run_sha=hashlib.sha256((upload / 'run.json').read_bytes()).hexdigest())
+                                run_sha=hashlib.sha256((upload / 'run.json').read_bytes()).hexdigest(),
+                                token_sha=None if token is None else hashlib.sha256(token).hexdigest())
     # Until this push succeeds the label has no kernel, rather than one that holds another run.
     (run_dir / 'kernel.txt').unlink(missing_ok=True)
     ke.kaggle('kernels', 'push', '-p', str(kernel_dir))
@@ -224,6 +326,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_access(args: argparse.Namespace) -> None:
     name = ke.validate_kernel_name(args.kernel)
+    check_kernel_use(name, served=False)
     ke.check_kernel_free(slug(name))
     kernel_dir = prepare_kernel(RUNS_DIR / 'access' / name, name, 'access_check.py', args.key_dataset)
     ke.kaggle('kernels', 'push', '-p', str(kernel_dir))
@@ -433,15 +536,187 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     print(f'wrote {path}')
 
 
+def tool_names(call: dict) -> list:
+    return [c.get('name') for c in (call.get('response_record') or {}).get('tool_calls') or []]
+
+
+LIMIT_ENDINGS = (('exceeded session timeout', 'time cap'), ('exceeded tool call budget', 'call limit'),
+                 ('exceeded turns budget', 'turn limit'), ('maximum allowed LLM turns', 'turn limit'))
+NO_SUBMIT = 'Agent completed execution without calling submit_patch'
+
+
+def session_ending(session: dict, agent_calls: list[dict]) -> str:
+    """How the harness ended a session (swegemma/harness/agent_runner.py). The agent loop's own error, which the
+    kernel keeps as agent.error because verification overwrites the result's error whenever a patch exists, names
+    the time cap, the tool-call limit and the turn limit; an exception there is a model error when the last model
+    call failed, else a harness error; with no error the loop ended on a submit_patch call or, the only other way
+    out of it, at the nudge limit. A row without the agent part (the session raised before the loop returned) is
+    read from the result's error and the calls instead."""
+    if session.get('skipped'):
+        return f'not run ({session["skipped"]})'
+    agent = session.get('agent')
+    if isinstance(agent, dict):
+        error = agent.get('error') or ''
+        for needle, ending in LIMIT_ENDINGS:
+            if needle in error:
+                return ending
+        if error.startswith('Sandbox execution error'):
+            return 'model error' if session.get('model_error') else 'harness error'
+        if error and not error.startswith(NO_SUBMIT):
+            return 'harness error'
+        return 'submitted' if agent.get('patch_submitted') else 'nudge limit'
+    if session.get('model_error'):
+        return 'model error'
+    error = session.get('error') or ''
+    for needle, ending in LIMIT_ENDINGS:
+        if needle in error:
+            return ending
+    if error and not error.startswith(NO_SUBMIT):
+        return 'harness error'
+    trailing = 0
+    for call in reversed(agent_calls):
+        if tool_names(call):
+            break
+        trailing += 1
+    if trailing >= 4:
+        return 'nudge limit'
+    if any('submit_patch' in tool_names(c) for c in agent_calls):
+        return 'submitted'
+    return 'not known'
+
+
+def served_rows(arm_dir: Path) -> list[dict]:
+    calls = read_rows(arm_dir / 'calls.jsonl')
+    by_session: dict[tuple, list[dict]] = {}
+    for call in calls:
+        by_session.setdefault((call.get('task'), call.get('sample')), []).append(call)
+    rows = []
+    for session in read_rows(arm_dir / 'sessions.jsonl'):
+        own = sorted(by_session.get((session['task'], session.get('sample', 0)), []), key=lambda c: c.get('call', 0))
+        agent = [c for c in own if c.get('kind', 'agent') == 'agent']
+        compaction = [c for c in own if c.get('kind') == 'compaction']
+        completion = [(c.get('usage') or {}).get('completion_tokens') or 0 for c in own]
+        answered = sum(len(tool_names(c)) for c in agent)
+        rows.append({
+            'task': session['task'], 'sample': session.get('sample', 0), 'resolved': session.get('resolved'),
+            'seconds': session.get('seconds'), 'ending': session_ending(session, agent),
+            'model_calls': session.get('calls', len(own)),
+            'tool_calls': session['tool_calls'] if session.get('tool_calls') is not None else answered,
+            'length_calls': sum((c.get('response_record') or {}).get('finish_reason') == 'length' for c in own),
+            'multi_tool_calls': sum(len(tool_names(c)) >= 2 for c in agent),
+            'no_tool_calls': sum(not tool_names(c) for c in agent),
+            'compaction_completion_tokens': [(c.get('usage') or {}).get('completion_tokens') for c in compaction],
+            'max_completion_tokens': max(completion, default=None),
+            'patch_empty': None if session.get('patch_chars') is None else session['patch_chars'] == 0,
+            'agent_error': (session.get('agent') or {}).get('error'), 'error': session.get('error'),
+            'model_error': session.get('model_error')})
+    return rows
+
+
+def flat_params(params: dict, prefix: str = '') -> dict:
+    """extra_body.top_k style paths of a nested parameter object."""
+    out = {}
+    for key, value in (params or {}).items():
+        if isinstance(value, dict):
+            out.update(flat_params(value, f'{prefix}{key}.'))
+        else:
+            out[f'{prefix}{key}'] = value
+    return out
+
+
+def params_difference(sent: dict, scorer: dict) -> list[str]:
+    a, b = flat_params(sent), flat_params(scorer)
+    return [f'{k}: sent {a.get(k)!r}, scorer {b.get(k)!r}' for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
+def served_report(out: Path, arm: str, scorer_params: dict | None = None) -> dict:
+    """Per session how it ended and what its calls looked like, the totals, and the distinct parameter sets the
+    kernel sent, each compared with the scorer's recorded call when one is given."""
+    rows = served_rows(out / arm)
+    ran = [r for r in rows if not r['ending'].startswith('not run')]
+    endings: dict[str, int] = {}
+    for row in rows:
+        endings[row['ending']] = endings.get(row['ending'], 0) + 1
+    totals = {'sessions': len(ran), 'resolved': sum(bool(r['resolved']) for r in ran), 'endings': endings,
+              'seconds': round(sum(r['seconds'] or 0 for r in ran), 1),
+              **{key: sum(r[key] for r in ran) for key in ('model_calls', 'tool_calls', 'length_calls',
+                                                           'multi_tool_calls', 'no_tool_calls')},
+              'compaction_calls': sum(len(r['compaction_completion_tokens']) for r in ran),
+              'max_completion_tokens': max((r['max_completion_tokens'] or 0 for r in ran), default=None),
+              'empty_patches': sum(r['patch_empty'] is True for r in ran)}
+    sets: list[dict] = []
+    for call in read_rows(out / arm / 'calls.jsonl'):
+        params = call.get('sent_params')
+        found = next((s for s in sets if s['params'] == params), None)
+        if found is None:
+            sets.append(found := {'params': params, 'calls': 0})
+        found['calls'] += 1
+    if scorer_params is not None:
+        for entry in sets:
+            entry['differs_from_scorer'] = params_difference(entry['params'], scorer_params)
+    return {'arm': arm, 'sessions': rows, 'totals': totals, 'sent_params': sets}
+
+
+def cmd_served_report(args: argparse.Namespace) -> None:
+    label = check_label(args.label)
+    out = RUNS_DIR / label / 'output'
+    try:
+        meta = json.loads((out / 'run_meta.json').read_text())
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'{label}: {e}; pull it first')
+    served = meta['run_cfg'].get('served')
+    if not served:
+        raise SystemExit(f'{label} is not a served run; use summarize')
+    scorer = None
+    if args.scorer_request:
+        try:
+            # Only the parameter names and values of the scorer's call are read, never its messages.
+            scorer = json.loads(Path(args.scorer_request).read_text())['params']
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f'{args.scorer_request}: no params of a recorded call: {e!r}')
+    report = served_report(out, served_arm(served['model'])['name'], scorer)
+    report.update(label=label, served=served)
+    path = RUNS_DIR / label / 'served_report.json'
+    path.write_text(json.dumps(report, indent=1) + '\n')
+    print('task                            s  res   secs  ending         calls tools len  2+  none compaction    '
+          'max out  empty')
+    for r in report['sessions']:
+        compaction = ','.join(str(t) for t in r['compaction_completion_tokens']) or '-'
+        print(f'{r["task"][:30]:30s}  {r["sample"]:1d}  {str(r["resolved"])[:5]:5s}  {r["seconds"]!s:>5s}  '
+              f'{r["ending"]:13s}  {r["model_calls"]:5d} {r["tool_calls"]!s:>5s} {r["length_calls"]:3d}  '
+              f'{r["multi_tool_calls"]:2d}  {r["no_tool_calls"]:4d}  {compaction:12s}  '
+              f'{r["max_completion_tokens"]!s:>7s}  {r["patch_empty"]}')
+        said = [f'{what}: {r[key]}' for what, key in (('agent', 'agent_error'), ('result', 'error'),
+                                                      ('model error', 'model_error')) if r.get(key)]
+        if said:
+            print('    ' + '; '.join(said))
+    t = report['totals']
+    print(f'totals: {t["resolved"]} of {t["sessions"]} resolved, endings {t["endings"]}, {t["model_calls"]} model '
+          f'calls, {t["tool_calls"]} tool calls, {t["length_calls"]} at the length limit, {t["multi_tool_calls"]} '
+          f'with 2 or more tool calls, {t["no_tool_calls"]} without a tool call, {t["compaction_calls"]} compaction '
+          f'calls, largest completion {t["max_completion_tokens"]} tokens, {t["empty_patches"]} empty patches, '
+          f'{t["seconds"]} s of sessions')
+    for entry in report['sent_params']:
+        note = ''
+        if 'differs_from_scorer' in entry:
+            differs = entry['differs_from_scorer']
+            note = '; same as the scorer\'s call' if not differs else f'; differs from the scorer\'s call: {differs}'
+        print(f'sent params of {entry["calls"]} calls: {json.dumps(entry["params"], sort_keys=True)}{note}')
+    print(f'wrote {path}')
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('run', help='upload run.json and the submission, then push the teacher kernel')
     r.add_argument('--label', required=True)
-    r.add_argument('--arms', required=True, help='JSON file {"arms": [...]}, with the pins of A2')
+    r.add_argument('--arms', help='JSON file {"arms": [...]}, with the pins of A2 (a hosted run)')
     r.add_argument('--tasks', required=True, help='file with one task id per line')
     r.add_argument('--submission', required=True, help='submission zip that tools/pack.py passes')
-    r.add_argument('--budget-usd', type=float, required=True, help=f'run cap in dollars, at most {BUDGET_CAP:g}')
+    r.add_argument('--budget-usd', type=float, help=f'run cap in dollars, at most {BUDGET_CAP:g} (a hosted run)')
+    r.add_argument('--served-base', help='a served run: the rented server, http://HOST:PORT/v1 or https://.../v1')
+    r.add_argument('--served-model', help='a served run: the id the server lists, e.g. g31a')
+    r.add_argument('--served-token-file', help='a served run: a local file with the server\'s token on one line')
     r.add_argument('--samples', type=int, default=1, help='sessions per task and arm')
     r.add_argument('--concurrency', type=int, default=4)
     r.add_argument('--max-time-minutes', type=float, help='agent cap per session instead of the submission\'s')
@@ -467,6 +742,12 @@ def main(argv: list[str] | None = None) -> None:
                    help='largest generated part of a kept session in served tokens (B, from the slowdown of G0)')
     m.add_argument('--tokenizer', default=None, help='served tokenizer.json (default: train_render.TOKENIZER_PATH)')
     m.set_defaults(fn=cmd_summarize)
+    v = sub.add_parser('served-report', help='how each session of a served run ended, written to '
+                                             'results/teacher/<label>/served_report.json')
+    v.add_argument('--label', required=True)
+    v.add_argument('--scorer-request', help='a request_NNNN.json of the eval kernel: its params are compared with '
+                                            'the parameters each served call sent')
+    v.set_defaults(fn=cmd_served_report)
     args = ap.parse_args(argv)
     if args.cmd == 'summarize' and args.tokenizer is None:
         import train_render
