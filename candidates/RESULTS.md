@@ -128,3 +128,30 @@ Not Kaggle dev runs: the organizers' server build (vLLM 0.19.1, the scorer's com
 - In sessions the adapter is worse than the base model: 3 of 12 against 7 of 12 on the paired runs with the smaller budget, 2 of 6 against 5 of 6 with the entry's own budget. It makes half as many model calls in the same time. In a quarter to a half of its answers the thought repeats a short cycle of lines until the thinking budget cuts it; one answer repeated a tool call 109 times up to the 5,120-token limit and used the whole call budget in one turn. A thinking budget of 512 does not cure it.
 - The base model at this cap also ends at the cap in 9 of 12 sessions; 4 of its 7 resolved tasks were scored on the diff left when the cap hit.
 - Decision: the large-model adapter entry (`e1-g31a-cap39`) is not sent. An adapter goes to a leaderboard slot only after served sessions against a base control.
+
+## Test bench on a rented server, 2026-11-17 (base-model variants and two adapter arms)
+
+Same set-up as the served sessions above (organizers' server build on one A100 80 GB with the adapter flags on, harness in free Kaggle CPU kernels, concurrency 2 per kernel, three kernels at once, 27 to 31 output tokens per second per stream). Base arms: `results/bench/bench-dev.txt`, 24 pool tasks of 24 repositories, cap 3.9 minutes, 40 calls. Rule written before the run: `.docs/sdd/2026-11-17-bench/rule.md`. Reader: `tools/bench_report.py`.
+
+| Run | Config (one change against `v3-cap39`) | Resolved of 24 | On the 19 tasks no variant was designed from | Sessions with a patch | Never edited | Calls per session |
+|---|---|---|---|---|---|---|
+| `bench-control-1` | control | 3 | 3 | 13 | 10 | 21.1 |
+| `bench-control-2` | control, second draw | 5 | 5 | 15 | 8 | 17.4 |
+| `bench-t1024-1` | thinking budget 1,024 | 4 | 4 | 18 | 4 | 19.5 |
+| `bench-edit12-1` | edit by the 12th tool call | 5 | 4 | 16 | 6 | 18.2 |
+| `bench-v19-1` | the sibling sentence of v19 | 5 | 5 | 18 | 4 | 18.9 |
+
+- The two control draws differ by 2 (3 and 5; mean 4). No variant is 2 above the mean, so by the rule none is carried and none is dropped: the bench does not separate them at this size.
+- The variants do what they were written for (fewer sessions without an edit, more sessions with a patch) and resolve no more: on these tasks the limit is a correct fix, not a missing patch.
+- The control's rate here, 3 to 5 of 24, is the leaderboard's (7 to 9 of 58). The 12 tasks of the morning runs were easier (7 of 12).
+- `bench-t1024`: 40 of 469 calls were cut at the 1,024 budget and the seconds in long calls did not fall (61 s per session against 53 and 59): its counter did not move.
+
+Adapter arms on the 12 tasks of the morning runs (base model: 7 of 12, 2 percent of calls cut by the thinking budget):
+
+| Run | Adapter | Resolved of 12 | Calls cut by the budget | Calls per session |
+|---|---|---|---|---|
+| morning, `serve-g31a-6` and b2 | full strength, temperature 0.2 | 3 (paired runs at budget 512), 2 of 6 at 2,048 | 15 percent at 2,048 | 12 |
+| `bench-g31ah-1` | half strength (`lora_alpha` 8) | 5 | 4.4 percent (8 of 183) | 15.2 |
+| `bench-g31a-t06-1` | full strength, temperature 0.6 | 4 | 10.4 percent (15 of 144) | 12.0 |
+
+- Both arms are killed by the rule (below 7 resolved, above 3 percent cut). Less adapter is better in a straight line: base 7, half strength 5, full strength 3 to 4. Every task an adapter arm resolved the base model resolved too.
