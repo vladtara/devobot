@@ -283,6 +283,47 @@ def test_an_unknown_beside_mode_is_refused():
         tr.windows(session(), TEMPLATE, beside='keep')
 
 
+@pytest.mark.parametrize('template', [TEMPLATE, SERVED], ids=['fixture', 'served'])
+def test_an_empty_skip_set_changes_nothing(template):
+    def outcome(s, thoughts, **skip):
+        try:
+            return tr.windows(s, template, thoughts, **skip)
+        except tr.RenderError as e:
+            return repr(e)
+
+    for s in (session(), session(note_at=2), text_answer_session('Done.'), text_answer_session('Done.', 'Why.')):
+        for thoughts in ('keep', 'drop'):
+            assert outcome(s, thoughts, skip=set()) == outcome(s, thoughts)
+
+
+def test_a_skipped_call_stays_in_the_window_as_context_without_a_span():
+    (whole,) = tr.windows(session(), SERVED)
+    (window,) = tr.windows(session(), SERVED, skip={1})
+    assert window['text'] == whole['text'] and window['calls'] == [0, 2]
+    assert window['spans'] == [whole['spans'][0], whole['spans'][2]]
+    # A skipped call after the last span would be context that nothing reads.
+    (window,) = tr.windows(session(), SERVED, skip={2})
+    assert window['text'] == whole['text'][:whole['spans'][1][1]] and window['calls'] == [0, 1]
+
+
+def test_a_window_of_skipped_calls_only_is_left_out():
+    found = tr.windows(session(note_at=2), SERVED, skip={2})
+    assert [w['calls'] for w in found] == [[0, 1]]
+    assert tr.windows(session(), SERVED, skip={0, 1, 2}) == []
+
+
+def test_the_text_answer_checks_apply_to_trained_calls_only():
+    thought = text_answer_session('Done.', 'All three steps worked.')
+    markup = text_answer_session('<|tool_call>call,run_command{command:<|"|>ls<|"|>}<tool_call|>')
+    for s in (thought, markup):
+        found = tr.windows(s, SERVED, skip={2})
+        assert [w['calls'] for w in found] == [[0, 1]]
+    with pytest.raises(tr.RenderError, match='call 1: text beside a tool call'):
+        tr.windows(session(said={1: 'I will read it.'}), SERVED, skip={2})
+    found = tr.windows(session(said={1: 'I will read it.'}), SERVED, skip={1})
+    assert [k for w in found for k in w['calls']] == [0, 2]
+
+
 def test_window_record_turns_labels_into_token_ranges():
     assert tr.token_spans([False, True, True, False, True]) == [[1, 3], [4, 5]]
     (window,) = tr.windows(session(), TEMPLATE)

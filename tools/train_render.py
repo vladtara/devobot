@@ -204,10 +204,12 @@ def _stop_end(text: str, start: int) -> int | None:
     return min(ends) if ends else None
 
 
-def windows(session: Session, template: str, thoughts: str = 'keep', beside: str = 'refuse') -> list[dict]:
+def windows(session: Session, template: str, thoughts: str = 'keep', beside: str = 'refuse',
+            skip=frozenset()) -> list[dict]:
     """Training windows: chains of requests whose prompts extend each other, with the spans the model wrote.
     BESIDE says what to do with text beside a tool call: refuse the session, or strip that text from every answer
-    and history before rendering."""
+    and history before rendering. A call index in SKIP stays in its window as context but gets no span, and the
+    checks of what a span would teach do not apply to it; a window without a span is left out."""
     if thoughts not in ('keep', 'drop'):
         raise ValueError(f'thoughts must be keep or drop, not {thoughts}')
     if beside not in ('refuse', 'strip'):
@@ -223,11 +225,12 @@ def windows(session: Session, template: str, thoughts: str = 'keep', beside: str
             messages = without_beside_text(messages)
         answer = messages[-1]
         thinking = thinking_of(request.get('params')) and thoughts == 'keep'
-        if answer.get('tool_calls') and (answer.get('content') or '').strip():
+        trained = k not in skip
+        if trained and answer.get('tool_calls') and (answer.get('content') or '').strip():
             # The template writes such text after the tool results and closes the turn there, which no
             # prompt of the session continues.
             raise RenderError(f'call {k}: text beside a tool call')
-        if not answer.get('tool_calls'):
+        if trained and not answer.get('tool_calls'):
             _check_text_answer(k, answer, thinking)
         if thoughts == 'drop':
             messages = _without_thoughts(messages)
@@ -245,11 +248,13 @@ def windows(session: Session, template: str, thoughts: str = 'keep', beside: str
         if closed or current is None or not text.startswith(current['text']) or len(prompt) < len(current['text']):
             current = {'calls': [], 'spans': [], 'text': ''}
             out.append(current)
-        current['calls'].append(k)
-        current['spans'].append((len(prompt), len(text)))
+        if trained:
+            current['calls'].append(k)
+            current['spans'].append((len(prompt), len(text)))
         current['text'] = text
         closed = base < len(prompt)
-    return out
+    # Context after the last span adds no loss, only tokens; without SKIP every window already ends at its last span.
+    return [{**w, 'text': w['text'][:w['spans'][-1][1]]} for w in out if w['spans']]
 
 
 def token_labels(tokenizer, text: str, spans, template_newline: str = 'context') -> tuple[list[int], list[bool]]:

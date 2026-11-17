@@ -36,16 +36,19 @@ def fake_blocks(monkeypatch):
     monkeypatch.setattr(te, 'read_packages', lambda: frozenset())
 
 
-def session_calls(task, sample, steps, system=SYSTEM):
+def session_calls(task, sample, steps, system=SYSTEM, params=PARAMS, pace=10.0):
     """Call rows of one session as the teacher kernel writes them: each request as a delta of the one before. A step
-    (thought, name, args, text) also writes TEXT; with name None it is a text answer."""
+    (thought, name, args, text, result) also writes TEXT and gets RESULT (default 'ok') as its tool result; with name
+    None it is a text answer. Call i ends PACE * (i + 1) seconds after the session's start."""
     history = [{'role': 'system', 'content': system}, {'role': 'user', 'content': f'Fix {task}.'}]
     rows, shared = [], 0
     for i, (thought, name, args, *said) in enumerate(steps):
         text = said[0] if said else ''
+        result = said[1] if len(said) > 1 else 'ok'
         calls = [{'name': name, 'arguments': json.dumps(args)}] if name else []
         rows.append({'task': task, 'sample': sample, 'call': i, 'kind': 'agent', 'shared': shared,
-                     'messages': history[shared:], 'tools_sha256': TOOLS_SHA, 'params': PARAMS,
+                     'messages': history[shared:], 'tools_sha256': TOOLS_SHA, 'params': params,
+                     'end_ts': 1000.0 + pace * (i + 1), 'latency_s': pace,
                      'response_record': {'reasoning': thought, 'content': text,
                                          'finish_reason': 'tool_calls' if name else 'stop', 'tool_calls': calls}})
         shared = len(history)
@@ -55,30 +58,30 @@ def session_calls(task, sample, steps, system=SYSTEM):
         if name:
             message['tool_calls'] = [{'type': 'function', 'id': f'c{i}',
                                       'function': {'name': name, 'arguments': json.dumps(args)}}]
-        history = history + [message] + ([{'role': 'tool', 'tool_call_id': f'c{i}', 'content': 'ok'}] if name else [])
+        history = history + [message] + ([{'role': 'tool', 'tool_call_id': f'c{i}', 'content': result}] if name else [])
     return rows
 
 
-def spec(task, repo=None, steps=CLEAN, resolved=True, sample=0, system=SYSTEM):
+def spec(task, repo=None, steps=CLEAN, resolved=True, sample=0, system=SYSTEM, params=PARAMS, pace=10.0):
     return {'task': task, 'repo': repo or task.replace('__', '/').rsplit('-', 1)[0], 'steps': steps,
-            'resolved': resolved, 'sample': sample, 'system': system}
+            'resolved': resolved, 'sample': sample, 'system': system, 'params': params, 'pace': pace}
 
 
-def write_run(tmp_path, sessions):
+def write_run(tmp_path, sessions, arm_name='gemma', tools=TOOLS):
     """A pulled teacher run with one arm, the pool rows of its tasks and a character tokenizer."""
     out = tmp_path / 'run' / 'output'
-    arm = out / 'gemma'
+    arm = out / arm_name
     (arm / 'tools').mkdir(parents=True)
     (arm / 'results' / 's0').mkdir(parents=True)
     (out / 'run_meta.json').write_text(json.dumps({'label': 'unit-run', 'run_cfg': {
-        'label': 'unit-run', 'arms': [{'name': 'gemma', 'model': 'router/teacher', 'provider': 'host/fp8'}]}}))
-    (arm / 'tools' / f'{TOOLS_SHA}.json').write_text(json.dumps(TOOLS))
+        'label': 'unit-run', 'arms': [{'name': arm_name, 'model': 'router/teacher', 'provider': 'host/fp8'}]}}))
+    (arm / 'tools' / f'{TOOLS_SHA}.json').write_text(json.dumps(tools))
     calls, rows, results, pool = [], [], [], {}
     for s in sessions:
         commit = hashlib.sha1(s['task'].encode()).hexdigest()
-        calls += session_calls(s['task'], s['sample'], s['steps'], s['system'])
+        calls += session_calls(s['task'], s['sample'], s['steps'], s['system'], s['params'], s['pace'])
         rows.append({'task': s['task'], 'sample': s['sample'], 'repo': s['repo'], 'base_commit': commit,
-                     'resolved': s['resolved'], 'skipped': None})
+                     'resolved': s['resolved'], 'skipped': None, 'seconds': 30.0 + s['pace'] * len(s['steps'])})
         results.append({'instance_id': s['task'], 'repo': s['repo'], 'resolved': s['resolved']})
         pool[s['task']] = {'instance_id': s['task'], 'repo': s['repo'], 'base_commit': commit, 'license': 'MIT'}
     lines = lambda items: ''.join(json.dumps(i) + '\n' for i in items)  # noqa: E731
@@ -415,3 +418,202 @@ def test_control_markup_drops_a_session_only_in_text_that_is_trained(tmp_path):
 
     assert control('ctl__beside-1', 'refuse') and not control('ctl__beside-1', 'strip')
     assert control('ctl__answer-2', 'strip') and control('ctl__args-3', 'strip')
+
+
+# Self-distillation: the base model's own served sessions, per-call skip rules, session drops, order and caps.
+
+SD_TOOLS = TOOLS + [
+    {'type': 'function', 'function': {'name': 'edit_file', 'description': 'Edit a file.', 'parameters': {
+        'type': 'object', 'properties': {'filepath': {'type': 'string'}, 'old_string': {'type': 'string'},
+                                         'new_string': {'type': 'string'}, 'allow_multiple': {'type': 'boolean'}},
+        'required': ['filepath', 'old_string', 'new_string']}}},
+    {'type': 'function', 'function': {'name': 'write_file', 'description': 'Write a file.', 'parameters': {
+        'type': 'object', 'properties': {'filepath': {'type': 'string'}, 'content': {'type': 'string'}},
+        'required': ['filepath', 'content']}}},
+    {'type': 'function', 'function': {'name': 'submit_patch', 'description': 'Submit.',
+                                      'parameters': {'type': 'object', 'properties': {}}}}]
+OK_EDIT = '{"status": "ok", "filepath": "pkg/a.py"}'
+LOOK = ('Look.', 'run_command', {'command': 'ls'})
+READ = ('Read.', 'read_file', {'filepath': 'pkg/a.py'})
+EDIT = ('Fix.', 'edit_file', {'filepath': 'pkg/a.py', 'old_string': 'x = 1', 'new_string': 'x = 2'}, '', OK_EDIT)
+TEST = ('Test.', 'run_command', {'command': 'cd /workspace && timeout 60 python -m pytest -q tests'})
+SUBMIT = ('Submit.', 'submit_patch', {})
+DONE = ('It all worked.', None, None, 'Fixed it.')
+GOOD = [LOOK, READ, EDIT, TEST, SUBMIT, DONE]
+
+
+def rejected(form):
+    result = ('{"error": "Invoking `edit_file()` failed"}' if form == 'error'
+              else '{"status": "error", "error_type": "ToolError", "error_message": "old_string not found"}')
+    return ('Try.', 'edit_file', {'filepath': 'pkg/a.py', 'old_string': 'y', 'new_string': 'z'}, '', result)
+
+
+def sd_session(steps, task='ok__clean-1', params=PARAMS):
+    rows = session_calls(task, 0, steps, params=params)
+    return {'id': f'run/served-g31base/{task}/s0', 'task': task, 'calls': ts.kt.session_requests(rows),
+            'session': tr.from_teacher_calls(ts.kt.session_requests(rows), {TOOLS_SHA: SD_TOOLS})}
+
+
+def test_each_call_rule_names_the_calls_it_skips():
+    escaped = ('Fix.', 'edit_file', {'filepath': 'pkg/a.py', 'old_string': 'x = 1', 'new_string': 's = \\"q\\"'},
+               '', OK_EDIT)
+    malformed = ('Read.', 'read_file', {'filepath': 'a.py', 'end_line"': 9})
+    markup = ('', None, None, '<|tool_call>call:submit_patch{}<tool_call|>')
+    steps = [LOOK, malformed, READ, escaped, rejected('error'), EDIT, READ, TEST, SUBMIT, rejected('status'),
+             SUBMIT, markup, DONE]
+    assert ts.skip_calls(sd_session(steps)) == {
+        1: 'malformed', 3: 'typed-escape', 4: 'rejected-edit', 6: 'after-last-edit', 9: 'rejected-edit',
+        10: 'after-last-edit', 11: 'markup-answer', 12: 'text-answer'}
+
+
+def test_the_last_source_edit_ignores_test_files_and_rejected_edits():
+    test_edit = ('Pin.', 'edit_file', {'filepath': 'tests/test_a.py', 'old_string': 'a', 'new_string': 'b'}, '',
+                 OK_EDIT)
+    steps = [LOOK, EDIT, READ, test_edit, rejected('status'), TEST, LOOK, SUBMIT]
+    assert ts.skip_calls(sd_session(steps)) == {2: 'after-last-edit', 3: 'after-last-edit', 4: 'rejected-edit',
+                                                6: 'after-last-edit'}
+    # Without a source edit nothing marks where the fix ends, so the rule keeps every call.
+    assert ts.skip_calls(sd_session([LOOK, READ, TEST, SUBMIT])) == {}
+
+
+def test_a_write_with_typed_escapes_is_skipped_and_one_without_is_kept():
+    plain = ('Write.', 'write_file', {'filepath': 'pkg/b.py', 'content': 'x = "q"\n'}, '', OK_EDIT)
+    typed = ('Write.', 'write_file', {'filepath': 'pkg/b.py', 'content': 'x = \\"q\\"\n'}, '', OK_EDIT)
+    repaired = ('Fix.', 'edit_file', {'filepath': 'pkg/a.py', 'old_string': 'x = \\"q\\"', 'new_string': 'x = \\"r\\"'},
+                '', OK_EDIT)
+    assert ts.skip_calls(sd_session([plain, typed, repaired, SUBMIT])) == {1: 'typed-escape'}
+
+
+def sd_entry(tmp_path, system=SYSTEM):
+    first = read_lines(tmp_path / 'run' / 'output' / 'served-g31base' / 'calls.jsonl')[0]
+    messages = [{'role': 'system', 'content': system}, *first['messages'][1:]]
+    (tmp_path / 'entry.json').write_text(json.dumps({'messages': messages, 'tools': SD_TOOLS, 'params': PARAMS}))
+    return tmp_path / 'entry.json'
+
+
+def write_sd_run(tmp_path, sessions, val=('far__away-9', 'far/away')):
+    write_run(tmp_path, sessions, arm_name='served-g31base', tools=SD_TOOLS)
+    task, repo = val
+    with (tmp_path / 'pool.jsonl').open('a') as f:
+        f.write(json.dumps({'instance_id': task, 'repo': repo, 'base_commit': '0' * 40, 'license': 'MIT'}) + '\n')
+    (tmp_path / 'val.txt').write_text(task + '\n')
+
+
+def sd_build(tmp_path, *extra, entry=None):
+    return ts.main(['build', '--served', str(tmp_path / 'run'), '--set', 'sd', '--self-distill',
+                    '--template', str(TEMPLATE_PATH), '--tokenizer', str(tmp_path / 'tok.json'),
+                    '--budget-tokens', '4000', '--max-thought', '1000', '--pool', str(tmp_path / 'pool.jsonl'),
+                    '--entry-request', str(entry or sd_entry(tmp_path)), '--bench-val', str(tmp_path / 'val.txt'),
+                    '--per-task', '2', '--per-repo', '4', '--heldout-share', '0',
+                    '--data-dir', str(tmp_path / 'data'), '--record-dir', str(tmp_path / 'record'), *extra])
+
+
+def sd_record(tmp_path, name='sd'):
+    return json.loads((tmp_path / 'record' / f'{name}.select.json').read_text())
+
+
+def test_a_session_ending_in_a_text_answer_is_kept_without_training_that_answer(tmp_path, capsys):
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD)])
+    # Round 1's rule refuses the session for the text answer's thought.
+    assert ts.main(['build', '--served', str(tmp_path / 'run'), '--set', 'r1', '--template', str(TEMPLATE_PATH),
+                    '--tokenizer', str(tmp_path / 'tok.json'), '--budget-tokens', '4000', '--max-thought', '1000',
+                    '--pool', str(tmp_path / 'pool.jsonl'), '--heldout-share', '0',
+                    '--data-dir', str(tmp_path / 'data'), '--record-dir', str(tmp_path / 'record')]) == 0
+    assert sd_record(tmp_path, 'r1')['counts']['irregular'] == 1
+    capsys.readouterr()
+    assert sd_build(tmp_path) == 0
+    record = sd_record(tmp_path)
+    assert record['all']['sessions'] == 1 and not any(record['counts'].values())
+    assert record['skipped'] == {'text-answer': {'sessions': 1, 'calls': 1}}
+    (text,) = window_texts(tmp_path, 'sd')
+    assert 'Submit.' in text and 'Fixed it.' not in text
+    printed = capsys.readouterr().out
+    assert any(line.split()[:3] == ['text-answer', '1', '1'] for line in printed.splitlines())
+
+
+def test_the_three_session_drops(tmp_path):
+    loop = 'Check the value.\n' + 'Wait, check again.\n' * 8
+    own_budget = {'extra_body': {'chat_template_kwargs': {'enable_thinking': True}, 'thinking_token_budget': 600}}
+    write_sd_run(tmp_path, [
+        spec('ok__clean-1', steps=GOOD),
+        spec('ok__loop-2', steps=[(loop, 'run_command', {'command': 'ls'}), EDIT, SUBMIT]),
+        spec('ok__twice-3', steps=[LOOK, rejected('error'), rejected('status'), EDIT, SUBMIT]),
+        spec('ok__once-4', steps=[LOOK, rejected('error'), EDIT, SUBMIT]),
+        spec('ok__cut-5', steps=[('Think. ' * 100, 'run_command', {'command': 'ls'}), EDIT, SUBMIT], params=own_budget),
+    ])
+    assert sd_build(tmp_path) == 0
+    counts = sd_record(tmp_path)['counts']
+    assert {k: v for k, v in counts.items() if v} == {'looped': 1, 'rejected-edits': 1, 'thought': 1}
+    assert {r['instance_id'] for r in read_lines(tmp_path / 'data' / 'sd' / 'rows.jsonl')} == {'ok__clean-1',
+                                                                                            'ok__once-4'}
+
+
+def test_a_thought_cut_at_its_own_budget_is_judged_by_that_budget():
+    own = {'extra_body': {'chat_template_kwargs': {'enable_thinking': True}, 'thinking_token_budget': 600}}
+    tok = char_tokenizer(TEMPLATE)
+    step = [('Think. ' * 100, 'run_command', {'command': 'ls'})]
+
+    def facts(params):
+        session = {**sd_session(step, params=params), 'resolved': True, 'repo': 'a/b', 'base_commit': None}
+        return ts.session_facts(session, None, tok, max_thought=1000)
+
+    assert facts(own)['cut_thoughts'] == 1 and facts(PARAMS)['cut_thoughts'] == 0
+
+
+def test_own_ending_first_then_fastest_and_caps_by_project():
+    def e(i, task, repo, submitted, seconds):
+        return {'id': f'r/{task}/s{i}', 'task': task, 'repo': repo,
+                'facts': {'generated': 1, 'agent_calls': 1, 'submitted': submitted, 'agent_seconds': seconds}}
+
+    kept = [e(0, 'a__t-1', 'a/t', False, 50), e(1, 'a__t-1', 'a/t', True, 200), e(2, 'a__t-1', 'a/t', True, 120),
+            e(3, 'a__t-1', 'a/t', True, 90)]
+    out = ts.apply_caps(kept, 2, 4, key=ts.sd_order, project=ts.project_of)
+    assert [x['id'] for x in out] == ['r/a__t-1/s3', 'r/a__t-1/s2']
+    merged = [e(i, f'p__fs-{i}', 'jmcgeheeiv/pyfakefs' if i % 2 else 'pytest-dev/pyfakefs', True, i) for i in range(6)]
+    assert len(ts.apply_caps(merged, 2, 4, key=ts.sd_order, project=ts.project_of)) == 4
+    assert len(ts.apply_caps(merged, 2, 4)) == 6
+
+
+def test_heldout_keeps_a_renamed_project_whole():
+    def e(i, repo):
+        return {'id': f'r/{i}', 'task': f't-{i}', 'repo': repo, 'facts': {}}
+    kept = [e(i, 'jmcgeheeiv/pyfakefs' if i % 2 else 'pytest-dev/pyfakefs') for i in range(4)]
+    kept += [e(10 + i, f'o{i}/p{i}') for i in range(12)]
+    for seed in range(20):
+        train, held = ts.split_heldout(kept, 0.3, seed, project=ts.project_of)
+        projects = lambda part: {ts.project_of(x['repo']) for x in part}  # noqa: E731
+        assert not projects(train) & projects(held)
+
+
+def test_a_bench_val_project_refuses_the_build(tmp_path, capsys):
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD), spec('jmcgeheeiv__pyfakefs-7', steps=GOOD,
+                                                                   resolved=False)],
+                 val=('pytest-dev__pyfakefs-9', 'pytest-dev/pyfakefs'))
+    assert sd_build(tmp_path) == 1
+    assert 'jmcgeheeiv__pyfakefs-7' in capsys.readouterr().out
+    assert not (tmp_path / 'data').exists() and not (tmp_path / 'record').exists()
+
+
+def test_self_distill_needs_an_entry_request_and_drops_another_frame(tmp_path, capsys):
+    issue = '\n# Issue\n\n'
+    tail = '\n\n\n\nYou are an agent. Your internal name is "coder".'
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD, system=f'You fix bugs.{issue}First bug.{tail}'),
+                            spec('ok__other-2', steps=GOOD, system=f'You fix bugs.{issue}Second bug.{tail}'),
+                            spec('ok__edit-3', steps=GOOD, system=f'You fix bugs fast.{issue}Third bug.{tail}'),
+                            spec('ok__tail-4', steps=GOOD, system=f'You fix bugs.{issue}Fourth bug.\n\nBe brief.')])
+    entry = sd_entry(tmp_path, system=f'You fix bugs.{issue}Another bug.{tail}')
+    with pytest.raises(SystemExit, match='--entry-request'):
+        ts.main(['build', '--served', str(tmp_path / 'run'), '--set', 'x', '--self-distill', '--template',
+                 str(TEMPLATE_PATH), '--tokenizer', str(tmp_path / 'tok.json'), '--budget-tokens', '4000'])
+    assert sd_build(tmp_path, entry=entry) == 0
+    assert {k: v for k, v in sd_record(tmp_path)['counts'].items() if v} == {'frame': 2}
+    assert {r['instance_id'] for r in read_lines(tmp_path / 'data' / 'sd' / 'rows.jsonl')} == {'ok__clean-1',
+                                                                                            'ok__other-2'}
+
+
+def test_the_served_option_finds_the_served_arm(tmp_path):
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD)])
+    assert ts.served_arm(tmp_path / 'run') == 'served-g31base'
+    write_run(tmp_path / 'hosted', [spec('ok__clean-1')])
+    with pytest.raises(SystemExit, match='no served arm'):
+        ts.served_arm(tmp_path / 'hosted' / 'run')
