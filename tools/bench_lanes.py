@@ -89,7 +89,8 @@ def fits(now: float, minutes: float, deadline: float, margin_minutes: float) -> 
 def run_command(args: argparse.Namespace, arm: dict) -> list[str]:
     return [PY, TEACHER, 'run', '--label', arm['label'], '--served-base', f'http://{args.serve}/v1',
             '--served-model', arm['model'], '--served-token-file', args.token_file, '--tasks', arm['tasks'],
-            '--submission', arm['zip'], '--concurrency', str(args.concurrency), '--kernel', arm['kernel']]
+            '--submission', arm['zip'], '--concurrency', str(args.concurrency), '--kernel', arm['kernel'],
+            '--arm', args.arm]
 
 
 def ssh_command(args: argparse.Namespace, remote: str) -> list[str]:
@@ -301,6 +302,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument('--deadline', type=parse_time, required=True, help='the pod deadline or an earlier stop')
     ap.add_argument('--margin', type=float, default=10.0, help='minutes kept free before the deadline')
     ap.add_argument('--concurrency', type=int, default=2)
+    ap.add_argument('--arm', choices=('plain', 'deps'), default='plain',
+                    help='sweep arm of the task lists: deps installs each task\'s install lines before its sessions')
     ap.add_argument('--round-minutes', type=float, default=4.0)
     ap.add_argument('--overhead-minutes', type=float, default=5.0)
     ap.add_argument('--reach-minutes', type=float, default=10.0)

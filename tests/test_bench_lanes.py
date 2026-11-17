@@ -256,3 +256,13 @@ def test_a_lock_without_a_pid_file_is_waited_for_while_young_and_taken_when_old(
     assert len(sleeps) == 2 and (lock / 'pid').read_text() == str(os.getpid())
     text = lane.out.getvalue()
     assert 'waiting for the push lock' in text and 'stale lock' in text and 'no pid file, 61 s old' in text
+
+
+def test_the_arm_option_reaches_the_push_command_and_plain_is_the_default(files, no_network, capsys):
+    bl.main(argv(files, arm(files, 'big-c1', 'big24.txt'), extra=['--dry-run', '--now', '2026-11-18T15:40:00Z']))
+    plain = next(line for line in capsys.readouterr().out.splitlines() if 'push big-c1' in line)
+    assert plain.rstrip().endswith('--kernel devobot-served --arm plain')
+    bl.main(argv(files, arm(files, 'sd-1a', 'big24.txt'),
+                 extra=['--arm', 'deps', '--dry-run', '--now', '2026-11-18T15:40:00Z']))
+    deps = next(line for line in capsys.readouterr().out.splitlines() if 'push sd-1a' in line)
+    assert deps.rstrip().endswith('--kernel devobot-served --arm deps')
