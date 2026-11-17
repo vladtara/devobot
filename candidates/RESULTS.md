@@ -155,3 +155,19 @@ Adapter arms on the 12 tasks of the morning runs (base model: 7 of 12, 2 percent
 | `bench-g31a-t06-1` | full strength, temperature 0.6 | 4 | 10.4 percent (15 of 144) | 12.0 |
 
 - Both arms are killed by the rule (below 7 resolved, above 3 percent cut). Less adapter is better in a straight line: base 7, half strength 5, full strength 3 to 4. Every task an adapter arm resolved the base model resolved too.
+
+## Larger bench run, 2026-11-17 evening: our config against the public reference at the same cap
+
+One wave on `results/bench/bench-big-first72.txt` (72 pool tasks of 37 projects, the 24 of `bench-dev` first), one A100-SXM4 80 GB, 28.5 output tokens per second per stream at six streams. Rule written before the run: `.docs/sdd/2026-11-17-bench/big-rule.md`.
+
+| Run | Config | Resolved of 72 | On the 48 tasks outside `bench-dev` | Sessions with a patch | Submitted before the cap | Model calls |
+|---|---|---|---|---|---|---|
+| `big-pubbf-1` | `bench-pubbf-cap39`: the public reference at 3.9 minutes (28 calls, 8 tools, thinking 4,096) | 22 | 18 | 61 | 39 | 1,154 |
+| `big-control-1` | `v3-cap39` | 22 | 15 | 56 | 27 | 1,388 |
+| `big-control-2` | `v3-cap39`, second draw | 19 | 15 | 56 | 22 | 1,502 |
+
+- The two draws of our config differ by 3 (d0); their mean is 20.5. The reference is 1.5 above it on the 72 and 3 above on the 48 new tasks. The rule asked for at least 5 on the 72: **not separated**. The large-model final stays with our scored best, `v3-cap40`.
+- Paired: the reference against draw 1 has 5 tasks each way, against draw 2 it has 6 and 3.
+- The reference hands in more often before the cap (39 sessions against 27 and 22) with fewer calls; it does not resolve more.
+- All three arms healthy: no model error, no session without a call, no call at the length limit.
+- Resolve rates here are 26 to 31 percent; on the first 24 tasks alone they were 13 to 21 percent in the afternoon. The task list matters more than the config.
