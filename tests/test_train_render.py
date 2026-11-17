@@ -324,6 +324,61 @@ def test_the_text_answer_checks_apply_to_trained_calls_only():
     assert [k for w in found for k in w['calls']] == [0, 2]
 
 
+@pytest.mark.parametrize('template', [TEMPLATE, SERVED], ids=['fixture', 'served'])
+def test_actions_targets_leave_the_thought_and_its_markers_as_context(template):
+    (full,) = tr.windows(session(), template)
+    (actions,) = tr.windows(session(), template, targets='actions')
+    assert actions['text'] == full['text'] and actions['calls'] == full['calls'] == [0, 1, 2]
+    texts = [actions['text'][a:b] for a, b in actions['spans']]
+    assert all(t.startswith('<|tool_call>call:run_command{') and t.endswith('<|tool_response>') for t in texts)
+    assert not any('<|channel>' in t or '<channel|>' in t or 'Look first.' in t for t in texts)
+    # The same end, and each start just after the close of that call's thought; the fixture template opens the
+    # thought in the generation prompt, the served one in the answer.
+    for (a, b), (c, d) in zip(full['spans'], actions['spans']):
+        assert b == d and actions['text'][a:c].endswith('<channel|>') and '<|tool_call>' not in actions['text'][a:c]
+        assert template == TEMPLATE or actions['text'][a:c].startswith('<|channel>thought\n')
+
+
+def test_actions_targets_keep_a_call_without_a_thought_as_it_is():
+    s = session()
+    s.responses[1]['message'] = {k: v for k, v in s.responses[1]['message'].items() if k != 'reasoning_content'}
+    full = tr.windows(s, SERVED)
+    actions = tr.windows(s, SERVED, targets='actions')
+
+    def span_of(found, k):
+        return next(w['spans'][w['calls'].index(k)] for w in found if k in w['calls'])
+
+    assert span_of(actions, 1) == span_of(full, 1)
+    assert [w['text'] for w in actions] == [w['text'] for w in full]
+
+
+def test_actions_targets_give_no_span_to_an_answer_that_is_a_thought_only():
+    # The served template drops the thought of a text answer, so windows refuses such a call before this rule; the
+    # rule still holds for any template that renders one.
+    prompt = '<|turn>model\n'
+    assert tr.action_start(prompt + '<|channel>thought\nDone.\n<channel|><turn|>', len(prompt)) is None
+    assert tr.action_start(prompt + '<|channel>thought\nDone.\n<channel|>\n<turn|>', len(prompt)) is None
+    text = prompt + '<|channel>thought\nGo.\n<channel|>\n<|tool_call>call:x{}<tool_call|><|tool_response>'
+    assert text[tr.action_start(text, len(prompt)):].startswith('<|tool_call>')
+    assert tr.action_start(prompt + 'Done.<turn|>', len(prompt)) == len(prompt)
+
+
+def test_full_targets_are_the_default_and_an_unknown_mode_is_refused():
+    assert tr.windows(session(), SERVED, targets='full') == tr.windows(session(), SERVED)
+    with pytest.raises(ValueError, match='targets must be full or actions'):
+        tr.windows(session(), SERVED, targets='calls')
+
+
+def test_actions_labels_hold_no_thought_token():
+    (window,) = tr.windows(session(), SERVED, targets='actions')
+    tok = char_tokenizer(SERVED)
+    _, labels = tr.token_labels(tok, window['text'], window['spans'])
+    pieces = tok.encode(window['text'], add_special_tokens=False).tokens
+    labelled = ''.join(p for p, keep in zip(pieces, labels) if keep)
+    assert labelled.count('<|tool_call>') == 3 and '<|channel>' not in labelled and '<channel|>' not in labelled
+    assert 'Read it.' not in labelled and 'thought' not in labelled
+
+
 def test_window_record_turns_labels_into_token_ranges():
     assert tr.token_spans([False, True, True, False, True]) == [[1, 3], [4, 5]]
     (window,) = tr.windows(session(), TEMPLATE)

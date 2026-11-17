@@ -954,3 +954,135 @@ def test_follow_counts_an_unreadable_answer_as_a_failed_poll_and_a_later_pass_st
     assert why in failed[0] and failed[0].endswith('1 in a row')
     assert 'tail -n +1;' in lab['calls'][1][-1]
     assert out.count('rent: load seconds=4') == 1 and 'ended with verdict PASS' in out
+
+
+# The A/B of steps 2 and 3 (.docs/sdd/2026-11-17-selfdistill/plan.md): B's windows, the guard and its prompts, and
+# the round-1 adapter for the guard's smoke run go in the same bundle.
+
+def ab_files(lab, b_spans=None, prompt_name='bench-control-1/served-g31base/o__r-1/s0#4'):
+    data = lab['data']
+    window = json.loads((data / 'train.jsonl').read_text())
+    b = {**window, 'spans': b_spans if b_spans is not None else window['spans']}
+    (data / 'train_b.jsonl').write_text(json.dumps(b) + '\n')
+    (data / 'heldout_b.jsonl').write_text(json.dumps(b) + '\n')
+    (data / 'guard_prompts.jsonl').write_text(json.dumps({'name': prompt_name, 'kind': 'call1',
+                                                          'input_ids': [5, 6, 7]}) + '\n')
+    adapter = lab['tmp'] / 'round1' / 'adapter'
+    adapter.mkdir(parents=True)
+    (adapter / 'adapter_config.json').write_text('{"r": 16, "lora_alpha": 16}\n')
+    (adapter / 'adapter_model.safetensors').write_bytes(b'\x08\x00\x00\x00\x00\x00\x00\x00{}      ')
+    return {'train_b': data / 'train_b.jsonl', 'heldout_b': data / 'heldout_b.jsonl',
+            'guard_prompts': data / 'guard_prompts.jsonl', 'smoke_adapter': adapter}
+
+
+def bundle_ab(lab, **files):
+    argv = bundle_args(lab)
+    for key, path in files.items():
+        if path is not None:
+            argv += [f'--{key.replace("_", "-")}', str(path)]
+    return argv
+
+
+def test_the_ab_bundle_ships_b_the_guard_its_prompts_and_the_smoke_adapter(lab, capsys):
+    rg.main(bundle_ab(lab, **ab_files(lab)))
+    out = lab['tmp'] / 'bundle'
+    manifest = json.loads((out / 'bundle.json').read_text())['files']
+    assert sorted(manifest) == sorted(CODE_NAMES + [
+        'canary.jsonl', 'expected.json', 'heldout.jsonl', 'sample_adapter_config.json', 'train.jsonl',
+        'train_b.jsonl', 'heldout_b.jsonl', 'guard_prompts.jsonl', 'train_guard.py',
+        'smoke_adapter/adapter_config.json', 'smoke_adapter/adapter_model.safetensors'])
+    assert (out / 'train_guard.py').read_bytes() == (ROOT / 'tools' / 'rent' / 'train_guard.py').read_bytes()
+    assert (out / 'smoke_adapter' / 'adapter_config.json').is_file()
+    assert rg.check_bundle(out) == manifest
+    assert 'in 17 files' in capsys.readouterr().out
+
+
+def test_the_default_bundle_has_no_guard(lab):
+    out = build(lab)
+    assert not (out / 'train_guard.py').exists() and not (out / 'smoke_adapter').exists()
+
+
+def test_the_bundle_refuses_b_windows_that_are_not_a_with_other_labels(lab, capsys):
+    files = ab_files(lab)
+    rows = [json.loads(line) for line in files['train_b'].read_text().splitlines()]
+    files['train_b'].write_text(json.dumps({**rows[0], 'input_ids': rows[0]['input_ids'][:-1]}) + '\n')
+    with pytest.raises(SystemExit):
+        rg.main(bundle_ab(lab, **files))
+    text = capsys.readouterr().out
+    assert 'train_b.jsonl' in text and 'input ids differ' in text and not (lab['tmp'] / 'bundle').exists()
+
+
+def test_the_bundle_refuses_b_labels_beyond_a(lab, capsys):
+    with pytest.raises(SystemExit):
+        rg.main(bundle_ab(lab, **ab_files(lab, b_spans=[[5, 35]])))
+    assert 'labelled in B and not in A' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('leave_out, why', [('train_b', '--heldout-b needs --train-b'),
+                                            ('heldout_b', '--train-b needs --heldout-b')])
+def test_the_bundle_wants_b_whole(lab, leave_out, why):
+    files = ab_files(lab)
+    files[leave_out] = None
+    with pytest.raises(SystemExit, match=why):
+        rg.main(bundle_ab(lab, **files))
+
+
+def test_the_bundle_refuses_guard_prompts_of_a_competition_run_or_with_a_secret(lab, capsys):
+    files = ab_files(lab, prompt_name='results/kaggle/31b-v3-dev40/output/requests/request_0008.json#0')
+    with pytest.raises(SystemExit):
+        rg.main(bundle_ab(lab, **files))
+    assert 'guard_prompts.jsonl' in capsys.readouterr().out
+    files['guard_prompts'].write_text(json.dumps({'name': 'bench-control-1/x/s0#1', 'kind': 'cut',
+                                                  'input_ids': [5, KEY_ID]}) + '\n')
+    with pytest.raises(SystemExit):
+        rg.main(bundle_ab(lab, **files))
+    text = capsys.readouterr().out
+    assert 'guard_prompts.jsonl' in text and 'looks like an API key' in text and OPENROUTER_KEY[12:] not in text
+
+
+def test_the_bundle_refuses_a_smoke_adapter_under_a_hold_path_or_without_its_files(lab, capsys):
+    files = ab_files(lab)
+    held = lab['tmp'] / 'holdout-adapter'
+    shutil.copytree(files['smoke_adapter'], held)
+    with pytest.raises(SystemExit):
+        rg.main(bundle_ab(lab, **{**files, 'smoke_adapter': held}))
+    assert 'holdout-adapter' in capsys.readouterr().out
+    (files['smoke_adapter'] / 'adapter_model.safetensors').unlink()
+    with pytest.raises(SystemExit, match='missing'):
+        rg.main(bundle_ab(lab, **files))
+
+
+def test_push_compares_the_files_of_the_smoke_adapter_folder_too(lab, monkeypatch, capsys):
+    rg.main(bundle_ab(lab, **ab_files(lab)))
+    bundle = lab['tmp'] / 'bundle'
+    monkeypatch.setattr(rg, 'run', fake_run([], {'sha256sum': remote_sums(bundle)}))
+    rg.main(['push', '--bundle', str(bundle)])
+    assert 'push: 17 files match bundle.json' in capsys.readouterr().out
+    monkeypatch.setattr(rg, 'run', fake_run([], {'sha256sum': remote_sums(
+        bundle, wrong='smoke_adapter/adapter_model.safetensors')}))
+    with pytest.raises(SystemExit, match='smoke_adapter/adapter_model.safetensors'):
+        rg.main(['push', '--bundle', str(bundle)])
+    (bundle / 'smoke_adapter' / 'extra.json').write_text('{}')
+    with pytest.raises(SystemExit, match='smoke_adapter/extra.json not in bundle.json'):
+        rg.check_bundle(bundle)
+
+
+def test_guard_starts_the_guard_detached_with_its_samples_under_the_label(lab):
+    rg.main(['guard', '--label', 'guardA', '--', '--adapter', 'runs/sdA/adapter', '--time-limit-minutes', '40'])
+    command = ssh_command(lab['calls'][0])
+    assert ('nohup venv/bin/python train_guard.py run --model model --prompts guard_prompts.jsonl --out '
+            'runs/guardA/samples.jsonl --adapter runs/sdA/adapter --time-limit-minutes 40 '
+            '> logs/guardA.log') in command
+    assert 'if [ -e runs/guardA ] || [ -e logs/guardA.log ]; then' in command
+    assert '[ -e train_guard.py ] && [ -e guard_prompts.jsonl ]' in command
+    rg.main(['guard', '--label', 'smoke1', '--smoke', '--', '--adapter', 'smoke_adapter'])
+    assert 'train_guard.py smoke --model model --prompts guard_prompts.jsonl --out runs/smoke1/samples.jsonl ' \
+        '--adapter smoke_adapter >' in ssh_command(lab['calls'][1])
+
+
+@pytest.mark.parametrize('options', [['--out', 'x.jsonl', '--adapter', 'a'], ['--model', 'm', '--adapter', 'a'],
+                                     ['--adapter', 'a', '--learning-rate', '1'], []])
+def test_guard_refuses_options_it_sets_or_the_guard_does_not_know(lab, options):
+    with pytest.raises(SystemExit):
+        rg.main(['guard', '--label', 'g1', '--', *options])
+    assert lab['calls'] == []

@@ -29,6 +29,8 @@ from transformers.utils.chat_template_utils import render_jinja_template
 
 STOPS = ('<|tool_response>', '<turn|>')
 CHANNEL_END = '<channel|>'
+TOOL_CALL = '<|tool_call>'
+TARGETS = ('full', 'actions')
 # With thinking off the served prompt opens the model turn after a user message with an empty thought channel
 # that the rendered history of the same step does not show.
 PREFILLS = ('<|channel>thought\n<channel|>',)
@@ -204,16 +206,37 @@ def _stop_end(text: str, start: int) -> int | None:
     return min(ends) if ends else None
 
 
+def action_start(text: str, start: int) -> int | None:
+    """Where the span of the answer at START begins when its thought is context: after the thought's close marker
+    and any newline written after it; START for an answer without a thought; None when nothing but the stop follows
+    the thought. Some templates open the thought in the generation prompt, so the close is looked for before the
+    first tool call, not only after an opening marker at START."""
+    close, call = text.find(CHANNEL_END, start), text.find(TOOL_CALL, start)
+    if close < 0 or 0 <= call < close:
+        return start
+    after = close + len(CHANNEL_END)
+    while text.startswith('\n', after):
+        after += 1
+    rest = text[after:]
+    for stop in STOPS:
+        rest = rest.removesuffix(stop)
+    return after if rest.strip() else None
+
+
 def windows(session: Session, template: str, thoughts: str = 'keep', beside: str = 'refuse',
-            skip=frozenset()) -> list[dict]:
+            skip=frozenset(), targets: str = 'full') -> list[dict]:
     """Training windows: chains of requests whose prompts extend each other, with the spans the model wrote.
     BESIDE says what to do with text beside a tool call: refuse the session, or strip that text from every answer
     and history before rendering. A call index in SKIP stays in its window as context but gets no span, and the
-    checks of what a span would teach do not apply to it; a window without a span is left out."""
+    checks of what a span would teach do not apply to it; a window without a span is left out. TARGETS full spans
+    the whole answer; actions starts each span after the answer's thought (action_start), so the thought, its
+    markers included, is context in the same windows."""
     if thoughts not in ('keep', 'drop'):
         raise ValueError(f'thoughts must be keep or drop, not {thoughts}')
     if beside not in ('refuse', 'strip'):
         raise ValueError(f'beside must be refuse or strip, not {beside}')
+    if targets not in TARGETS:
+        raise ValueError(f'targets must be full or actions, not {targets}')
     out, current, closed = [], None, False
     for k, (request, response) in enumerate(zip(session.requests, session.responses)):
         kind = session.kinds[k] if k < len(session.kinds) else 'agent'
@@ -248,9 +271,10 @@ def windows(session: Session, template: str, thoughts: str = 'keep', beside: str
         if closed or current is None or not text.startswith(current['text']) or len(prompt) < len(current['text']):
             current = {'calls': [], 'spans': [], 'text': ''}
             out.append(current)
-        if trained:
+        start = len(prompt) if targets == 'full' or not trained else action_start(text, len(prompt))
+        if trained and start is not None:
             current['calls'].append(k)
-            current['spans'].append((len(prompt), len(text)))
+            current['spans'].append((start, len(text)))
         current['text'] = text
         closed = base < len(prompt)
     # Context after the last span adds no loss, only tokens; without SKIP every window already ends at its last span.

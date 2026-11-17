@@ -3,7 +3,9 @@
   train_select.py build --run DIR --arm NAME [--run DIR --arm NAME ...] [--served DIR ...] --set NAME --template T \\
       --tokenizer TOK --budget-tokens B [--thoughts keep|drop] [--max-thought 2048] [--max-calls 40] \\
       [--max-window 32768] [--per-task 2] [--per-repo 16] [--heldout-share 0.05] [--seed 0] \\
-      [--entry-request REQUEST_JSON] [--beside-text refuse|strip] [--self-distill [--bench-val FILE]]
+      [--entry-request REQUEST_JSON] [--beside-text refuse|strip]
+      [--self-distill [--bench-val FILE] [--targets full|actions|both]]
+  train_select.py pair --a TRAIN.jsonl --b TRAIN_B.jsonl --tokenizer TOK
 
 DIR is a pulled teacher run (results/teacher/<label>, whose arms lie under output/, or that output folder itself):
 run_meta.json, and per arm calls.jsonl, sessions.jsonl, tools/<sha256>.json and results/s<sample>/task_results.jsonl.
@@ -31,12 +33,24 @@ a session id read twice. The frame is the system text without the task statement
 --served DIR reads the one served-<id> arm of a served run (tools/kaggle_teacher.py run --served-*). --self-distill
 is for the base model's own resolved sessions (.docs/sdd/2026-11-17-selfdistill/plan.md): it needs
 --entry-request, refuses to build when any session read is in a project of --bench-val (results/bench/bench-val.txt),
-and drops a resolved session of another frame as 'frame' instead of refusing. A call that matches a rule of
+and drops a resolved session of another frame as 'frame' instead of refusing, and one whose agent calls were sent
+with other sampling settings than the entry's first request (SAMPLING_KEYS) as 'sampling'. A call that matches a
+rule of
 SKIP_RULES stays in its window as context without loss (skip_calls), so text answers no longer make a session
 irregular. On top of the filters above it drops a session with a thought cut at the budget that call was sent with,
 a looped thought, or more than one edit the tool rejected. The caps then take sessions that called submit_patch
 first, then the fastest, and count renamed projects as one (tools/bench_lists.py), as does the held-out split. The
 build prints, per rule, the sessions and calls it kept as context in the written sessions.
+
+--targets says which tokens of a trained call carry loss (the A/B of .docs/sdd/2026-11-17-selfdistill/plan.md, revised
+2026-11-17): full, the whole answer, thought and call (the default, as before); actions, the call only, its thought
+and the thought's markers kept as context; both, one selection written twice, A (full) as train.jsonl and
+heldout.jsonl and B (actions) as train_b.jsonl and heldout_b.jsonl beside them, then checked by pair.
+
+pair: proves that two window files are the same windows with other labels: the same rows in the same order with
+equal input ids, B's labels are A's less the tokens of thoughts (a channel open marker through its close marker,
+both included), no thought token is labelled in B, and every source-edit call labelled in A is labelled in B. It
+prints the labelled-token counts of each and ends with 'pair: PASS' (exit 0) or 'pair: FAIL' (exit 1).
 """
 
 from __future__ import annotations
@@ -65,8 +79,8 @@ DATA_DIR = Path('/home/kreng/data/train')
 BENCH_VAL = REPO_ROOT / 'results' / 'bench' / 'bench-val.txt'
 SOURCE_DATASET = 'whitecircle/swe-rebench-v2-clean-python-tasks'
 SET_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
-REASONS = ('not-verified', 'frame', 'network', 'source-mismatch', 'no-repo', 'repo', 'project', 'commit', 'pull',
-           'gold-equal', 'patch-package', 'licence', 'patch-size', 'package-path', 'irregular', 'control-text',
+REASONS = ('not-verified', 'frame', 'sampling', 'network', 'source-mismatch', 'no-repo', 'repo', 'project', 'commit',
+           'pull', 'gold-equal', 'patch-package', 'licence', 'patch-size', 'package-path', 'irregular', 'control-text',
            'calls', 'thought', 'looped', 'rejected-edits', 'budget', 'window')
 # The per-call rules of --self-distill, in the order that names a call matched by more than one.
 SKIP_RULES = ('malformed', 'markup-answer', 'text-answer', 'typed-escape', 'rejected-edit', 'after-last-edit')
@@ -82,6 +96,11 @@ COMMAND_SEPARATORS = re.compile(r'&&|\|\||[;|\n]')
 ISSUE_HEADING = '\n# Issue\n'
 AGENT_LINE = '\n\nYou are an agent.'
 MAX_REJECTED_EDITS = 1
+# The sampling settings an agent call must share with the entry's first request; extra_body keys are named with the
+# prefix. A session sampled hotter, at another thinking budget or with another output limit is not the entry's own.
+SAMPLING_KEYS = ('temperature', 'top_p', 'top_k', 'max_tokens', 'max_completion_tokens')
+SAMPLING_EXTRA_KEYS = ('top_k', 'thinking_token_budget')
+B_FILES = {'train.jsonl': 'train_b.jsonl', 'heldout.jsonl': 'heldout_b.jsonl'}
 
 
 def harness_verdicts(arm_dir: Path) -> dict[tuple, bool]:
@@ -402,13 +421,14 @@ def skip_calls(session: dict) -> dict[int, str]:
 
 
 def render_windows(session: dict, template: str, thoughts: str, tokenizer, beside: str = 'refuse',
-                   skip: dict | None = None) -> list[dict]:
+                   skip: dict | None = None, targets: str = 'full') -> list[dict]:
     """The window records of one session; raises RenderError when the session cannot be trained as it is. With
     SKIP (call index to rule) a malformed call stays as context, so the argument check is left to skip_calls."""
     if skip is None:
         check_arguments(session['session'])
     try:
-        found = tr.windows(session['session'], template, thoughts, beside, skip=frozenset(skip or ()))
+        found = tr.windows(session['session'], template, thoughts, beside, skip=frozenset(skip or ()),
+                           targets=targets)
     except json.JSONDecodeError as e:
         raise tr.RenderError(f'arguments in the history that are not JSON: {e}') from e
     except jinja2.TemplateError as e:
@@ -553,6 +573,27 @@ def same_frame(entry_request: dict, session: dict) -> list[str]:
     return diffs
 
 
+def sampling_of(params: dict | None) -> dict:
+    params = params or {}
+    extra = params.get('extra_body') or {}
+    return {**{k: params.get(k) for k in SAMPLING_KEYS},
+            **{f'extra_body.{k}': extra.get(k) for k in SAMPLING_EXTRA_KEYS}}
+
+
+def sampling_differences(entry_request: dict, session: dict) -> list[str]:
+    """The sampling settings in which any agent call of the session differs from the entry's first request."""
+    want = sampling_of(entry_request.get('params'))
+    found: dict[str, set] = {}
+    for call in session['calls']:
+        if call.get('kind', 'agent') != 'agent':
+            continue
+        for key, value in sampling_of(call.get('params')).items():
+            if value != want[key]:
+                found.setdefault(key, set()).add(json.dumps(value))
+    return [f'{key} {", ".join(sorted(values))} where the entry sends {json.dumps(want[key])}'
+            for key, values in found.items()]
+
+
 def task_row(session: dict, pool: dict[str, dict]) -> dict:
     """The pool row of the session's task; a task outside the pool has no known licence, so the rule drops it."""
     if session['task'] in pool:
@@ -625,8 +666,9 @@ def select(sessions: list[dict], pool: dict, blocks: te.Blocks, limits: dict, te
            tokenizer, beside: str = 'refuse', entry_request: dict | None = None,
            skipping: bool = False) -> tuple[list, Counter]:
     """The sessions that pass every filter, and the count per reason. With ENTRY_REQUEST a resolved session of
-    another frame is dropped as 'frame'; with SKIPPING the calls of skip_calls stay untrained instead of making the
-    session irregular."""
+    another frame is dropped as 'frame', and one sampled under other settings as 'sampling'; with SKIPPING the calls
+    of skip_calls stay untrained instead of making the session irregular. Each kept entry carries its skip map, so
+    the same session can be rendered again with other targets."""
     kept, counts = [], Counter({reason: 0 for reason in REASONS})
     max_thought = limits['max_thought'] or kt.THOUGHT_MAX
     for session in sessions:
@@ -636,6 +678,8 @@ def select(sessions: list[dict], pool: dict, blocks: te.Blocks, limits: dict, te
         facts = session_facts(session, None, tokenizer, **options)
         if facts['resolved'] and entry_request is not None and same_frame(entry_request, session):
             reason = 'frame'
+        elif facts['resolved'] and entry_request is not None and sampling_differences(entry_request, session):
+            reason = 'sampling'
         else:
             reason = source_reason(facts, row, blocks)
         windows = []
@@ -655,7 +699,8 @@ def select(sessions: list[dict], pool: dict, blocks: te.Blocks, limits: dict, te
             continue
         # Under refuse a kept session has no such text, so the list is empty.
         kept.append({'id': session['id'], 'task': session['task'], 'repo': row['repo'], 'row': row,
-                     'facts': facts, 'records': windows, 'session': session, 'stripped': beside_texts(session)})
+                     'facts': facts, 'records': windows, 'session': session, 'stripped': beside_texts(session),
+                     'skip': skip})
     return kept, counts
 
 
@@ -669,6 +714,86 @@ def bench_val_refusal(sessions: list[dict], path: Path, pool: dict) -> bool:
     if found:
         print(f'refusing to build: {len(found)} tasks of the reserved check set\'s projects were read')
     return bool(found)
+
+
+def marker_regions(ids: list[int], opening: int, closing: int) -> list[tuple[int, int]]:
+    """(start, end) token ranges from each OPENING id through its CLOSING id, both included; an opening that is
+    never closed runs to the end."""
+    regions, start = [], None
+    for i, token in enumerate(ids):
+        if token == opening and start is None:
+            start = i
+        elif token == closing and start is not None:
+            regions.append((start, i + 1))
+            start = None
+    if start is not None:
+        regions.append((start, len(ids)))
+    return regions
+
+
+def labelled_positions(spans) -> set[int]:
+    return {i for a, b in spans for i in range(a, b)}
+
+
+def pair_check(a_rows: list[dict], b_rows: list[dict], tokenizer) -> dict:
+    """The proofs of pair (see the module text) over two window files, with the counts they rest on; 'problems'
+    lists every failed proof, at most a few per kind."""
+    marker = {name: tokenizer.token_to_id(name)
+              for name in ('<|channel>', '<channel|>', '<|tool_call>', '<tool_call|>')}
+    counts = Counter(a_labelled=0, b_labelled=0, a_thought=0, b_thought=0, a_edits=0, b_edits=0)
+    problems: list[str] = []
+    if len(a_rows) != len(b_rows):
+        problems.append(f'A has {len(a_rows)} rows and B {len(b_rows)}')
+    for i, (a, b) in enumerate(zip(a_rows, b_rows)):
+        where = f'row {i + 1} ({a.get("session")} window {a.get("window")})'
+        if (a.get('session'), a.get('window')) != (b.get('session'), b.get('window')):
+            problems.append(f'{where}: B holds {b.get("session")} window {b.get("window")}')
+            continue
+        ids = a['input_ids']
+        if ids != b['input_ids']:
+            problems.append(f'{where}: the input ids differ')
+            continue
+        la, lb = labelled_positions(a['spans']), labelled_positions(b['spans'])
+        thought = {j for s, e in marker_regions(ids, marker['<|channel>'], marker['<channel|>']) for j in range(s, e)}
+        counts.update(a_labelled=len(la), b_labelled=len(lb), a_thought=len(la & thought),
+                      b_thought=len(lb & thought))
+        if lb & thought:
+            problems.append(f'{where}: {len(lb & thought)} thought tokens are labelled in B')
+        if lb - la:
+            problems.append(f'{where}: {len(lb - la)} tokens are labelled in B and not in A')
+        if (la - thought) - lb:
+            problems.append(f'{where}: {len((la - thought) - lb)} tokens of A outside thoughts are not labelled in B')
+        for start, end in marker_regions(ids, marker['<|tool_call>'], marker['<tool_call|>']):
+            region = set(range(start, end))
+            if not region <= la:
+                continue
+            text = tokenizer.decode(ids[start:end], skip_special_tokens=False)
+            calls = tr.parse_raw_turn(text)['tool_calls']
+            if not any(is_source_edit({'function': c}) for c in calls):
+                continue
+            counts['a_edits'] += 1
+            if region <= lb:
+                counts['b_edits'] += 1
+            else:
+                problems.append(f'{where}: the source edit at tokens {start} to {end} is labelled in A, not in B')
+    return {'rows': min(len(a_rows), len(b_rows)), **counts, 'problems': problems}
+
+
+def print_pair(name: str, result: dict) -> None:
+    a, b = result['a_labelled'], result['b_labelled']
+    print(f'pair {name}: {result["rows"]} rows side by side; labelled A {a}, B {b}; thought tokens labelled A '
+          f'{result["a_thought"]} ({result["a_thought"] / a if a else 0:.1%} of A), B {result["b_thought"]}; source '
+          f'edits labelled A {result["a_edits"]}, B {result["b_edits"]}')
+    for problem in result['problems'][:10]:
+        print(f'pair {name}: {problem}')
+
+
+def cmd_pair(args: argparse.Namespace) -> int:
+    tokenizer = tr.load_tokenizer(args.tokenizer)
+    result = pair_check(te.read_jsonl(Path(args.a)), te.read_jsonl(Path(args.b)), tokenizer)
+    print_pair(Path(args.a).name.removesuffix('.jsonl'), result)
+    print('pair: FAIL' if result['problems'] else 'pair: PASS')
+    return 1 if result['problems'] else 0
 
 
 def skip_table(entries: list) -> dict:
@@ -688,6 +813,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         raise SystemExit('give at least one --run with its --arm, or a --served run')
     if args.self_distill and not args.entry_request:
         raise SystemExit('--self-distill needs --entry-request: only sessions of the entry\'s frame are its own')
+    if args.targets != 'full' and not args.self_distill:
+        raise SystemExit(f'--targets {args.targets} is for --self-distill only')
     if not SET_NAME.fullmatch(args.set):
         raise SystemExit(f'--set {args.set!r}: use letters, digits, dot, underscore, hyphen')
     template = Path(args.template).read_text()
@@ -748,8 +875,20 @@ def cmd_build(args: argparse.Namespace) -> int:
     revision = json.loads(MANIFEST.read_text()).get('upstream', {}).get('revision')
     out = Path(args.data_dir) / args.set
     record_dir = Path(args.record_dir)
-    write_lines(out / 'train.jsonl', [w for e in train for w in e['records']])
-    write_lines(out / 'heldout.jsonl', [w for e in heldout for w in e['records']])
+    # The selection is always made with full targets, so A and B hold the same sessions; B is rendered again.
+    actions = {e['id']: render_windows(e['session'], template, args.thoughts, tokenizer, args.beside_text, e['skip'],
+                                       targets='actions')
+               for e in capped} if args.targets != 'full' else {}
+    files = {'train.jsonl': [w for e in train for w in e['records']],
+             'heldout.jsonl': [w for e in heldout for w in e['records']]}
+    b_files = {B_FILES[name]: [w for e in part for w in actions[e['id']]]
+               for name, part in (('train.jsonl', train), ('heldout.jsonl', heldout))} if actions else {}
+    if args.targets == 'actions':
+        files = {name: b_files[B_FILES[name]] for name in files}
+    elif args.targets == 'both':
+        files.update(b_files)
+    for name, rows_of_file in files.items():
+        write_lines(out / name, rows_of_file)
     write_lines(out / 'rows.jsonl', rows)
     write_lines(record_dir / f'{args.set}.provenance.jsonl', [provenance(e, part, revision) for e, part in parts])
     summary = {'all': totals(capped), 'train': totals(train), 'heldout': totals(heldout)}
@@ -763,6 +902,13 @@ def cmd_build(args: argparse.Namespace) -> int:
               'heldout_share': args.heldout_share, 'seed': args.seed, 'entry_request': args.entry_request,
               'sessions_read': len(sessions), 'counts': {reason: counts[reason] for reason in REASONS},
               'caps_removed': len(kept) - len(capped), **summary, 'token_passes': passes, 'epochs': EPOCHS}
+    pairs = {}
+    if args.self_distill:
+        record['targets'] = args.targets
+    if args.targets == 'both':
+        pairs = {name.removesuffix('.jsonl'): pair_check(files[name], files[B_FILES[name]], tokenizer)
+                 for name in B_FILES}
+        record['pair'] = pairs
     (record_dir / f'{args.set}.select.json').write_text(json.dumps(record, indent=1) + '\n')
     print(f'kept {len(capped)} sessions in {summary["all"]["repositories"]} repositories')
     for part in ('train', 'heldout'):
@@ -770,8 +916,14 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(f'{part}: {t["sessions"]} sessions, {t["repositories"]} repositories, {t["windows"]} windows, '
               f'{t["tokens"]} tokens, {t["labelled"]} labelled')
     print(f'token passes for {EPOCHS} epochs of train: {passes}')
-    print(f'wrote {out}/train.jsonl, heldout.jsonl, rows.jsonl, {record_dir / args.set}.provenance.jsonl '
+    print(f'wrote {out}/{", ".join(files)}, rows.jsonl, {record_dir / args.set}.provenance.jsonl '
           f'and .select.json')
+    if pairs:
+        for name, result in pairs.items():
+            print_pair(name, result)
+        failed = any(result['problems'] for result in pairs.values())
+        print('pair: FAIL' if failed else 'pair: PASS')
+        return 1 if failed else 0
     return 0
 
 
@@ -789,6 +941,9 @@ def main(argv: list[str] | None = None) -> int:
                         'projects as one, a refusal of bench-val projects; needs --entry-request')
     b.add_argument('--bench-val', default=str(BENCH_VAL), help='the reserved check set whose projects --self-distill '
                                                                 'refuses')
+    b.add_argument('--targets', choices=('full', 'actions', 'both'), default='full',
+                   help='with --self-distill: loss on the whole answer (full), on the call only (actions), or both '
+                        'sets from one selection, B as train_b.jsonl and heldout_b.jsonl, checked by pair')
     b.add_argument('--set', required=True, help='name of the set, for example pilot-v0')
     b.add_argument('--template', required=True, help='chat template the adapter is served with')
     b.add_argument('--tokenizer', required=True, help='served tokenizer.json')
@@ -812,6 +967,11 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument('--data-dir', default=str(DATA_DIR), help='the windows and rows go to DATA_DIR/<set>/')
     b.add_argument('--record-dir', default=str(RECORD_DIR), help='where <set>.provenance.jsonl and .select.json go')
     b.set_defaults(func=cmd_build)
+    pr = sub.add_parser('pair', help='prove that two window files differ only in the thoughts B leaves unlabelled')
+    pr.add_argument('--a', required=True, help='windows with full targets (train.jsonl)')
+    pr.add_argument('--b', required=True, help='the same windows with actions targets (train_b.jsonl)')
+    pr.add_argument('--tokenizer', required=True, help='served tokenizer.json, to read the source-edit calls')
+    pr.set_defaults(func=cmd_pair)
     args = ap.parse_args(argv)
     return args.func(args)
 

@@ -535,13 +535,16 @@ def test_the_three_session_drops(tmp_path):
     loop = 'Check the value.\n' + 'Wait, check again.\n' * 8
     own_budget = {'extra_body': {'chat_template_kwargs': {'enable_thinking': True}, 'thinking_token_budget': 600}}
     write_sd_run(tmp_path, [
-        spec('ok__clean-1', steps=GOOD),
-        spec('ok__loop-2', steps=[(loop, 'run_command', {'command': 'ls'}), EDIT, SUBMIT]),
-        spec('ok__twice-3', steps=[LOOK, rejected('error'), rejected('status'), EDIT, SUBMIT]),
-        spec('ok__once-4', steps=[LOOK, rejected('error'), EDIT, SUBMIT]),
+        spec('ok__clean-1', steps=GOOD, params=own_budget),
+        spec('ok__loop-2', steps=[(loop, 'run_command', {'command': 'ls'}), EDIT, SUBMIT], params=own_budget),
+        spec('ok__twice-3', steps=[LOOK, rejected('error'), rejected('status'), EDIT, SUBMIT], params=own_budget),
+        spec('ok__once-4', steps=[LOOK, rejected('error'), EDIT, SUBMIT], params=own_budget),
         spec('ok__cut-5', steps=[('Think. ' * 100, 'run_command', {'command': 'ls'}), EDIT, SUBMIT], params=own_budget),
     ])
-    assert sd_build(tmp_path) == 0
+    # The entry is sampled at the same budget; a session at another budget is dropped as 'sampling' first.
+    entry = sd_entry(tmp_path)
+    entry.write_text(json.dumps({**json.loads(entry.read_text()), 'params': own_budget}))
+    assert sd_build(tmp_path, entry=entry) == 0
     counts = sd_record(tmp_path)['counts']
     assert {k: v for k, v in counts.items() if v} == {'looped': 1, 'rejected-edits': 1, 'thought': 1}
     assert {r['instance_id'] for r in read_lines(tmp_path / 'data' / 'sd' / 'rows.jsonl')} == {'ok__clean-1',
@@ -617,3 +620,111 @@ def test_the_served_option_finds_the_served_arm(tmp_path):
     write_run(tmp_path / 'hosted', [spec('ok__clean-1')])
     with pytest.raises(SystemExit, match='no served arm'):
         ts.served_arm(tmp_path / 'hosted' / 'run')
+
+
+SAMPLED = {'temperature': 0.2, 'top_p': 0.95, 'top_k': 64.0, 'max_completion_tokens': 5120,
+           'extra_body': {'chat_template_kwargs': {'enable_thinking': True}, 'thinking_token_budget': 2048,
+                          'top_k': 64.0}}
+
+
+def test_a_session_sampled_under_other_settings_is_dropped_and_counted(tmp_path, capsys):
+    other = lambda **change: {**SAMPLED, **change}  # noqa: E731
+    budget = {**SAMPLED, 'extra_body': {**SAMPLED['extra_body'], 'thinking_token_budget': 1024}}
+    write_sd_run(tmp_path, [spec('ok__same-1', steps=GOOD, params=SAMPLED),
+                            spec('ok__hot-2', steps=GOOD, params=other(temperature=0.6)),
+                            spec('ok__budget-3', steps=GOOD, params=budget),
+                            spec('ok__long-4', steps=GOOD, params=other(max_completion_tokens=8192)),
+                            spec('ok__lost-5', steps=GOOD, params=other(temperature=0.6), resolved=False)])
+    entry = sd_entry(tmp_path)
+    request = json.loads(entry.read_text())
+    entry.write_text(json.dumps({**request, 'params': SAMPLED}))
+    assert sd_build(tmp_path, entry=entry) == 0
+    # Only resolved sessions are read for their frame, as for the system text.
+    assert {k: v for k, v in sd_record(tmp_path)['counts'].items() if v} == {'sampling': 3, 'not-verified': 1}
+    assert [r['instance_id'] for r in read_lines(tmp_path / 'data' / 'sd' / 'rows.jsonl')] == ['ok__same-1']
+    session = {**sd_session(GOOD, params=budget)}
+    assert ts.sampling_differences({'params': SAMPLED}, session) == [
+        'extra_body.thinking_token_budget 1024 where the entry sends 2048']
+    assert ts.sampling_differences({'params': SAMPLED}, sd_session(GOOD, params={**SAMPLED, 'top_k': 64})) == []
+
+
+def test_targets_are_for_self_distill_only(tmp_path):
+    write_run(tmp_path, [spec('ok__clean-1')])
+    with pytest.raises(SystemExit, match='--targets'):
+        build(tmp_path, '--targets', 'actions')
+
+
+def pair_rows(tmp_path, name):
+    return read_lines(tmp_path / 'data' / 'sd' / name)
+
+
+def test_both_targets_write_the_same_windows_with_the_thoughts_unlabelled_in_b(tmp_path, capsys):
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD), spec('ok__other-2', steps=[LOOK, EDIT, TEST, SUBMIT])])
+    decoding_tokenizer(tmp_path)
+    assert sd_build(tmp_path, '--targets', 'both') == 0
+    a, b = pair_rows(tmp_path, 'train.jsonl'), pair_rows(tmp_path, 'train_b.jsonl')
+    assert [(r['session'], r['window'], r['input_ids']) for r in a] == [(r['session'], r['window'], r['input_ids'])
+                                                                        for r in b]
+    assert 0 < sum(r['labelled'] for r in b) < sum(r['labelled'] for r in a)
+    assert pair_rows(tmp_path, 'heldout_b.jsonl') == [] and pair_rows(tmp_path, 'heldout.jsonl') == []
+    printed = capsys.readouterr().out
+    assert 'pair train: 2 rows side by side' in printed and 'pair: PASS' in printed
+    record = sd_record(tmp_path)
+    assert record['targets'] == 'both' and record['pair']['train']['problems'] == []
+    assert record['pair']['train']['b_thought'] == 0 and record['pair']['train']['b_edits'] == 2
+    # A set built alone with full targets is the A file of the pair, byte for byte.
+    first = (tmp_path / 'data' / 'sd' / 'train.jsonl').read_bytes()
+    assert ts.main(['build', '--served', str(tmp_path / 'run'), '--set', 'full', '--self-distill',
+                    '--template', str(TEMPLATE_PATH), '--tokenizer', str(tmp_path / 'tok.json'),
+                    '--budget-tokens', '4000', '--max-thought', '1000', '--pool', str(tmp_path / 'pool.jsonl'),
+                    '--entry-request', str(tmp_path / 'entry.json'), '--bench-val', str(tmp_path / 'val.txt'),
+                    '--per-task', '2', '--per-repo', '4', '--heldout-share', '0',
+                    '--data-dir', str(tmp_path / 'data'), '--record-dir', str(tmp_path / 'record')]) == 0
+    assert (tmp_path / 'data' / 'full' / 'train.jsonl').read_bytes() == first
+
+
+def decoding_tokenizer(tmp_path):
+    """The run's character tokenizer, saved again with a decoder that joins its pieces as the served one does."""
+    from tokenizers import decoders
+    tok = tr.load_tokenizer(str(tmp_path / 'tok.json'))
+    tok.decoder = decoders.Fuse()
+    tok.save(str(tmp_path / 'tok.json'))
+    return tok
+
+
+def test_the_pair_check_names_each_kind_of_difference(tmp_path):
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD)])
+    tok = decoding_tokenizer(tmp_path)
+    assert sd_build(tmp_path, '--targets', 'both') == 0
+    a, b = pair_rows(tmp_path, 'train.jsonl'), pair_rows(tmp_path, 'train_b.jsonl')
+    clean = ts.pair_check(a, b, tok)
+    assert clean['problems'] == [] and clean['a_edits'] == clean['b_edits'] == 1
+    assert clean['a_labelled'] - clean['b_labelled'] == clean['a_thought'] > 0 and clean['b_thought'] == 0
+    assert ts.pair_check(a, b[:-1] if len(b) > 1 else [], tok)['problems'][0].startswith('A has')
+    moved = [{**b[0], 'input_ids': b[0]['input_ids'][:-1] + [b[0]['input_ids'][0]]}] + b[1:]
+    assert 'input ids differ' in ts.pair_check(a, moved, tok)['problems'][0]
+    # B's labels widened back to A's: the thoughts are labelled again.
+    assert any('thought' in p for p in ts.pair_check(a, a, tok)['problems'])
+    # The edit call left out of B's labels.
+    ids = a[0]['input_ids']
+    call_open, call_close = tok.token_to_id('<|tool_call>'), tok.token_to_id('<tool_call|>')
+    regions = ts.marker_regions(ids, call_open, call_close)
+    edit = next(r for r in regions if 'edit_file' in tok.decode(ids[r[0]:r[1]]))
+    narrowed = [[s, e] for s, e in b[0]['spans'] if e <= edit[0] or s >= edit[1]]
+    problems = ts.pair_check(a, [{**b[0], 'spans': narrowed}] + b[1:], tok)['problems']
+    assert any('source edit' in p for p in problems)
+
+
+def test_the_pair_command_reads_two_written_files(tmp_path, capsys):
+    write_sd_run(tmp_path, [spec('ok__clean-1', steps=GOOD)])
+    decoding_tokenizer(tmp_path)
+    assert sd_build(tmp_path, '--targets', 'both') == 0
+    data = tmp_path / 'data' / 'sd'
+    argv = ['pair', '--a', str(data / 'train.jsonl'), '--b', str(data / 'train_b.jsonl'), '--tokenizer',
+            str(tmp_path / 'tok.json')]
+    capsys.readouterr()
+    assert ts.main(argv) == 0
+    assert 'pair: PASS' in capsys.readouterr().out
+    assert ts.main(['pair', '--a', str(data / 'train.jsonl'), '--b', str(data / 'train.jsonl'), '--tokenizer',
+                    str(tmp_path / 'tok.json')]) == 1
+    assert 'pair: FAIL' in capsys.readouterr().out

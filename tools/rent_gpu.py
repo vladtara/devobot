@@ -3,10 +3,12 @@ detached from the connection, follow them, pull the output back and wipe the mac
 the owner creates and stops the machine at the provider. See tools/rent/RUNBOOK.md for the order of the commands.
 
   python tools/rent_gpu.py bundle --train F [--heldout F] --canary F [--tokenizer F] --out DIR
+      [--train-b F --heldout-b F] [--guard-prompts F] [--smoke-adapter DIR]
   python tools/rent_gpu.py push --bundle DIR
   python tools/rent_gpu.py setup [--repo ID]
   python tools/rent_gpu.py probe --label L [remote_run.py probe options]
   python tools/rent_gpu.py train --label L [remote_run.py train options]
+  python tools/rent_gpu.py guard --label L [--smoke] -- --adapter DIR [train_guard.py run or smoke options]
   python tools/rent_gpu.py tail [--lines N] [--log NAME]
   python tools/rent_gpu.py follow --label L [--every 120] [--max-minutes 600]
   python tools/rent_gpu.py status
@@ -20,6 +22,14 @@ wheel, anything under the organizers' wheel folder, the local weights or the fre
 session is a competition or fresh task's run (or is not given), and any file, or decoded window, that holds the
 teacher key's variable name or a line that looks like an API key. `push` compares the remote sha256 sums with
 bundle.json.
+
+For the A/B on training targets (.docs/sdd/2026-11-17-selfdistill/plan.md, revised 2026-11-17) the bundle also
+takes B's windows (--train-b and --heldout-b, shipped as train_b.jsonl and heldout_b.jsonl and refused unless
+train_select.pair_check finds them A's windows with the thoughts unlabelled), the guard's prompts (--guard-prompts,
+shipped with train_guard.py, held to the same origin and secret rules as the windows, by their names) and an
+adapter folder for the guard's smoke run (--smoke-adapter, its config and weights under smoke_adapter/). `guard`
+starts train_guard.py run, or smoke with --smoke, detached like a training run, with the model, the prompts and
+runs/LABEL/samples.jsonl set here.
 
 Every remote call has a time limit: --ssh-timeout (default 90 s) for the short calls, --transfer-timeout (default
 1800 s) for rsync. A call past its limit is stopped with its children and the command ends with exit 124. After a
@@ -56,6 +66,13 @@ CODE = {'train_lora.py': TOOLS / 'train_lora.py', 'adapter_probe.py': TOOLS / 'a
         'train_requirements.txt': TOOLS / 'train_requirements.txt',
         'remote_setup.sh': TOOLS / 'rent' / 'remote_setup.sh', 'remote_run.py': TOOLS / 'rent' / 'remote_run.py'}
 REMOTE_RUN = TOOLS / 'rent' / 'remote_run.py'
+GUARD = TOOLS / 'rent' / 'train_guard.py'
+GUARD_PROMPTS = 'guard_prompts.jsonl'
+# B's file of each A file: the same windows, other labels.
+B_WINDOWS = {'train_b.jsonl': 'train.jsonl', 'heldout_b.jsonl': 'heldout.jsonl'}
+SMOKE_ADAPTER = 'smoke_adapter'
+ADAPTER_FILES = ('adapter_config.json', 'adapter_model.safetensors')
+GUARD_SET = ('--model', '--prompts', '--out')
 MANIFEST = 'bundle.json'
 REFUSED_DIRS = (Path('/home/kreng/data/adapter/wheel'), Path('/home/kreng/data/gemma4'), Path('/home/kreng/data/fresh'))
 SECRET_NAME = b'TEACHER_API_KEY'
@@ -67,7 +84,7 @@ TOKENIZER = Path('/home/kreng/data/train/tokenizer/tokenizer.json')
 # Plan, Phase 3: the rented machine gets no session of a competition or fresh task. Eval sessions are saved under
 # results/kaggle, and the fresh tasks' runs carry 'fresh' in their names.
 REFUSED_SOURCES = ('results/kaggle', 'fresh')
-WINDOW_FILES = ('train.jsonl', 'heldout.jsonl')
+WINDOW_FILES = ('train.jsonl', 'heldout.jsonl', *B_WINDOWS)
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 RSYNC_TEMP = re.compile(r'\..+\.[A-Za-z0-9]{6}')
 # ServerAliveInterval=30 alone once let a tail sit in ssh for 80 minutes; the limit of run is the guard that holds,
@@ -206,13 +223,14 @@ def load_tokenizer(path: Path, expected: Path):
 
 def window_refusals(name: str, path: Path, tokenizer) -> list[str]:
     """Windows of a competition or fresh task, or of unknown origin, and secrets in the decoded text of any row with
-    token ids: a byte scan of the ids cannot see them."""
+    token ids: a byte scan of the ids cannot see them. A guard prompt's origin is its name."""
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     found = []
-    if name in WINDOW_FILES:
+    if name in WINDOW_FILES or name == GUARD_PROMPTS:
+        keys = ('name',) if name == GUARD_PROMPTS else ('source', 'session')
         bad: dict[str, int] = {}
         for row in rows:
-            origin = ' '.join(str(row[k]) for k in ('source', 'session') if k in row)
+            origin = ' '.join(str(row[k]) for k in keys if k in row)
             if not origin or any(piece in origin.lower() for piece in REFUSED_SOURCES):
                 bad[origin or 'no source or session'] = bad.get(origin or 'no source or session', 0) + 1
         if bad:
@@ -225,13 +243,37 @@ def window_refusals(name: str, path: Path, tokenizer) -> list[str]:
     return found
 
 
+def pair_refusals(sources: dict[str, Path], tokenizer) -> list[str]:
+    """B's windows that are not A's windows with the thoughts unlabelled (train_select.pair_check)."""
+    import train_select as ts
+    found = []
+    for b_name, a_name in B_WINDOWS.items():
+        if b_name not in sources:
+            continue
+        a_rows, b_rows = ([json.loads(line) for line in sources[name].read_text().splitlines() if line.strip()]
+                          for name in (a_name, b_name))
+        for problem in ts.pair_check(a_rows, b_rows, tokenizer)['problems'][:5]:
+            found.append(f'{b_name} {sources[b_name]}: not the windows of {a_name} with other labels: {problem}')
+    return found
+
+
 def cmd_bundle(args: argparse.Namespace) -> int:
     import kaggle_train as ktr
     out = Path(args.out)
     if out.exists():
         raise SystemExit(f'{out} exists; give a new folder')
+    if args.heldout_b and not args.train_b:
+        raise SystemExit('--heldout-b needs --train-b')
+    if args.train_b and (args.heldout is None) != (args.heldout_b is None):
+        raise SystemExit('--train-b needs --heldout-b when --heldout is given, and none without it: B is trained and '
+                         'measured as A is')
     sources = {**CODE, 'train.jsonl': Path(args.train), 'canary.jsonl': Path(args.canary),
                **({'heldout.jsonl': Path(args.heldout)} if args.heldout else {}),
+               **({'train_b.jsonl': Path(args.train_b)} if args.train_b else {}),
+               **({'heldout_b.jsonl': Path(args.heldout_b)} if args.heldout_b else {}),
+               **({GUARD_PROMPTS: Path(args.guard_prompts), 'train_guard.py': GUARD} if args.guard_prompts else {}),
+               **({f'{SMOKE_ADAPTER}/{name}': Path(args.smoke_adapter) / name for name in ADAPTER_FILES}
+                  if args.smoke_adapter else {}),
                **{name: ktr.UPLOAD_CODE / name for name in ktr.SIDE_FILES}}
     missing = [f'{name} {path}' for name, path in sources.items() if not path.is_file()]
     if missing:
@@ -240,19 +282,22 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     if refusals:
         print('\n'.join(refusals))
         raise SystemExit(f'{len(refusals)} refusals; nothing bundled')
-    ktr.check_windows(args.train, '--train')
-    if args.heldout:
-        ktr.check_windows(args.heldout, '--heldout')
+    for name, option in (('train.jsonl', '--train'), ('heldout.jsonl', '--heldout'), ('train_b.jsonl', '--train-b'),
+                         ('heldout_b.jsonl', '--heldout-b')):
+        if name in sources:
+            ktr.check_windows(str(sources[name]), option)
     ktr.check_canary(args.canary)
     tokenizer = load_tokenizer(Path(args.tokenizer or TOKENIZER), sources['expected.json'])
-    refusals = [r for name in (*WINDOW_FILES, 'canary.jsonl') if name in sources
+    refusals = [r for name in (*WINDOW_FILES, 'canary.jsonl', GUARD_PROMPTS) if name in sources
                 for r in window_refusals(name, sources[name], tokenizer)]
+    refusals += pair_refusals(sources, tokenizer)
     if refusals:
         print('\n'.join(refusals))
         raise SystemExit(f'{len(refusals)} refusals; nothing bundled')
     out.mkdir(parents=True)
     files = {}
     for name, path in sorted(sources.items()):
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, out / name)
         files[name] = {'sha256': sha256(out / name), 'bytes': (out / name).stat().st_size}
     (out / MANIFEST).write_text(json.dumps({'files': files}, indent=1) + '\n')
@@ -327,7 +372,7 @@ def check_bundle(bundle: Path) -> dict:
         files = json.loads((bundle / MANIFEST).read_text())['files']
     except (OSError, ValueError, KeyError) as exc:
         raise SystemExit(f'{bundle / MANIFEST}: unreadable ({exc}); build the bundle with the bundle command')
-    present = {p.name for p in bundle.iterdir() if p.name != MANIFEST}
+    present = {p.relative_to(bundle).as_posix() for p in bundle.rglob('*') if p.is_file()} - {MANIFEST}
     wrong = [f'{n} not in {MANIFEST}' for n in sorted(present - set(files))]
     wrong += [f'{n} missing' for n in sorted(set(files) - present)]
     wrong += [f'{n} changed' for n in sorted(present & set(files)) if sha256(bundle / n) != files[n]['sha256']]
@@ -430,6 +475,33 @@ def cmd_run(args: argparse.Namespace) -> int:
              f'if [ -e runs/{label} ] || [ -e logs/{label}.log ]; then echo "{label} was used in {work}; choose a '
              f'new label"; exit 3; fi; ')
     return started(connection(args), detached(work, label, command, guard), f'{args.cmd} start')
+
+
+def guard_module():
+    spec = importlib.util.spec_from_file_location('train_guard', GUARD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    """train_guard.py run (or smoke) on the bundle's model and prompts, its samples in runs/LABEL; the options after
+    the label go to it, checked here by its own parser first."""
+    work, label = check_work(args.work), check_label(args.label)
+    options = list(args.options)
+    given = [o for o in options for flag in GUARD_SET if o == flag or o.startswith(flag + '=')]
+    if given:
+        raise SystemExit(f'{", ".join(given)}: set from the bundle and the label; leave it out')
+    mode = 'smoke' if args.smoke else 'run'
+    fixed = ['--model', 'model', '--prompts', GUARD_PROMPTS, '--out', f'runs/{label}/samples.jsonl']
+    guard_module().parse_args([mode, *fixed, *options])
+    command = f'venv/bin/python train_guard.py {mode} {shlex.join(fixed + options)}'
+    guard = (f'if [ ! -x venv/bin/python ]; then echo "no venv in {work}: run setup first"; exit 3; fi; '
+             f'[ -e train_guard.py ] && [ -e {GUARD_PROMPTS} ] || {{ echo "no guard in {work}: bundle with '
+             f'--guard-prompts"; exit 3; }}; '
+             f'if [ -e runs/{label} ] || [ -e logs/{label}.log ]; then echo "{label} was used in {work}; choose a '
+             f'new label"; exit 3; fi; ')
+    return started(connection(args), detached(work, label, command, guard), f'guard {mode} start')
 
 
 def cmd_tail(args: argparse.Namespace) -> int:
@@ -703,6 +775,10 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument('--tokenizer', help=f'tokenizer.json that decodes the windows for the secret scan; default '
                                        f'{TOKENIZER}')
     b.add_argument('--out', required=True)
+    b.add_argument('--train-b', help='B\'s training windows: train.jsonl\'s windows with the thoughts unlabelled')
+    b.add_argument('--heldout-b', help='B\'s held-out windows, beside --heldout')
+    b.add_argument('--guard-prompts', help='guard_prompts.jsonl of train_guard.py prompts; ships train_guard.py too')
+    b.add_argument('--smoke-adapter', help='an exported adapter folder for the guard\'s smoke run')
     b.set_defaults(fn=cmd_bundle)
     p = sub.add_parser('push', parents=[conn], allow_abbrev=False, help='rsync the bundle and compare the sums')
     p.add_argument('--bundle', required=True)
@@ -715,6 +791,11 @@ def main(argv: list[str] | None = None) -> int:
                            help=f'start remote_run.py {mode}, detached; other options go to it')
         r.add_argument('--label', required=True, help='names runs/LABEL and logs/LABEL.log on the remote machine')
         r.set_defaults(fn=cmd_run)
+    g = sub.add_parser('guard', parents=[conn], allow_abbrev=False,
+                       help='start train_guard.py run, detached; other options go to it')
+    g.add_argument('--label', required=True, help='names runs/LABEL and logs/LABEL.log on the remote machine')
+    g.add_argument('--smoke', action='store_true', help='start train_guard.py smoke instead of run')
+    g.set_defaults(fn=cmd_guard)
     t = sub.add_parser('tail', parents=[conn], allow_abbrev=False, help='last lines of the newest remote log')
     t.add_argument('--lines', type=int, default=60)
     t.add_argument('--log', help='setup or a label; default: the newest log')
@@ -737,7 +818,7 @@ def main(argv: list[str] | None = None) -> int:
     args, extra = ap.parse_known_args(argv)
     if extra and extra[0] == '--':
         extra = extra[1:]
-    if extra and args.cmd not in ('probe', 'train'):
+    if extra and args.cmd not in ('probe', 'train', 'guard'):
         ap.error(f'unrecognized arguments: {" ".join(extra)}')
     args.options = extra
     try:
