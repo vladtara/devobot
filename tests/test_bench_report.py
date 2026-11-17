@@ -144,3 +144,98 @@ def test_main_prints_the_table_and_the_paired_reading(runs, capsys):
             '1 only by bench-control-1, sign test p 1.000') in text
     assert '  only bench-t1024-1: t3, t4' in text and '  only bench-control-1: t1' in text
     assert 'ran in one only' not in text
+
+
+def budget_call(task, n, latency, tokens, budget=2048):
+    c = call(task, n, 100.0 + n, latency, ['run_command'], tokens=tokens)
+    c['sent_params'] = {'temperature': 0.2, 'extra_body': {'thinking_token_budget': budget}}
+    return c
+
+
+def write_patch(runs, label, task, files):
+    d = runs / label / 'output' / ARM / 'results' / 's0' / 'patches'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f'{task}.patch').write_text(''.join(f'diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1 @@\n-x\n+y\n'
+                                             for f in files))
+
+
+@pytest.fixture
+def extra_runs(tmp_path):
+    # Arm a: t1 has two long calls (one cut at the budget), a patch on two source files; t2 has an empty patch and
+    # a call without sent parameters; t3 touches one source file and two test files.
+    write_run(tmp_path, 'a', [session('t1', True, 400), session('t2', False, 0), session('t3', False, 90)], [
+        budget_call('t1', 0, 30.0, 2046),
+        budget_call('t1', 1, 12.5, 1001),
+        budget_call('t1', 2, 3.0, 1000),
+        call('t2', 0, 10.0, 9.0, ['read_file'], tokens=3000),
+        budget_call('t3', 0, 2.0, 50),
+    ])
+    write_patch(tmp_path, 'a', 't1', ['pkg/core.py', 'pkg/util.py', 'README.md'])
+    write_patch(tmp_path, 'a', 't3', ['pkg/core.py', 'tests/test_core.py', 'pkg/core_test.py', 'testing/x.py'])
+    write_run(tmp_path, 'b', [session('t1', False, 10), session('t2', True, 10), session('t3', True, 10)],
+              [budget_call('t1', 0, 1.0, 1022, budget=1024)])
+    write_run(tmp_path, 'c1', [session('t1', True, 10), session('t2', False, 0), session('t3', True, 10)], [])
+    write_run(tmp_path, 'c2', [session('t1', False, 0), session('t2', False, 0), session('t3', True, 10)], [])
+    return tmp_path
+
+
+def test_source_files_leave_out_tests_and_other_files():
+    text = ''.join(f'diff --git a/{f} b/{f}\n' for f in ['a/b.py', 'tests/c.py', 'a/test_d.py', 'a/e_test.py',
+                                                         'testing/f.py', 'g.txt', 'h/test/i.py', 'j.py'])
+    assert br.source_files(text) == {'a/b.py', 'j.py'}
+
+
+def test_extra_counters_per_session_and_per_arm(extra_runs):
+    _, path = br.arm_dir(extra_runs, 'a')
+    rows = {r['task']: r for r in br.session_rows(path)}
+    # Over 1,000 output tokens is slow (1,001 counts, 1,000 does not); a call at the budget minus 2 is cut.
+    assert rows['t1']['slow_s'] == 42.5 and rows['t1']['cut_calls'] == 1 and rows['t1']['sources'] == 2
+    assert rows['t2']['slow_s'] == 9.0 and rows['t2']['cut_calls'] == 0 and rows['t2']['budgets'] == []
+    assert rows['t3']['sources'] == 1
+    e = br.extra_totals(list(rows.values()))
+    assert e == {'slow_s': 17.2, 'empty': 1, 'multi_src': 1, 'cut': 1, 'cut_pct': 20.0, 'budgets': [2048],
+                 'calls_per_session': 1.7}
+
+
+def test_a_label_is_paired_against_each_control_and_compared_with_their_mean_count():
+    x = {'t1': True, 't2': False, 't3': True, 't4': False, 't5': True}
+    c1 = {'t1': True, 't2': True, 't3': False, 't4': False}
+    c2 = {'t1': False, 't2': True, 't3': False, 't4': False, 't5': True}
+    r = br.against_controls(x, {'c1': c1, 'c2': c2})
+    # t5 is not in c1, so nothing reads it, not even the pairing with c2.
+    assert r['paired'] == 4 and r['resolved'] == 2 and r['counts'] == {'c1': 2, 'c2': 1}
+    assert r['mean'] == 1.5 and r['difference'] == 0.5 and r['noise'] == [('c1', 'c2', 1)]
+    assert r['pairs']['c1']['only_a'] == ['t3'] and r['pairs']['c1']['only_b'] == ['t2']
+    assert r['pairs']['c2']['only_a'] == ['t1', 't3'] and r['pairs']['c2']['only_b'] == ['t2']
+    assert r['pairs']['c2']['unpaired'] == [] and math.isclose(r['pairs']['c1']['p'], 1.0)
+    assert not hasattr(br, 'pair_mean')
+
+
+def test_main_prints_the_second_table_the_subset_and_the_mean_pairing(extra_runs, tmp_path, capsys):
+    subset = tmp_path / 'subset.txt'
+    subset.write_text('t1\nt3\n')
+    assert br.main(['a', 'b', '--controls', 'c1', 'c2', '--runs-dir', str(extra_runs)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    head = out.index(next(line for line in out if line.split()[:2] == ['arm', 'long_s']))
+    assert out[head].split() == ['arm', 'long_s', 'empty', '2src', 'cut', 'cut_pct', 'budget', 'calls/s']
+    assert out[head + 1].split() == ['a', '17.2', '1', '1', '1', '20.0', '2048', '1.7']
+    assert out[head + 2].split() == ['b', '0.3', '0', '0', '1', '100.0', '1024', '0.3']
+    text = '\n'.join(out)
+    assert ('a against the controls on 3 tasks that ran in all: a resolved 1; c1 2, c2 1; mean 1.5; difference '
+            '-0.5; control against control: c1 minus c2 +1') in text
+    assert '  against c1: b 0, c 1, sign test p 1.000; only a: -; only c1: t3' in text
+    assert '  against c2: b 1, c 1, sign test p 1.000; only a: t1; only c2: t3' in text
+    assert ('b against the controls on 3 tasks that ran in all: b resolved 2; c1 2, c2 1; mean 1.5; difference '
+            '+0.5') in text
+    assert '  against c2: b 1, c 0, sign test p 1.000; only b: t2; only c2: -' in text
+    assert 'c1 against the controls' not in text and 'per-task mean' not in text
+    assert br.main(['a', 'b', '--controls', 'c1', 'c2', '--subset', str(subset), '--runs-dir', str(extra_runs)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith('subset ') and out[0].endswith('2 task ids; every table below holds only those tasks')
+    assert next(line for line in out if line.startswith('a ')).split()[:3] == ['a', '2', '1']
+    assert 'a against the controls on 2 tasks that ran in all: a resolved 1; c1 2, c2 1' in '\n'.join(out)
+
+
+def test_one_label_after_controls_is_refused(extra_runs):
+    with pytest.raises(SystemExit):
+        br.main(['a', '--controls', 'c1', '--runs-dir', str(extra_runs)])
