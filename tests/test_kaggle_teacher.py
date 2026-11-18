@@ -682,12 +682,19 @@ def train_dataset(root: Path, records: list[dict], snapshots: dict[str, bytes]) 
             'tasks_sha256': hashlib.sha256((root / 'tasks_pr.jsonl').read_bytes()).hexdigest()}
 
 
+def write_start_patches(runs: Path, patches: dict[str, str]) -> dict:
+    """start_patches.json of a run dataset, and the hashes run.json names for it, as the launcher writes them."""
+    (runs / kt.START_PATCHES_FILE).write_bytes(json.dumps(patches).encode())
+    return {name: hashlib.sha256(text.encode()).hexdigest() for name, text in patches.items()}
+
+
 def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: float, concurrency: int,
                extra_stub: str = '', tasks: list | None = None, install: dict | None = None,
-               env_extra: dict | None = None, samples: int = 1) -> dict:
+               env_extra: dict | None = None, samples: int = 1, start_patches: dict | None = None) -> dict:
     """Run the kernel script on synthetic tasks against a local stand-in for the model, with the key in a
     mounted devobot-teacher-key dataset; extra_stub is more of the sitecustomize module. tasks replaces the
-    synthetic tasks of task_names; install, the install lines by task id, makes the run one of sweep arm deps."""
+    synthetic tasks of task_names; install, the install lines by task id, makes the run one of sweep arm deps;
+    start_patches, the patch text by session, gives each session its start patch."""
     owned = tmp / 'input' / 'datasets' / 'own'
     tasks = tasks or [synthetic_task(tmp / 'repos' / name, name) for name in task_names]
     hashes = train_dataset(owned / 'devobot-train', [r for r, _ in tasks], {r['instance_id']: s for r, s in tasks})
@@ -699,6 +706,8 @@ def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: 
     runs = owned / 'devobot-teacher-runs'
     runs.mkdir(parents=True)
     zip_dir(SUBMISSION, runs / 'submission.zip')
+    if start_patches is not None:
+        hashes['start_patches'] = write_start_patches(runs, start_patches)
     (runs / 'run.json').write_text(json.dumps({
         'label': 'teacher-dry', 'arms': arms, 'task_ids': [r['instance_id'] for r, _ in tasks],
         'samples': samples, 'seed': 0, 'concurrency': concurrency, 'budget_usd': budget, **hashes}))
@@ -1343,22 +1352,27 @@ class ServedStandIn(BaseHTTPRequestHandler):
 
 def served_kernel_run(tmp: Path, entry: Path, model_id: str = 'g31a', listed=('g31a', 'gemma-base'),
                       models_fail: int = 0, token_sha: str | None = None, key_dataset: bool = False,
-                      models_garbled: int = 0) -> dict:
-    """The kernel script on one synthetic task as a served run against ServedStandIn, with the run.json the launcher
-    writes; token_sha None stamps the sha256 of the mounted token file, '' leaves the guard line as it is."""
+                      models_garbled: int = 0, task_names: tuple = ('synth__flat-1',), samples: int = 1,
+                      concurrency: int = 1, start_patches: dict | None = None, stand_in=None) -> dict:
+    """The kernel script on synthetic tasks as a served run against ServedStandIn (or stand_in, a subclass), with the
+    run.json the launcher writes; token_sha None stamps the sha256 of the mounted token file, '' leaves the guard
+    line as it is; start_patches, the patch text by session, gives each session its start patch."""
     owned = tmp / 'input' / 'datasets' / 'own'
-    task = synthetic_task(tmp / 'repos' / 'synth__flat-1', 'synth__flat-1')
-    hashes = train_dataset(owned / 'devobot-train', [task[0]], {'synth__flat-1': task[1]})
+    tasks = [synthetic_task(tmp / 'repos' / name, name) for name in task_names]
+    hashes = train_dataset(owned / 'devobot-train', [r for r, _ in tasks], {r['instance_id']: s for r, s in tasks})
     runs = owned / 'devobot-teacher-runs'
     runs.mkdir(parents=True)
     zip_dir(entry, runs / 'submission.zip')
-    handler = type('Served', (ServedStandIn,), {'seen': [], 'listed': tuple(listed), 'models_fail': models_fail,
-                                                'models_garbled': models_garbled})
+    if start_patches is not None:
+        hashes['start_patches'] = write_start_patches(runs, start_patches)
+    handler = type('Served', (stand_in or ServedStandIn,), {'seen': [], 'listed': tuple(listed),
+                                                            'models_fail': models_fail,
+                                                            'models_garbled': models_garbled})
     server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f'http://127.0.0.1:{server.server_port}/v1'
-    run_cfg = {'label': 'served-dry', 'arms': [kt.served_arm(model_id)], 'task_ids': ['synth__flat-1'], 'samples': 1,
-               'seed': 0, 'concurrency': 1, 'sweep_arm': 'plain', **hashes,
+    run_cfg = {'label': 'served-dry', 'arms': [kt.served_arm(model_id)], 'task_ids': list(task_names),
+               'samples': samples, 'seed': 0, 'concurrency': concurrency, 'sweep_arm': 'plain', **hashes,
                'served': {'base': base, 'model': model_id}}
     (runs / 'run.json').write_text(json.dumps(run_cfg, indent=1))
     (runs / 'served_token.txt').write_text(TOKEN + '\n')
@@ -1752,3 +1766,706 @@ def test_served_report_refuses_a_hosted_run(tmp_path, monkeypatch):
     (tmp_path / 'pilot' / 'output' / 'run_meta.json').write_text(json.dumps({'run_cfg': {'arms': [arm_entry()]}}))
     with pytest.raises(SystemExit, match='not a served run'):
         kt.main(['served-report', '--label', 'pilot'])
+
+
+# Start patches and verify-only runs
+
+
+def answer_patch(new: int, old: int = 41) -> str:
+    """A patch of the synthetic task that makes answer() return new, written against a body that returns old; the
+    task's body returns 41, so any other old does not apply."""
+    name = 'devset_synth_flat/__init__.py'
+    return (f'diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1,2 +1,2 @@\n def answer():\n'
+            f'-    return {old}\n+    return {new}\n')
+
+
+def file_patch(name: str) -> str:
+    """A patch of one line of one file."""
+    return f'diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-a\n+b\n'
+
+
+def patch_folder(folder: Path, files: dict) -> Path:
+    folder.mkdir(parents=True)
+    for name, content in files.items():
+        (folder / name).write_bytes(content if isinstance(content, bytes) else content.encode())
+    return folder
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_each_session_takes_its_own_start_patch_file_else_the_file_of_its_task(tmp_path):
+    crlf = 'diff --git a/x b/x\r\n--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n'
+    folder = patch_folder(tmp_path / 'patches', {
+        'a.s0.patch': answer_patch(42), 'a.s1.patch': answer_patch(40), 'b.patch': crlf, 'b.s1.patch': answer_patch(7),
+        'c.s0.patch': 'of a task the run does not hold'})
+    assert kt.read_start_patches(folder, ['a', 'b'], 2) == {
+        'a.s0': answer_patch(42), 'a.s1': answer_patch(40), 'b.s0': crlf, 'b.s1': answer_patch(7)}
+    assert kt.read_start_patches(folder, ['b'], 1) == {'b.s0': crlf}
+    with pytest.raises(SystemExit, match=r'no a\.s2\.patch or a\.patch'):
+        kt.read_start_patches(folder, ['a'], 3)
+
+
+@pytest.mark.parametrize('files, extra, needle', [
+    ({'o__r0-0.s0.patch': answer_patch(42)}, ('--samples', '2'), 'no o__r0-0.s1.patch or o__r0-0.patch'),
+    ({'o__r1-1.patch': answer_patch(42)}, (), 'no o__r0-0.s0.patch or o__r0-0.patch'),
+    ({'o__r0-0.patch': ' \n'}, (), 'o__r0-0.patch is empty'),
+    ({'o__r0-0.patch': b'\xff\xfe'}, (), 'o__r0-0.patch: UnicodeDecodeError'),
+    ({'o__r0-0.patch': file_patch('tests/test_x.py') + file_patch('setup.cfg')}, (),
+     'o__r0-0.patch changes only tests or runner configuration'),
+    (None, (), 'is not a folder'),
+], ids=['no-file-of-a-sample', 'no-file-of-a-task', 'empty', 'not-utf8', 'protected-only', 'no-folder'])
+def test_a_run_refuses_a_session_without_a_usable_start_patch_before_any_upload(train_lists, tmp_path, files, extra,
+                                                                                needle):
+    folder = tmp_path / 'patches'
+    if files is not None:
+        patch_folder(folder, files)
+    with pytest.raises(SystemExit) as exc:
+        kt.main([*run_args(train_lists, ['o__r0-0']), '--start-patches', str(folder), *extra])
+    assert needle in str(exc.value)
+    assert train_lists['calls'] == [] and not (kt.RUNS_DIR / 'teacher-x').exists()
+
+
+def verify_only_args(lists, folder, tasks=('o__r0-0',), submission=None, kernel='devobot-teacher',
+                     extra=()) -> list[str]:
+    task_file = lists['tmp'] / 'tasks.txt'
+    task_file.write_text(''.join(t + '\n' for t in tasks))
+    return ['run', '--label', 'teacher-x', '--tasks', str(task_file), '--submission',
+            str(submission or lists['tmp'] / 'missing.zip'), '--kernel', kernel, '--start-patches', str(folder),
+            '--verify-only', *extra]
+
+
+@pytest.mark.parametrize('extra', [
+    ('--arms', 'arms.json'), ('--budget-usd', '1'), ('--served-base', 'http://203.0.113.7:41234/v1'),
+    ('--served-model', 'g31a'), ('--served-token-file', 'token.txt'), ('--key-dataset',),
+    ('--max-time-minutes', '10'),
+], ids=lambda extra: extra[0])
+def test_a_verify_only_run_refuses_every_option_of_a_model_before_any_kaggle_call(train_lists, tmp_path, extra):
+    folder = patch_folder(tmp_path / 'patches', {'o__r0-0.patch': answer_patch(42)})
+    with pytest.raises(SystemExit, match='a verify-only run takes no') as exc:
+        kt.main(verify_only_args(train_lists, folder, extra=extra))
+    assert extra[0] in str(exc.value)
+    assert train_lists['calls'] == [] and not (kt.RUNS_DIR / 'teacher-x').exists()
+
+
+def test_verify_only_is_refused_without_start_patches(train_lists):
+    argv = verify_only_args(train_lists, 'unused')
+    i = argv.index('--start-patches')
+    with pytest.raises(SystemExit, match='--verify-only needs --start-patches'):
+        kt.main(argv[:i] + argv[i + 2:])
+    assert train_lists['calls'] == []
+
+
+def uploading_kaggle(seen: list, uploaded: dict):
+    """serving_kaggle that also keeps the bytes of every file of the uploaded folder."""
+    serving = serving_kaggle(seen)
+
+    def fake_kaggle(*args, check=True, capture=False):
+        if args[:2] in (('datasets', 'create'), ('datasets', 'version')):
+            folder = Path(args[args.index('-p') + 1])
+            uploaded.update({p.name: p.read_bytes() for p in folder.iterdir()})
+        return serving(*args, check=check, capture=capture)
+    return fake_kaggle
+
+
+@pytest.mark.parametrize('kernel', ['devobot-teacher', 'devobot-served'])
+def test_a_verify_only_run_uploads_the_patches_and_names_their_hashes_and_no_model(train_lists, monkeypatch, tmp_path,
+                                                                                   kernel):
+    seen, uploaded = [], {}
+    monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
+    crlf = 'diff --git a/x b/x\r\n--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n'
+    folder = patch_folder(tmp_path / 'patches', {
+        'o__r0-0.s0.patch': answer_patch(42), 'o__r0-0.s1.patch': answer_patch(40), 'o__r1-1.patch': crlf,
+        'o__r2-2.patch': 'of a task the run does not hold'})
+    zipped = zip_dir(SUBMISSION, tmp_path / 'submission.zip')
+    kt.main(verify_only_args(train_lists, folder, tasks=('o__r0-0', 'o__r1-1'), submission=zipped, kernel=kernel,
+                             extra=('--samples', '2')))
+    assert set(uploaded) == {'run.json', 'submission.zip', 'dataset-metadata.json', 'start_patches.json'}
+    assert json.loads(uploaded['start_patches.json']) == {
+        'o__r0-0.s0': answer_patch(42), 'o__r0-0.s1': answer_patch(40), 'o__r1-1.s0': crlf, 'o__r1-1.s1': crlf}
+    run = json.loads(uploaded['run.json'])
+    file_sha = lambda name: hashlib.sha256((folder / name).read_bytes()).hexdigest()  # noqa: E731
+    assert run['start_patches'] == {
+        'o__r0-0.s0': file_sha('o__r0-0.s0.patch'), 'o__r0-0.s1': file_sha('o__r0-0.s1.patch'),
+        'o__r1-1.s0': file_sha('o__r1-1.patch'), 'o__r1-1.s1': file_sha('o__r1-1.patch')}
+    assert run['verify_only'] is True and run['arms'] == [kt.verify_only_arm()] and run['samples'] == 2
+    assert run['task_ids'] == ['o__r0-0', 'o__r1-1']
+    assert not {'budget_usd', 'served', 'max_time_minutes'} & set(run)
+    push = next(a for a in seen if a[:2] == ('kernels', 'push'))
+    kernel_dir = Path(push[push.index('-p') + 1])
+    assert (kernel_dir / 'teacher.py').read_text() == TEACHER.read_text().replace(
+        GUARD_LINE, f"EXPECTED_RUN_SHA256 = '{hashlib.sha256(uploaded['run.json']).hexdigest()}'")
+    meta = json.loads((kernel_dir / 'kernel-metadata.json').read_text())
+    assert meta['id'].endswith(f'/{kernel}') and kt.KEY_DATASET not in meta['dataset_sources']
+
+
+def test_a_hosted_run_with_start_patches_keeps_its_arms_and_budget(train_lists, monkeypatch, tmp_path, capsys):
+    seen, uploaded = [], {}
+    monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
+    folder = patch_folder(tmp_path / 'patches', {'o__r0-0.patch': answer_patch(42)})
+    zipped = zip_dir(SUBMISSION, tmp_path / 'submission.zip')
+    kt.main([*run_args(train_lists, ['o__r0-0'], submission=zipped, budget=0.5), '--start-patches', str(folder)])
+    run = json.loads(uploaded['run.json'])
+    assert run['start_patches'] == {'o__r0-0.s0': sha256_text(answer_patch(42))} and 'verify_only' not in run
+    assert run['budget_usd'] == 0.5 and [a['name'] for a in run['arms']] == ['gemma', 'qwen27']
+    assert json.loads(uploaded['start_patches.json']) == {'o__r0-0.s0': answer_patch(42)}
+    assert run['start_patch_stripped_files'] == {'o__r0-0.s0': 0}
+    assert 'start patches change tests' not in capsys.readouterr().out
+
+
+def test_a_run_without_the_option_uploads_no_start_patches(train_lists, monkeypatch, tmp_path):
+    seen, uploaded = [], {}
+    monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
+    kt.main(run_args(train_lists, ['o__r0-0'], submission=zip_dir(SUBMISSION, tmp_path / 'submission.zip'), budget=0.5))
+    assert 'start_patches.json' not in uploaded
+    assert not {'start_patches', 'verify_only'} & set(json.loads(uploaded['run.json']))
+
+
+def test_summary_counts_start_patch_skips_apart_from_budget_and_install_skips(tmp_path):
+    unapplied = {**session_row('b', resolved=None, skipped='start_patch'), 'start_patch_error': 'patch failed'}
+    write_arm(tmp_path, 'qwen27', [session_row('a'), unapplied, {**unapplied, 'sample': 1},
+                                   session_row('c', resolved=None, skipped='budget')], [call_row('a', 0, 'ls')])
+    arm = kt.summarize_output(tmp_path, ['qwen27'], token_budget=1000, count_tokens=words)['qwen27']
+    assert arm['start_patch_skipped'] == 2 and arm['skipped_sessions'] == 1 and arm['install_skipped'] == 0
+    assert arm['ran_tasks'] == ['a'] and arm['sessions'] == 1
+
+
+# Appended to the sitecustomize module: every address a socket of the kernel connects to, one per line.
+CONNECT_LOG_STUB = """
+import os
+import socket
+
+_plain_connect = socket.socket.connect
+
+
+def _connect(self, address):
+    with open(os.environ['DEVOBOT_CONNECT_LOG'], 'a') as f:
+        f.write(repr(address) + '\\n')
+    return _plain_connect(self, address)
+
+
+socket.socket.connect = _connect
+"""
+
+
+class IdleStandIn(BaseHTTPRequestHandler):
+    """A model that prints the task's file in its first call and then only writes text: it edits nothing and
+    submits nothing."""
+
+    seen: list = []
+    key_file = None
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        type(self).seen.append({'body': body})
+        if any(m.get('role') == 'tool' for m in body['messages']):
+            message, reason = {'role': 'assistant', 'content': 'Nothing to change.'}, 'stop'
+        else:
+            message, reason = {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'call_a', 'type': 'function', 'function': {'name': 'run_command', 'arguments': json.dumps(
+                    {'command': 'cat devset_synth_flat/__init__.py'})}}]}, 'tool_calls'
+        chat_reply(self, body['model'], [{'index': 0, 'finish_reason': reason, 'message': message}], 0.005)
+
+    def log_message(self, *args):
+        pass
+
+
+def broken_task(repo: Path, instance_id: str) -> tuple[dict, bytes]:
+    """The synthetic task with a snapshot that is no archive, so no sandbox of it can be set up."""
+    return synthetic_task(repo, instance_id)[0], b'not an archive\n'
+
+
+@pytest.fixture(scope='module')
+def start_run(tmp_path_factory):
+    """One kernel run of an idle model on three tasks, each with a start patch: one that fixes its task, one written
+    against a body the task does not have, and the fix for a task whose snapshot is no archive."""
+    patches = {'synth__start-1.s0': answer_patch(42), 'synth__stale-1.s0': answer_patch(42, old=7),
+               'synth__broken-1.s0': answer_patch(42)}
+    tmp = tmp_path_factory.mktemp('start')
+    tasks = [synthetic_task(tmp / 'repos' / 'start', 'synth__start-1'),
+             synthetic_task(tmp / 'repos' / 'stale', 'synth__stale-1'),
+             broken_task(tmp / 'repos' / 'broken', 'synth__broken-1')]
+    return {**kernel_run(tmp, IdleStandIn, [arm_entry('stand')], (), budget=1.0, tasks=tasks,
+                         concurrency=1, start_patches=patches, extra_stub=CONNECT_LOG_STUB,
+                         env_extra={'DEVOBOT_CONNECT_LOG': str(tmp / 'connects.txt')}),
+            'patches': patches, 'connects': tmp / 'connects.txt'}
+
+
+def test_a_start_patch_is_in_the_workspace_before_the_agent_and_in_the_final_patch_of_an_idle_agent(start_run):
+    run = start_run['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    arm = start_run['working'] / 'stand'
+    row = next(s for s in read_jsonl(arm / 'sessions.jsonl') if s['task'] == 'synth__start-1')
+    given = start_run['patches']['synth__start-1.s0']
+    assert row['start_patch_sha256'] == sha256_text(given) and row['start_patch_chars'] == len(given)
+    assert row['resolved'] is True and row['skipped'] is None and 'verify_only' not in row
+    assert row['agent'] == {'error': None, 'patch_submitted': False} and row['patch_chars'] > 0
+    # What the model's first command printed: the patched body, in a request that follows the first.
+    printed = [str(m.get('content')) for m in start_run['seen'][1]['body']['messages'] if m.get('role') == 'tool']
+    assert len(printed) == 1 and 'return 42' in printed[0] and 'return 41' not in printed[0]
+    final = (arm / 'results' / 's0' / 'patches' / 'synth__start-1.patch').read_text()
+    assert '-    return 41\n+    return 42\n' in final and len(final) == row['patch_chars']
+    # The log that must stay empty in a verify-only run does see the calls of a model.
+    assert f"('127.0.0.1', " in start_run['connects'].read_text()
+
+
+def test_a_start_patch_that_does_not_apply_skips_its_session_with_the_reason_and_no_model_call(start_run):
+    arm = start_run['working'] / 'stand'
+    rows = {s['task']: s for s in read_jsonl(arm / 'sessions.jsonl')}
+    skipped = rows['synth__stale-1']
+    assert skipped['skipped'] == 'start_patch' and skipped['resolved'] is None and skipped['calls'] == 0
+    assert 'git apply' in skipped['start_patch_error'] and 'patch failed' in skipped['start_patch_error']
+    assert skipped['start_patch_sha256'] == sha256_text(start_run['patches']['synth__stale-1.s0'])
+    # Every request the stand-in received belongs to the other session.
+    assert len(start_run['seen']) == rows['synth__start-1']['calls'] > 0
+    assert not (arm / 'results' / 's0' / 'patches' / 'synth__stale-1.patch').exists()
+    summary = json.loads((arm / 'summary.json').read_text())
+    assert summary['start_patch_skipped'] == 1 and summary['skipped_sessions'] == 0 and summary['sessions'] == 1
+    assert '1 for a start patch that did not apply' in start_run['run'].stdout
+    local = kt.summarize_output(start_run['working'], ['stand'], token_budget=1000, count_tokens=words)['stand']
+    assert local['start_patch_skipped'] == 1 and local['ran_tasks'] == ['synth__start-1']
+    assert kt.session_ending(skipped, []) == 'not run (start_patch)'
+
+
+def test_a_session_that_ended_before_its_start_patch_was_tried_is_skipped_as_setup_not_as_a_patch(start_run):
+    arm = start_run['working'] / 'stand'
+    row = next(s for s in read_jsonl(arm / 'sessions.jsonl') if s['task'] == 'synth__broken-1')
+    assert row['skipped'] == 'setup' and row['resolved'] is None and row['calls'] == 0
+    assert 'start_patch_error' not in row and 'ContainerSetupError' in row['setup_error']
+    assert row['start_patch_sha256'] == sha256_text(start_run['patches']['synth__broken-1.s0'])
+    summary = json.loads((arm / 'summary.json').read_text())
+    assert summary['setup_skipped'] == 1 and summary['start_patch_skipped'] == 1 and summary['skipped_sessions'] == 0
+    assert '1 ended before their start patch was tried' in start_run['run'].stdout
+    assert 'synth__broken-1: not run, it ended before its start patch was tried' in start_run['run'].stdout
+    local = kt.summarize_output(start_run['working'], ['stand'], token_budget=1000, count_tokens=words)['stand']
+    assert local['setup_skipped'] == 1 and local['start_patch_skipped'] == 1 and local['skipped_sessions'] == 0
+
+
+# A harness build whose agent runner does not go through the name the kernel wraps: the function the Evaluator
+# calls keeps the globals its module had when it was loaded.
+UNHOOKED_HARNESS_STUB = """
+import types
+
+import swegemma.evaluate as _evaluate
+
+_plain = _evaluate.run_agent_sandbox
+_frozen = types.FunctionType(_plain.__code__, dict(_plain.__globals__), _plain.__name__, _plain.__defaults__,
+                             _plain.__closure__)
+_frozen.__kwdefaults__ = _plain.__kwdefaults__
+_evaluate.run_agent_sandbox = _frozen
+"""
+
+
+def test_a_session_whose_start_patch_was_never_applied_makes_no_model_call(tmp_path):
+    patches = {'synth__start-1.s0': answer_patch(42)}
+    # The stub loads the harness before the kernel sets its own environment, so LiteLLM's switches are given here.
+    result = kernel_run(tmp_path, IdleStandIn, [arm_entry('stand')], ('synth__start-1',), budget=1.0, concurrency=1,
+                        start_patches=patches, extra_stub=CONNECT_LOG_STUB + UNHOOKED_HARNESS_STUB,
+                        env_extra={'DEVOBOT_CONNECT_LOG': str(tmp_path / 'connects.txt'),
+                                   'LITELLM_LOCAL_MODEL_COST_MAP': 'True', 'LITELLM_TELEMETRY': 'False',
+                                   'OTEL_SDK_DISABLED': 'true'})
+    run = result['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    [row] = read_jsonl(result['working'] / 'stand' / 'sessions.jsonl')
+    assert row['skipped'] == 'start_patch' and row['calls'] == 0 and row['resolved'] is None
+    assert row['start_patch_error'] == 'the harness reached a model call without the start patch applied'
+    assert result['seen'] == [] and not (tmp_path / 'connects.txt').exists()
+
+
+def verify_only_kernel_run(tmp: Path, task_names: tuple, patches: dict[str, str], samples: int = 1,
+                           named: dict | None = None, make_task: dict | None = None, extra_stub: str = '') -> dict:
+    """The kernel script as a verify-only run on synthetic tasks, with the run.json the launcher writes: no key
+    dataset, a made-up TEACHER_API_KEY and a model endpoint in the environment, a stand-in there that keeps what it
+    receives, and a log of every socket connection. named replaces the hashes that run.json names; make_task names
+    another maker than synthetic_task by task; extra_stub is more of the sitecustomize module."""
+    owned = tmp / 'input' / 'datasets' / 'own'
+    tasks = [(make_task or {}).get(name, synthetic_task)(tmp / 'repos' / name, name) for name in task_names]
+    hashes = train_dataset(owned / 'devobot-train', [r for r, _ in tasks], {r['instance_id']: s for r, s in tasks})
+    runs = owned / 'devobot-teacher-runs'
+    runs.mkdir(parents=True)
+    zip_dir(SUBMISSION, runs / 'submission.zip')
+    written = write_start_patches(runs, patches)
+    (runs / 'run.json').write_text(json.dumps({
+        'label': 'verify-dry', 'arms': [kt.verify_only_arm()], 'task_ids': list(task_names), 'samples': samples,
+        'seed': 0, 'concurrency': 2, 'sweep_arm': 'plain', **hashes, 'start_patches': named or written,
+        'verify_only': True}, indent=1))
+    stub = tmp / 'stub'
+    stub.mkdir()
+    (stub / 'sitecustomize.py').write_text(LOCAL_LITELLM_STUB + CONNECT_LOG_STUB + extra_stub)
+    (stub / 'kaggle_secrets.py').write_text(KAGGLE_SECRETS_STUB)
+    handler = type('Unused', (StandIn,), {'seen': []})
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    marker, connects = tmp / 'secrets-marker', tmp / 'connects.txt'
+    env = {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(tmp / 'input'), 'DEVOBOT_KAGGLE_WORKING': str(tmp / 'working'),
+           'DEVOBOT_TMP': str(tmp / 'tmp'), 'PYTHONPATH': str(stub), 'TEACHER_API_KEY': MADE_UP_TEACHER_KEY,
+           'DEVOBOT_SECRETS_MARKER': str(marker), 'DEVOBOT_CONNECT_LOG': str(connects),
+           'DEVOBOT_TEACHER_API_BASE': f'http://127.0.0.1:{server.server_port}/api/v1'}
+    try:
+        run = subprocess.run([sys.executable, str(TEACHER)], env=env, capture_output=True, text=True, timeout=900)
+    finally:
+        server.shutdown()
+    return {'run': run, 'working': tmp / 'working', 'seen': list(handler.seen), 'marker': marker,
+            'connects': connects, 'arm': tmp / 'working' / 'verify-only', 'patches': patches}
+
+
+def untested_task(repo: Path, instance_id: str) -> tuple[dict, bytes]:
+    """The synthetic task without its test patch: verification has nothing to run."""
+    record, snapshot = synthetic_task(repo, instance_id)
+    return {**record, 'test_patch': ''}, snapshot
+
+
+@pytest.fixture(scope='module')
+def verify_only_run(tmp_path_factory):
+    """One verify-only kernel run of two samples: a task whose sample 0 has the fix and whose sample 1 has a patch
+    that applies and fixes nothing, a task whose patch does not apply, and, each with the fix, a task whose snapshot
+    is no archive and a task without a test patch."""
+    stale, fix = answer_patch(42, old=7), answer_patch(42)
+    names = ('synth__good-1', 'synth__stale-1', 'synth__broken-1', 'synth__untested-1')
+    return verify_only_kernel_run(tmp_path_factory.mktemp('verify-only'), names, {
+        'synth__good-1.s0': fix, 'synth__good-1.s1': answer_patch(40), 'synth__stale-1.s0': stale,
+        'synth__stale-1.s1': stale, 'synth__broken-1.s0': fix, 'synth__broken-1.s1': fix,
+        'synth__untested-1.s0': fix, 'synth__untested-1.s1': fix}, samples=2,
+        make_task={'synth__broken-1': broken_task, 'synth__untested-1': untested_task})
+
+
+def test_a_verify_only_run_records_the_verdict_of_each_start_patch(verify_only_run):
+    run = verify_only_run['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    rows = {(s['task'], s['sample']): s for s in read_jsonl(verify_only_run['arm'] / 'sessions.jsonl')}
+    assert len(rows) == 8
+    for (task, sample), row in rows.items():
+        given = verify_only_run['patches'][f'{task}.s{sample}']
+        assert row['verify_only'] is True and row['calls'] == 0 and row['dollars'] == 0
+        assert row['start_patch_sha256'] == sha256_text(given) and row['start_patch_chars'] == len(given)
+    fixed, unfixed = rows[('synth__good-1', 0)], rows[('synth__good-1', 1)]
+    assert fixed['resolved'] is True and unfixed['resolved'] is False
+    for row in (fixed, unfixed):
+        assert row['skipped'] is None and row['model_error'] is None and row['seconds'] > 0
+        assert 'no_verdict' not in row and 'no_verdict_reason' not in row
+        assert row['patch_chars'] == row['start_patch_chars'] and row['llm_calls'] == 0 and row['tool_calls'] == 0
+    saved = verify_only_run['arm'] / 'results' / 's0' / 'patches' / 'synth__good-1.patch'
+    assert saved.read_text() == verify_only_run['patches']['synth__good-1.s0']
+    summary = json.loads((verify_only_run['arm'] / 'summary.json').read_text())
+    assert summary['sessions'] == 6 and summary['resolved'] == 1 and summary['calls'] == 0
+    assert summary['cap_usd'] is None and summary['failure'] is None
+
+
+def test_a_verify_only_session_whose_verification_ran_no_test_has_no_verdict_and_the_reason(verify_only_run):
+    rows = {(s['task'], s['sample']): s for s in read_jsonl(verify_only_run['arm'] / 'sessions.jsonl')}
+    for task, needle in (('synth__broken-1', 'raised ContainerSetupError'),
+                         ('synth__untested-1', 'Missing test specification')):
+        for sample in (0, 1):
+            row = rows[(task, sample)]
+            assert row['no_verdict'] is True and row['resolved'] is None and row['skipped'] is None
+            assert needle in row['no_verdict_reason'] and row['verify_only'] is True
+    summary = json.loads((verify_only_run['arm'] / 'summary.json').read_text())
+    assert summary['no_verdict_sessions'] == 4 and summary['resolved'] == 1 and summary['setup_skipped'] == 0
+    assert '4 verified without a verdict' in verify_only_run['run'].stdout
+    assert 'synth__broken-1: no verdict' in verify_only_run['run'].stdout
+    local = kt.summarize_output(verify_only_run['working'], ['verify-only'], token_budget=1000,
+                                count_tokens=words)['verify-only']
+    assert local['no_verdict_sessions'] == 4 and local['start_patch_skipped'] == 2 and local['sessions'] == 6
+    assert local['verified'] == ['synth__good-1']
+
+
+def test_a_verify_only_patch_that_does_not_apply_is_a_skipped_session_with_the_reason(verify_only_run):
+    rows = [s for s in read_jsonl(verify_only_run['arm'] / 'sessions.jsonl') if s['task'] == 'synth__stale-1']
+    assert sorted(s['sample'] for s in rows) == [0, 1]
+    for row in rows:
+        assert row['skipped'] == 'start_patch' and row['resolved'] is None
+        assert row['start_patch_error'].startswith('Failed to apply agent patch') and 'git apply' in \
+            row['start_patch_error']
+    summary = json.loads((verify_only_run['arm'] / 'summary.json').read_text())
+    assert summary['start_patch_skipped'] == 2 and summary['skipped_sessions'] == 0
+
+
+def test_a_verify_only_run_reads_no_key_and_contacts_no_server(verify_only_run):
+    run = verify_only_run['run']
+    assert verify_only_run['seen'] == [] and not verify_only_run['connects'].exists()
+    assert not verify_only_run['marker'].exists(), 'read_key was reached in a verify-only run'
+    assert 'no key: a verify-only run calls no model' in run.stdout and 'key from' not in run.stdout
+    assert not (verify_only_run['arm'] / 'calls.jsonl').exists()
+    for where, data in all_output_bytes(verify_only_run):
+        assert MADE_UP_TEACHER_KEY.encode() not in data and b'[key withheld]' not in data, where
+    meta = json.loads((verify_only_run['working'] / 'run_meta.json').read_text())
+    assert meta['run_cfg']['verify_only'] is True and meta['key_source'].startswith('no key')
+    assert [a['arm'] for a in meta['arms']] == ['verify-only'] and meta['dollars'] == 0
+
+
+def test_the_kernel_refuses_a_start_patch_file_that_run_json_does_not_name(tmp_path):
+    patches = {'synth__good-1.s0': answer_patch(42)}
+    result = verify_only_kernel_run(tmp_path, ('synth__good-1',), patches,
+                                    named={'synth__good-1.s0': sha256_text(answer_patch(40))})
+    run = result['run']
+    assert run.returncode == 1 and not (result['working'] / 'verify-only').exists()
+    lines = [line for line in run.stdout.splitlines() if 'run refused, nothing run:' in line]
+    assert len(lines) == 1 and 'start_patches.json does not hold the start patch' in lines[0]
+    assert 'synth__good-1.s0' in lines[0]
+
+
+@pytest.mark.parametrize('change, needle', [
+    ({'start_patches': {'synth__good-1.s0': 'a' * 64, 'synth__good-1.s1': 'b' * 64}}, 'exactly the sessions'),
+    ({'budget_usd': 1.0}, 'a verify-only run has no budget_usd'),
+    ({'arms': [arm_entry('stand')]}, 'a verify-only run has exactly the arm'),
+    ({'verify_only': False}, 'must be true'),
+    ({'start_patches': None}, 'start_patches must be an object of sha256 by session, not NoneType'),
+    ({'start_patches': {'synth__good-1.s0': 7}}, 'start_patches must be an object of sha256 by session'),
+], ids=['other-sessions', 'budget', 'model-arm', 'false', 'null-patches', 'number-for-a-hash'])
+def test_the_kernel_refuses_a_verify_only_run_json_that_names_a_model_or_other_sessions(tmp_path, change, needle):
+    owned = tmp_path / 'input' / 'datasets' / 'own'
+    (owned / 'devobot-teacher-runs').mkdir(parents=True)
+    (owned / 'devobot-train').mkdir()
+    cfg = {'label': 'verify-dry', 'arms': [kt.verify_only_arm()], 'task_ids': ['synth__good-1'], 'samples': 1,
+           'seed': 0, 'concurrency': 1, 'sweep_arm': 'plain', 'start_patches': {'synth__good-1.s0': 'a' * 64},
+           'verify_only': True, **change}
+    (owned / 'devobot-teacher-runs' / 'run.json').write_text(json.dumps(cfg))
+    stub = tmp_path / 'stub'
+    stub.mkdir()
+    (stub / 'sitecustomize.py').write_text(LOCAL_LITELLM_STUB)
+    env = {**os.environ, 'DEVOBOT_KAGGLE_INPUT': str(tmp_path / 'input'), 'PYTHONPATH': str(stub),
+           'DEVOBOT_KAGGLE_WORKING': str(tmp_path / 'working'), 'DEVOBOT_TMP': str(tmp_path / 'tmp')}
+    run = subprocess.run([sys.executable, str(TEACHER)], env=env, capture_output=True, text=True, timeout=300)
+    assert run.returncode == 1 and not (tmp_path / 'working').exists()
+    lines = [line for line in run.stdout.splitlines() if 'run refused, nothing run:' in line]
+    assert len(lines) == 1 and needle in lines[0]
+
+
+# Start patches: the harness build, a served run at concurrency 3, protected files
+
+
+# The harness reports another version than the one a run with start patches was written against.
+OTHER_HARNESS_STUB = """
+import importlib.metadata as _metadata
+
+_plain_version = _metadata.version
+
+
+def _version(name):
+    return '0.2.12' if name == 'swegemma' else _plain_version(name)
+
+
+_metadata.version = _version
+"""
+# A harness build without one name: {module} of swegemma.harness loses {name} once the harness is loaded.
+MISSING_NAME_STUB = """
+import swegemma.evaluate
+import swegemma.harness.{module} as _module
+
+del _module.{name}
+"""
+# A stub that loads the harness does so before the kernel sets its own environment, so LiteLLM's switches go here.
+HARNESS_ENV = {'LITELLM_LOCAL_MODEL_COST_MAP': 'True', 'LITELLM_TELEMETRY': 'False', 'OTEL_SDK_DISABLED': 'true'}
+
+
+def refusals(run) -> list[str]:
+    return [line for line in run.stdout.splitlines() if 'run refused, nothing run:' in line]
+
+
+def test_the_kernel_refuses_start_patches_on_another_harness_build_before_any_session(tmp_path):
+    result = verify_only_kernel_run(tmp_path, ('synth__good-1',), {'synth__good-1.s0': answer_patch(42)},
+                                    extra_stub=OTHER_HARNESS_STUB)
+    run = result['run']
+    assert run.returncode == 1 and not (result['working'] / 'verify-only').exists()
+    [line] = refusals(run)
+    assert 'a run with start patches needs swegemma 0.2.11' in line and 'installed: 0.2.12' in line
+
+
+def test_a_run_without_start_patches_is_untouched_by_another_harness_build(tmp_path):
+    result = kernel_run(tmp_path, StandIn, [arm_entry('stand')], ('synth__flat-1',), budget=1.0, concurrency=1,
+                        extra_stub=OTHER_HARNESS_STUB)
+    run = result['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    assert 'swegemma 0.2.12' in run.stdout and refusals(run) == []
+    [row] = read_jsonl(result['working'] / 'stand' / 'sessions.jsonl')
+    assert row['resolved'] is True and row['skipped'] is None and 'start_patch_sha256' not in row
+
+
+@pytest.mark.parametrize('module, name', [('agent_runner', 'setup_baseline_commit'),
+                                          ('container_setup', 'apply_patch_in_container')])
+def test_the_kernel_refuses_start_patches_on_a_harness_without_a_name_it_needs(tmp_path, module, name):
+    result = kernel_run(tmp_path, IdleStandIn, [arm_entry('stand')], ('synth__start-1',), budget=1.0, concurrency=1,
+                        start_patches={'synth__start-1.s0': answer_patch(42)}, env_extra=HARNESS_ENV,
+                        extra_stub=MISSING_NAME_STUB.format(module=module, name=name))
+    run = result['run']
+    assert run.returncode == 1 and result['seen'] == [] and not (result['working'] / 'stand').exists()
+    [line] = refusals(run)
+    assert 'this harness build lacks a name that a run with start patches needs' in line and name in line
+    assert 'Traceback' not in run.stderr
+
+
+class IdleServedStandIn(ServedStandIn):
+    """The vLLM stand-in with a model that prints the task's file in its first call and then only writes text. The
+    first call of a session is held until the first call of another session is there too, so two sessions are in
+    flight together, each with its workspace set up; met counts the calls that were answered that way."""
+
+    pair = threading.Barrier(2, timeout=120)
+    met: list = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        type(self).seen.append({'method': 'POST', 'path': self.path, 'body': body,
+                                'auth': self.headers.get('Authorization')})
+        if not self.authorised():
+            return
+        if any(m.get('role') == 'tool' for m in body['messages']):
+            message, reason = {'role': 'assistant', 'content': 'Nothing to change.'}, 'stop'
+        else:
+            try:
+                self.pair.wait()
+                self.met.append(self.path)
+            except threading.BrokenBarrierError:
+                pass
+            message, reason = {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'call_a', 'type': 'function', 'function': {'name': 'run_command', 'arguments': json.dumps(
+                    {'command': 'cat devset_synth_flat/__init__.py'})}}]}, 'tool_calls'
+        self.reply(200, {'id': f'r{len(type(self).seen)}', 'object': 'chat.completion', 'created': 1,
+                         'model': body['model'], 'usage': {'prompt_tokens': 900, 'completion_tokens': 40,
+                                                           'total_tokens': 940},
+                         'choices': [{'index': 0, 'finish_reason': reason, 'message': message}]})
+
+
+SERVED_START_VALUES = {('synth__one-1', 0): 42, ('synth__one-1', 1): 43, ('synth__two-1', 0): 44,
+                       ('synth__two-1', 1): 45}
+
+
+@pytest.fixture(scope='module')
+def served_start_run(tmp_path_factory):
+    """One served kernel run of an idle model at concurrency 3: two tasks, two samples, and for each of the four
+    sessions a start patch of its own, which makes answer() return 42, 43, 44 or 45."""
+    patches = {f'{task}.s{sample}': answer_patch(value) for (task, sample), value in SERVED_START_VALUES.items()}
+    return {**served_kernel_run(tmp_path_factory.mktemp('served-start'), G31_ENTRY, samples=2, concurrency=3,
+                                task_names=('synth__one-1', 'synth__two-1'), start_patches=patches,
+                                stand_in=IdleServedStandIn), 'patches': patches, 'met': list(IdleServedStandIn.met)}
+
+
+def test_each_session_of_a_served_run_at_concurrency_3_starts_on_and_ends_with_its_own_patch(served_start_run):
+    run, arm = served_start_run['run'], served_start_run['arm']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    rows = {(s['task'], s['sample']): s for s in read_jsonl(arm / 'sessions.jsonl')}
+    calls = kt.session_requests(read_jsonl(arm / 'calls.jsonl'))
+    assert set(rows) == set(SERVED_START_VALUES)
+    for (task, sample), value in SERVED_START_VALUES.items():
+        row, given = rows[(task, sample)], served_start_run['patches'][f'{task}.s{sample}']
+        others = [f'return {v}' for v in (41, *SERVED_START_VALUES.values()) if v != value]
+        assert row['start_patch_sha256'] == sha256_text(given) and row['start_patch_chars'] == len(given)
+        assert row['skipped'] is None and row['resolved'] is (value == 42)
+        assert row['agent'] == {'error': None, 'patch_submitted': False}
+        # What the session's one command printed, as every later request of the session carries it.
+        printed = [str(m.get('content')) for c in calls if (c['task'], c['sample']) == (task, sample)
+                   for m in c['messages'] if m.get('role') == 'tool']
+        assert printed and all(f'return {value}' in p and not any(o in p for o in others) for p in printed)
+        final = (arm / 'results' / f's{sample}' / 'patches' / f'{task}.patch').read_text()
+        assert f'-    return 41\n+    return {value}\n' in final and len(final) == row['patch_chars']
+        assert not any(f'+    {o}' in final for o in others)
+    summary = json.loads((arm / 'summary.json').read_text())
+    assert summary['sessions'] == 4 and summary['resolved'] == 1 and summary['start_patch_skipped'] == 0
+
+
+def test_the_two_tasks_of_a_sample_of_that_served_run_were_in_flight_together(served_start_run):
+    # Each of the four sessions had its first call answered only once another session's first call had arrived.
+    assert len(served_start_run['met']) == 4
+    assert len([s for s in served_start_run['seen'] if s['method'] == 'POST']) == 20
+
+
+def test_a_served_run_with_start_patches_uploads_them_beside_the_token(train_lists, monkeypatch, tmp_path):
+    seen, uploaded = [], {}
+    monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
+    folder = patch_folder(tmp_path / 'patches', {'o__r0-0.s0.patch': answer_patch(42),
+                                                 'o__r0-0.s1.patch': answer_patch(43)})
+    zipped = zip_dir(G31_ENTRY, tmp_path / 'submission.zip')
+    kt.main([*served_args(train_lists, submission=zipped, concurrency='3', samples='2'), '--start-patches',
+             str(folder)])
+    assert set(uploaded) == {'run.json', 'submission.zip', 'dataset-metadata.json', 'start_patches.json',
+                             'served_token.txt'}
+    run = json.loads(uploaded['run.json'])
+    assert run['served'] == {'base': 'http://203.0.113.7:41234/v1', 'model': 'g31a'}
+    assert run['arms'] == [kt.served_arm('g31a')] and run['samples'] == 2 and run['concurrency'] == 3
+    assert run['start_patches'] == {'o__r0-0.s0': sha256_text(answer_patch(42)),
+                                    'o__r0-0.s1': sha256_text(answer_patch(43))}
+    assert run['start_patch_stripped_files'] == {'o__r0-0.s0': 0, 'o__r0-0.s1': 0}
+    assert not {'verify_only', 'budget_usd'} & set(run)
+    assert json.loads(uploaded['start_patches.json']) == {'o__r0-0.s0': answer_patch(42),
+                                                          'o__r0-0.s1': answer_patch(43)}
+    assert TOKEN.encode() not in uploaded['start_patches.json'] + uploaded['run.json']
+    push = next(a for a in seen if a[:2] == ('kernels', 'push'))
+    text = (Path(push[push.index('-p') + 1]) / 'teacher.py').read_text()
+    assert f"EXPECTED_TOKEN_SHA256 = '{hashlib.sha256((TOKEN + chr(10)).encode()).hexdigest()}'" in text
+    assert f"EXPECTED_RUN_SHA256 = '{hashlib.sha256(uploaded['run.json']).hexdigest()}'" in text
+
+
+PROTECTED = ('conftest.py', 'pkg/conftest.py', 'pytest.ini', 'pyproject.toml', 'tox.ini', 'setup.cfg', '.pytest.ini',
+             'sitecustomize.py', 'usercustomize.py', '_swegemma_stubs.py', 'x.pth', 'pkg/test_x.py', 'pkg/x_test.py',
+             'tests/helpers.py', 'pkg/Test/util.py', 'a/testing/b/c.py')
+UNPROTECTED = ('pkg/x.py', 'setup.py', 'tests/data.json', 'pkg/tests.py', 'docs/test_x.md', 'pkg/contest.py',
+               'pkg/latest/x.py', 'README.md')
+
+
+@pytest.mark.parametrize('path', PROTECTED + UNPROTECTED)
+def test_a_path_is_protected_exactly_when_the_harness_strips_it(path):
+    from swegemma.harness.verification import _is_protected_test_or_config_path
+
+    assert kt.protected_path(path) is (path in PROTECTED)
+    assert kt.protected_path(path) is _is_protected_test_or_config_path(path)
+
+
+PLAIN_DIFF = '--- a/pkg/x.py\n+++ b/pkg/x.py\n@@ -1 +1 @@\n-a\n+b\n--- a/tests/test_x.py\n+++ b/tests/test_x.py\n' \
+             '@@ -1 +1 @@\n-a\n+b\n'
+# A removed line that reads like a file header, inside a hunk of a source file.
+HEADER_IN_HUNK = ('diff --git a/pkg/x.py b/pkg/x.py\n--- a/pkg/x.py\n+++ b/pkg/x.py\n@@ -1,2 +1,1 @@\n'
+                  '--- a/tests/test_y.py\n keep\n')
+RENAME = 'diff --git a/pkg/x.py b/tests/test_x.py\nsimilarity index 100%\nrename from pkg/x.py\n' \
+         'rename to tests/test_x.py\n'
+QUOTED = 'diff --git "a/pkg/sp ace.py" "b/pkg/sp ace.py"\n--- "a/pkg/sp ace.py"\n+++ "b/pkg/sp ace.py"\n' \
+         '@@ -1 +1 @@\n-a\n+b\n'
+NEW_TEST = 'diff --git a/tests/test_new.py b/tests/test_new.py\nnew file mode 100644\n--- /dev/null\n' \
+           '+++ b/tests/test_new.py\n@@ -0,0 +1 @@\n+x = 1\n'
+
+
+@pytest.mark.parametrize('text, stripped, files', [
+    (answer_patch(42), 0, 1),
+    (file_patch('pkg/x.py') + file_patch('tests/test_x.py') + file_patch('setup.cfg'), 2, 3),
+    (file_patch('tests/test_x.py') + file_patch('conftest.py'), 2, 2),
+    (PLAIN_DIFF, 1, 2),
+    (HEADER_IN_HUNK, 0, 1),
+    (RENAME, 1, 1),
+    (QUOTED + NEW_TEST, 1, 2),
+    ('a note before the patch\n' + file_patch('pkg/x.py'), 0, 1),
+], ids=['source', 'source-test-config', 'tests-only', 'no-git-header', 'header-in-hunk', 'rename-into-tests',
+        'quoted-and-new-test', 'preamble'])
+def test_the_count_of_stripped_files_is_what_the_harness_strips_from_the_patch(text, stripped, files):
+    from swegemma.harness.verification import strip_protected_files_from_patch
+
+    assert kt.stripped_files(text) == (stripped, files)
+    kept = strip_protected_files_from_patch(text)
+    assert (kept == '') is (stripped == files) and (kept == text) is (stripped == 0)
+    # What the harness keeps is the patch without the stripped files.
+    assert kt.stripped_files(kept) == ((0, files - stripped) if kept else (0, 0))
+
+
+def test_a_run_warns_of_start_patches_with_stripped_files_and_counts_them_in_run_json(train_lists, monkeypatch,
+                                                                                      tmp_path, capsys):
+    seen, uploaded = [], {}
+    monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
+    mixed = answer_patch(42) + file_patch('tests/test_x.py') + file_patch('setup.cfg')
+    folder = patch_folder(tmp_path / 'patches', {'o__r0-0.patch': mixed, 'o__r1-1.patch': answer_patch(42)})
+    zipped = zip_dir(SUBMISSION, tmp_path / 'submission.zip')
+    kt.main(verify_only_args(train_lists, folder, tasks=('o__r0-0', 'o__r1-1'), submission=zipped))
+    run = json.loads(uploaded['run.json'])
+    assert run['start_patch_stripped_files'] == {'o__r0-0.s0': 2, 'o__r1-1.s0': 0}
+    assert json.loads(uploaded['start_patches.json'])['o__r0-0.s0'] == mixed
+    warnings = [line for line in capsys.readouterr().out.splitlines()
+                if line.startswith('warning:') and 'start patches' in line]
+    assert len(warnings) == 1 and '1 of 2 start patches' in warnings[0] and 'o__r0-0.s0 (2 files)' in warnings[0]
+    assert 'o__r1-1' not in warnings[0]
+
+
+def test_summary_counts_setup_skips_and_sessions_without_a_verdict_apart(tmp_path):
+    setup = {**session_row('b', resolved=None, skipped='setup'), 'setup_error': 'Snapshot file not found: b.tgz'}
+    no_verdict = {**session_row('c', resolved=None), 'no_verdict': True, 'no_verdict_reason': 'Evaluation error: x'}
+    write_arm(tmp_path, 'verify-only', [session_row('a'), session_row('d', resolved=False), setup, no_verdict,
+                                        session_row('e', resolved=None, skipped='budget')], [])
+    arm = kt.summarize_output(tmp_path, ['verify-only'], token_budget=1000, count_tokens=words)['verify-only']
+    assert arm['setup_skipped'] == 1 and arm['no_verdict_sessions'] == 1 and arm['skipped_sessions'] == 1
+    assert arm['start_patch_skipped'] == 0 and arm['sessions'] == 3 and arm['verified'] == ['a']

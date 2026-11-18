@@ -5,7 +5,8 @@ rented server that serves the model.
       --start T0 --deadline D [--margin 10] [--concurrency 2] [--dry-run [--now T]] ARM [ARM ...]
 
 ARM is label|model|tasks|zip|kernel: the run label, the served model id, the task list, the submission zip and the
-kernel name; relative paths are read from the current directory, the repository root. Times are epoch seconds or ISO 8601 in UTC (2026-11-18T15:36:42). T0 is the moment the pod was
+kernel name; two more fields, |samples|start-patches, start every session from a saved patch (sessions per task and
+the folder of tools/kaggle_teacher.py run --start-patches), and the estimate then counts tasks times samples; relative paths are read from the current directory, the repository root. Times are epoch seconds or ISO 8601 in UTC (2026-11-18T15:36:42). T0 is the moment the pod was
 created; log lines carry T+minutes from it. Three lanes run as three processes with the same --lock.
 
 Per arm:
@@ -66,9 +67,15 @@ def clock_text(t: float) -> str:
 
 def parse_arm(text: str) -> dict:
     parts = text.split('|')
-    if len(parts) != 5 or not all(parts):
-        raise SystemExit(f'an arm is label|model|tasks|zip|kernel, got {text!r}')
-    return dict(zip(('label', 'model', 'tasks', 'zip', 'kernel'), parts))
+    if len(parts) not in (5, 7) or not all(parts):
+        raise SystemExit(f'an arm is label|model|tasks|zip|kernel or label|model|tasks|zip|kernel|samples|start-patches, '
+                         f'got {text!r}')
+    arm = dict(zip(('label', 'model', 'tasks', 'zip', 'kernel'), parts))
+    if len(parts) == 7:
+        if not parts[5].isdigit() or int(parts[5]) < 1:
+            raise SystemExit(f'samples is a whole number from 1, got {parts[5]!r} in {text!r}')
+        arm['samples'], arm['start_patches'] = int(parts[5]), parts[6]
+    return arm
 
 
 def task_count(path: str) -> int:
@@ -90,7 +97,8 @@ def run_command(args: argparse.Namespace, arm: dict) -> list[str]:
     return [PY, TEACHER, 'run', '--label', arm['label'], '--served-base', f'http://{args.serve}/v1',
             '--served-model', arm['model'], '--served-token-file', args.token_file, '--tasks', arm['tasks'],
             '--submission', arm['zip'], '--concurrency', str(args.concurrency), '--kernel', arm['kernel'],
-            '--arm', args.arm]
+            '--arm', args.arm] + (['--samples', str(arm['samples']), '--start-patches', arm['start_patches']]
+                                  if 'samples' in arm else [])
 
 
 def ssh_command(args: argparse.Namespace, remote: str) -> list[str]:
@@ -133,8 +141,8 @@ class Lane:
               flush=True)
 
     def estimate(self, arm: dict) -> float:
-        return estimate_minutes(task_count(arm['tasks']), self.args.concurrency, self.args.round_minutes,
-                                self.args.overhead_minutes)
+        return estimate_minutes(task_count(arm['tasks']) * arm.get('samples', 1), self.args.concurrency,
+                                self.args.round_minutes, self.args.overhead_minutes)
 
     def guard(self, now: float, arm: dict) -> bool:
         minutes = self.estimate(arm)

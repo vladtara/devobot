@@ -1,3 +1,4 @@
+import argparse
 import io
 import os
 import subprocess
@@ -266,3 +267,23 @@ def test_the_arm_option_reaches_the_push_command_and_plain_is_the_default(files,
                  extra=['--arm', 'deps', '--dry-run', '--now', '2026-11-18T15:40:00Z']))
     deps = next(line for line in capsys.readouterr().out.splitlines() if 'push sd-1a' in line)
     assert deps.rstrip().endswith('--kernel devobot-served --arm deps')
+
+
+def test_an_arm_with_samples_and_start_patches_passes_both_to_the_push_and_sizes_the_estimate(tmp_path):
+    tasks = tmp_path / 'five.txt'
+    tasks.write_text('a\nb\nc\nd\ne\n')
+    arm = bl.parse_arm(f'r|m|{tasks}|z.zip|k|3|patches')
+    assert arm['samples'] == 3 and arm['start_patches'] == 'patches'
+    args = argparse.Namespace(serve='1.2.3.4:8000', token_file='tok', concurrency=2, arm='plain', round_minutes=2.0,
+                              overhead_minutes=5.0, lock=str(tmp_path / 'lock'))
+    command = bl.run_command(args, arm)
+    assert command[-4:] == ['--samples', '3', '--start-patches', 'patches']
+    plain = bl.run_command(args, bl.parse_arm(f'r|m|{tasks}|z.zip|k'))
+    assert '--samples' not in plain and '--start-patches' not in plain
+    assert bl.Lane(args).estimate(arm) == 8 * 2.0 + 5.0
+
+
+@pytest.mark.parametrize('bad', ['a|m|t|z|k|3', 'a|m|t|z|k|0|p', 'a|m|t|z|k|x|p', 'a|m|t|z|k|2|'])
+def test_a_malformed_start_patch_arm_is_refused(bad):
+    with pytest.raises(SystemExit):
+        bl.parse_arm(bad)

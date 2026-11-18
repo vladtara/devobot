@@ -5,6 +5,9 @@
       --budget-usd X [--samples 1] [--concurrency 4] [--max-time-minutes M] [--arm deps] --kernel devobot-teacher
   python tools/kaggle_teacher.py run --label L --served-base http://HOST:PORT/v1 --served-model ID \\
       --served-token-file FILE --tasks FILE --submission ZIP [--concurrency 3] --kernel devobot-served
+  python tools/kaggle_teacher.py run ... --start-patches DIR
+  python tools/kaggle_teacher.py run --label L --start-patches DIR --verify-only --tasks FILE --submission ZIP \\
+      [--samples 1] [--concurrency 4] [--arm deps] --kernel NAME
   python tools/kaggle_teacher.py status --label L
   python tools/kaggle_teacher.py pull --label L
   python tools/kaggle_teacher.py summarize --label L --token-budget B
@@ -35,16 +38,31 @@ per session how it ended (submitted, time cap, call limit, turn limit, nudge lim
 looked like, and the parameters the calls sent, compared with a recorded call of the eval kernel when
 --scorer-request names one.
 
+--start-patches DIR gives every session a patch that the kernel applies to the workspace after the harness's
+baseline commit, uncommitted, so the agent starts on it and the session's final patch holds it. The session
+<task_id>.s<N> takes DIR/<task_id>.s<N>.patch, else DIR/<task_id>.patch; a session without a file refuses the run
+before any upload. The texts go into the private run dataset as start_patches.json and run.json names the sha256 of
+each, so the kernel refuses a stale file. A patch that does not apply skips its session (skipped "start_patch", with
+the reason) before a model call; a session that ended before its patch was tried is skipped "setup". The harness
+drops tests and runner configuration from every final patch, so a start patch with such files gets a warning and
+its count of them in run.json (start_patch_stripped_files), and one with nothing else is refused: it would be
+graded as an empty patch. --verify-only, with --start-patches, makes no model call: each start patch goes straight
+to verification. Its one arm is verify-only, built here, and --arms, --budget-usd, the --served options,
+--key-dataset and --max-time-minutes are refused with it; it needs no key, so any kernel name takes it. A
+verify-only row whose verification ended before the test command ran has no_verdict true and resolved null.
+
 summarize reads the pulled output and writes results/teacher/<label>/summary.json. Per arm: the verified task ids
 (resolved in a session without a network command), sessions, dollars, the share of calls with thought text in
 verified sessions, sessions dropped for a network command, output tokens per second, the median generated
 characters of verified sessions; the tasks asked, the tasks ran (a session neither skipped nor ended in a model-call
-failure), the sessions skipped by the budget guard, the sessions and tasks skipped for a failed install (counted
-apart), the failed sessions, the transient model errors that sessions recovered from, and the calls priced by
-fallback; per session every filter of amendment A1 (resolved, no network command, the exclusion rule of
-tools/train_exclude.py, no thought above 2,048 tokens, a generated part within the token budget B); and the sessions
-that pass them all, at most 2 per task and 16 per repository, shortest first. Tokens are counted with the served
-tokenizer over the thought text, the text and the tool calls of each agent call.
+failure), the sessions skipped by the budget guard, the sessions and tasks skipped for a failed install and the
+sessions skipped for a start patch that did not apply or before it was tried (each counted apart), the verify-only
+sessions without a verdict, the failed sessions, the transient
+model errors that sessions recovered from, and the calls priced by fallback; per session every filter of amendment
+A1 (resolved, no network command, the exclusion rule of tools/train_exclude.py, no thought above 2,048 tokens, a
+generated part within the token budget B); and the sessions that pass them all, at most 2 per task and 16 per
+repository, shortest first. Tokens are counted with the served tokenizer over the thought text, the text and the
+tool calls of each agent call.
 """
 
 from __future__ import annotations
@@ -78,7 +96,16 @@ THOUGHT_MAX = 2048
 TASK_CAP = 2
 REPO_CAP = 16
 PATH_ARGUMENTS = ('filepath', 'path', 'file_path')
+# The skips that are not the budget guard's, each with a count of its own.
+SKIPS_APART = ('install', 'start_patch', 'setup')
+# The files the harness drops from every final patch, the agent's and so a start patch's: tests, conftest and runner
+# configuration (_is_protected_test_or_config_path of swegemma/harness/verification.py, build 0.2.11).
+PROTECTED_NAMES = frozenset({'conftest.py', 'pytest.ini', 'pyproject.toml', 'tox.ini', 'setup.cfg', '.pytest.ini',
+                             'sitecustomize.py', 'usercustomize.py', '_swegemma_stubs.py'})
+TEST_FOLDERS = frozenset({'tests', 'test', 'testing'})
+PATH_LINES = ('--- ', '+++ ', 'rename from ', 'rename to ', 'copy from ', 'copy to ')
 SERVED_TOKEN_FILE = 'served_token.txt'
+START_PATCHES_FILE = 'start_patches.json'
 TOKEN_SHA_LINE = "EXPECTED_TOKEN_SHA256 = ''"
 TOKEN = re.compile(r'[A-Za-z0-9._~+/=-]{16,512}')
 # The forms the kernel takes (SERVED_BASE and SERVED_MODEL of notebooks/teacher/teacher.py).
@@ -238,6 +265,116 @@ def served_options(args: argparse.Namespace) -> dict | None:
     return {'base': args.served_base, 'model': args.served_model}
 
 
+def verify_only_arm() -> dict:
+    """The one arm of a verify-only run: it names the output folder, and no model is behind it."""
+    return {'name': 'verify-only', 'model': 'none', 'price_in': 0, 'price_out': 0}
+
+
+def check_verify_only(args: argparse.Namespace) -> None:
+    """A verify-only run makes no model call, so it takes its patches and no option of a model."""
+    if args.start_patches is None:
+        raise SystemExit('--verify-only needs --start-patches: the patches it verifies')
+    clash = [flag for flag, value in (('--arms', args.arms), ('--budget-usd', args.budget_usd),
+                                      ('--served-base', args.served_base), ('--served-model', args.served_model),
+                                      ('--served-token-file', args.served_token_file),
+                                      ('--key-dataset', args.key_dataset or None),
+                                      ('--max-time-minutes', args.max_time_minutes)) if value is not None]
+    if clash:
+        raise SystemExit(f'a verify-only run takes no {", ".join(clash)}: it makes no model call')
+
+
+def protected_path(path: str) -> bool:
+    name = Path(path).name
+    if name in PROTECTED_NAMES or name.endswith(('.pth', '_test.py')) or (
+            name.startswith('test_') and name.endswith('.py')):
+        return True
+    return name.endswith('.py') and bool(TEST_FOLDERS & {part.lower() for part in Path(path).parts[:-1]})
+
+
+def unquote_git_path(raw: str) -> str:
+    """A path of a diff line without its quotes and its a/ or b/ (_unquote_git_path of swegemma/models/task.py)."""
+    s = raw.strip()
+    if s.startswith('"'):
+        end = 1
+        while end < len(s) and not (s[end] == '"' and s[end - 1] != '\\'):
+            end += 1
+        s = s[1:end].encode('utf-8').decode('unicode_escape')
+    else:
+        s = s.split('\t', 1)[0].strip()
+    return (s[2:] if s.startswith(('a/', 'b/')) else s).strip()
+
+
+def patch_sections(text: str) -> list[list[str]]:
+    """The paths of each file section of a patch, split as the harness splits a final patch before it drops the
+    sections of protected files (strip_protected_files_from_patch of swegemma/harness/verification.py). The line
+    counts of a hunk are followed, so a removed line that reads like a header starts no section."""
+    sections, paths, lines, in_hunk, saw_hunk, git_header, old, new = [], [], 0, False, False, False, 0, 0
+    for line in text.splitlines():
+        header = line.startswith('diff --git ')
+        if lines and (header or (not in_hunk and line.startswith(('--- a/', '--- "a/', '--- /dev/null'))
+                                 and (saw_hunk or not git_header))):
+            sections.append(paths)
+            paths, lines, in_hunk, saw_hunk, git_header, old, new = [], 0, False, False, False, 0, 0
+        lines += 1
+        if header:
+            in_hunk, saw_hunk, git_header, old, new = False, False, True, 0, 0
+            match = re.match(r'^diff --git ("?a/.*?"?) ("?b/.*?"?)$', line)
+            paths += [p for p in map(unquote_git_path, match.groups() if match else ()) if p]
+        elif line.startswith('@@ '):
+            in_hunk = saw_hunk = True
+            match = re.match(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line)
+            if match:
+                old, new = (1 if match.group(i) is None else int(match.group(i)) for i in (2, 4))
+            in_hunk = not (match and old <= 0 and new <= 0)
+        elif in_hunk and line.startswith((' ', '+', '-', '\\')):
+            old, new = old - (line[0] in ' -'), new - (line[0] in ' +')
+            in_hunk = old > 0 or new > 0
+        else:
+            in_hunk = False
+            if not saw_hunk:
+                paths += [p for prefix in PATH_LINES if line.startswith(prefix)
+                          if (p := unquote_git_path(line[len(prefix):]))][:1]
+    return sections + ([paths] if lines else [])
+
+
+def stripped_files(text: str) -> tuple[int, int]:
+    """How many files of a patch the harness drops from a final patch, and how many files the patch names."""
+    named = [paths for paths in patch_sections(text) if paths]
+    return sum(any(protected_path(p) for p in paths if p != '/dev/null') for paths in named), len(named)
+
+
+def read_start_patches(folder: Path, task_ids: list[str], samples: int) -> dict[str, str]:
+    """The start patch of every session of the run, by <task_id>.s<N>: the file <task_id>.s<N>.patch, else
+    <task_id>.patch for the samples of a task without a file of their own. A session without a file refuses the
+    run, so a run names exactly the sessions it starts; so does a file that is empty or not UTF-8, and one that
+    changes only files the harness drops from a final patch, which would be graded as an empty patch."""
+    if not folder.is_dir():
+        raise SystemExit(f'--start-patches {folder} is not a folder')
+    texts, problems = {}, []
+    for task_id in task_ids:
+        for sample in range(samples):
+            name = f'{task_id}.s{sample}'
+            path = next((p for p in (folder / f'{name}.patch', folder / f'{task_id}.patch') if p.is_file()), None)
+            if path is None:
+                problems.append(f'no {name}.patch or {task_id}.patch')
+                continue
+            try:
+                # Bytes, not read_text: the patch of a file with CRLF lines must keep them.
+                text = path.read_bytes().decode('utf-8')
+            except (OSError, UnicodeDecodeError) as e:
+                problems.append(f'{path.name}: {type(e).__name__}')
+                continue
+            if not text.strip():
+                problems.append(f'{path.name} is empty')
+            elif (files := stripped_files(text))[0] and files[0] == files[1]:
+                problems.append(f'{path.name} changes only tests or runner configuration, which the harness drops '
+                                'from a final patch: it would be graded as an empty patch')
+            texts[name] = text
+    if problems:
+        raise SystemExit(f'--start-patches {folder}: ' + '; '.join(problems))
+    return texts
+
+
 def check_kernel_use(name: str, served: bool) -> None:
     """A served run only on a devobot-served kernel, and nothing else there, so that kernel never holds the teacher
     key secret that the agent's commands, run as the kernel's user, could reach."""
@@ -260,30 +397,52 @@ def cmd_run(args: argparse.Namespace) -> None:
     name = ke.validate_kernel_name(args.kernel)
     kernel_text = (KERNEL_DIR / 'teacher.py').read_text()
     ke.check_run_sha_line(kernel_text, KERNEL_DIR / 'teacher.py')
-    served = served_options(args)
-    check_kernel_use(name, served is not None)
+    served = None if args.verify_only else served_options(args)
+    if args.verify_only:
+        # It holds no key and no token, so the rule that keeps a served kernel free of the teacher key is not asked.
+        check_verify_only(args)
+    else:
+        check_kernel_use(name, served is not None)
+    hosted = served is None and not args.verify_only
     token = None
-    if served is not None:
+    if args.verify_only:
+        arms = [verify_only_arm()]
+    elif served is not None:
         stamp_token_sha(kernel_text, '', KERNEL_DIR / 'teacher.py')
         token = read_token(Path(args.served_token_file))
         arms = [served_arm(served['model'])]
     else:
         arms = read_arms(Path(args.arms))
     task_ids = read_tasks(Path(args.tasks), args.arm)
-    if served is None and not 0 < args.budget_usd <= BUDGET_CAP:
+    if hosted and not 0 < args.budget_usd <= BUDGET_CAP:
         raise SystemExit(f'--budget-usd {args.budget_usd:g}: a teacher run spends more than 0 and at most '
                          f'{BUDGET_CAP:g} dollars (A4)')
     if args.samples < 1 or args.concurrency < 1:
         raise SystemExit('--samples and --concurrency must be at least 1')
     if args.max_time_minutes is not None and args.max_time_minutes <= 0:
         raise SystemExit('--max-time-minutes must be positive')
+    start_patches = None
+    if args.start_patches is not None:
+        start_patches = read_start_patches(Path(args.start_patches), task_ids, args.samples)
     check_submission(Path(args.submission))
     run_cfg = {'label': label, 'arms': arms, 'task_ids': task_ids, 'samples': args.samples, 'seed': args.seed,
                'concurrency': args.concurrency, 'budget_usd': args.budget_usd, 'sweep_arm': args.arm,
                **train_hashes(args.arm)}
-    if served is not None:
+    if not hosted:
         del run_cfg['budget_usd']
+    if served is not None:
         run_cfg['served'] = served
+    if start_patches is not None:
+        run_cfg['start_patches'] = {session: hashlib.sha256(text.encode()).hexdigest()
+                                    for session, text in start_patches.items()}
+        stripped = {session: stripped_files(text)[0] for session, text in start_patches.items()}
+        run_cfg['start_patch_stripped_files'] = stripped
+        if any(stripped.values()):
+            print(f'warning: {sum(n > 0 for n in stripped.values())} of {len(stripped)} start patches change tests or '
+                  'runner configuration, which the harness drops from a final patch, so that part is not graded: '
+                  + ', '.join(f'{session} ({n} files)' for session, n in stripped.items() if n))
+    if args.verify_only:
+        run_cfg['verify_only'] = True
     if args.max_time_minutes is not None:
         run_cfg['max_time_minutes'] = args.max_time_minutes
     run_dir = RUNS_DIR / label
@@ -301,6 +460,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         {'title': DATASET_NAME, 'id': DATASET, 'licenses': [{'name': 'CC0-1.0'}]}, indent=1))
     (run_dir / 'run.json').write_text(run_json)
     print(f'run config: {run_json}')
+    if start_patches is not None:
+        (upload / START_PATCHES_FILE).write_bytes(json.dumps(start_patches).encode())
     if token is not None:
         (upload / SERVED_TOKEN_FILE).write_bytes(token)
     try:
@@ -372,6 +533,9 @@ def cmd_pull(args: argparse.Namespace) -> None:
     for summary in sorted((label_dir / 'output').glob('*/summary.json')):
         arm = json.loads(summary.read_text())
         print(f'{arm["arm"]}: {arm["resolved"]}/{arm["sessions"]} resolved, {arm["skipped_sessions"]} not run, '
+              f'{arm.get("start_patch_skipped", 0)} skipped for a start patch that did not apply, '
+              f'{arm.get("setup_skipped", 0)} ended before their start patch was tried, '
+              f'{arm.get("no_verdict_sessions", 0)} verified without a verdict, '
               f'{arm["dollars"]:.4f} dollars, stopped: {arm.get("stopped")}, failure: {arm.get("failure")}')
 
 
@@ -472,8 +636,11 @@ def summarize_arm(arm_dir: Path, token_budget: int, count_tokens, blocks, task_i
         'verified': sorted({r['task'] for r in verified}),
         'sessions': len(ran),
         # A failed install is per task and shared by the arms, so G1 reads it apart from the budget guard's skips.
-        'skipped_sessions': sum(1 for s in sessions if s.get('skipped') and s.get('skipped') != 'install'),
+        'skipped_sessions': sum(1 for s in sessions if s.get('skipped') and s.get('skipped') not in SKIPS_APART),
         'install_skipped': sum(1 for s in sessions if s.get('skipped') == 'install'),
+        'start_patch_skipped': sum(1 for s in sessions if s.get('skipped') == 'start_patch'),
+        'setup_skipped': sum(1 for s in sessions if s.get('skipped') == 'setup'),
+        'no_verdict_sessions': sum(1 for s in ran if s.get('no_verdict')),
         'install_failed_tasks': sorted({s['task'] for s in sessions if s.get('skipped') == 'install'}),
         'failed_sessions': len(failed),
         'transient_model_errors': sum(s.get('transient_model_errors') or 0 for s in ran),
@@ -532,7 +699,9 @@ def cmd_summarize(args: argparse.Namespace) -> None:
               f'failed {arm["failed_sessions"]}, transient model errors {arm["transient_model_errors"]}; '
               f'{arm["cost_fallback_calls"]} of {arm["calls"]} calls priced by fallback; '
               f'{arm["install_skipped"]} sessions skipped for a failed install '
-              f'({len(arm["install_failed_tasks"])} tasks)')
+              f'({len(arm["install_failed_tasks"])} tasks), {arm["start_patch_skipped"]} for a start patch that did '
+              f'not apply, {arm["setup_skipped"]} ended before their start patch was tried, '
+              f'{arm["no_verdict_sessions"]} verified without a verdict')
     print(f'wrote {path}')
 
 
@@ -717,6 +886,11 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument('--served-base', help='a served run: the rented server, http://HOST:PORT/v1 or https://.../v1')
     r.add_argument('--served-model', help='a served run: the id the server lists, e.g. g31a')
     r.add_argument('--served-token-file', help='a served run: a local file with the server\'s token on one line')
+    r.add_argument('--start-patches', help='folder of start patches, <task_id>.s<N>.patch for sample N or '
+                                           '<task_id>.patch: each session starts with its patch applied to the '
+                                           'workspace, uncommitted')
+    r.add_argument('--verify-only', action='store_true',
+                   help='with --start-patches: no model call, each start patch goes straight to verification')
     r.add_argument('--samples', type=int, default=1, help='sessions per task and arm')
     r.add_argument('--concurrency', type=int, default=4)
     r.add_argument('--max-time-minutes', type=float, help='agent cap per session instead of the submission\'s')

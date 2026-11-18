@@ -40,6 +40,19 @@ TEACHER_API_KEY and refuses a mounted devobot-teacher-key. Before any session GE
 call row also holds sent_params, the parameters LiteLLM sent, in the form of the eval kernel's request records, and
 each session row the agent loop's own ending (agent: its error and whether submit_patch ran), which verification
 would otherwise overwrite.
+
+With start_patches in run.json ({<task_id>.s<sample>: sha256}), each session has a start patch: its text in
+start_patches.json of the run dataset, checked against that sha256. The patch is applied to the session's workspace
+right after the harness's baseline commit and stays uncommitted, so the agent starts on it and the final patch, which
+the harness takes as the diff against that commit, holds it. A patch that does not apply ends its session before any
+model call (skipped "start_patch", with start_patch_error); a session that ended before its patch was tried (a
+snapshot, a sandbox) is skipped "setup", with setup_error. A verify-only run (verify_only true, the one arm
+verify-only) starts no agent: each start patch goes to verification as the session's patch; it reads no key, builds
+no model and contacts no server. Its row has no_verdict true, the reason and resolved null when verification ended
+before the test command ran, so that such a row does not read as a failed test run. Each row of a session with a
+start patch holds start_patch_sha256 and start_patch_chars. A run with start patches is refused unless the installed
+swegemma is the build this was written against, since it leans on that build's baseline step, patch application and
+verification reports.
 """
 
 import asyncio
@@ -133,6 +146,14 @@ EXPECTED_RUN_SHA256 = ''
 # And, for a served run, the sha256 of the uploaded served_token.txt.
 EXPECTED_TOKEN_SHA256 = ''
 SERVED_TOKEN_FILE = 'served_token.txt'
+START_PATCHES_FILE = 'start_patches.json'
+# The harness build whose names and report texts a run with start patches leans on.
+START_PATCH_HARNESS = '0.2.11'
+# How verify_task reports a patch that it could not apply (swegemma/harness/verification.py).
+PATCH_NOT_APPLIED = 'Failed to apply agent patch'
+# How the test output of verify_task's result starts once the test command ran; every earlier return leaves it
+# empty or puts an error text there.
+TESTS_RAN = 'STDOUT:'
 SERVED_BASE = re.compile(r'http://[A-Za-z0-9.-]+:[0-9]{1,5}/v1'
                          r'|https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*/v1')
 SERVED_MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
@@ -1017,6 +1038,7 @@ if any(WHEELHOUSE_DIR.glob('*.whl')):
 
 import litellm  # noqa: E402
 import yaml  # noqa: E402
+from adk_eval_core.tracing import SessionTrace  # noqa: E402
 from adk_submission import ModelRegistry, discover_adapters  # noqa: E402
 from adk_submission.discovery import discover_declared_models  # noqa: E402
 from google.adk.agents.context_cache_config import ContextCacheConfig  # noqa: E402
@@ -1082,13 +1104,34 @@ def served_problems(cfg: dict) -> list[str]:
     return problems
 
 
+def verify_only_arm() -> dict:
+    """The one arm of a verify-only run, as tools/kaggle_teacher.py builds it: an output folder, no model."""
+    return {'name': 'verify-only', 'model': 'none', 'price_in': 0, 'price_out': 0}
+
+
+def verify_only_problems(cfg: dict) -> list[str]:
+    problems = []
+    if cfg['verify_only'] is not True:
+        problems.append('verify_only, when present, must be true')
+    if 'start_patches' not in cfg:
+        problems.append('a verify-only run needs start_patches')
+    if cfg.get('arms') != [verify_only_arm()]:
+        problems.append(f'a verify-only run has exactly the arm {verify_only_arm()}')
+    extra = [k for k in ('served', 'budget_usd', 'max_time_minutes') if k in cfg]
+    if extra:
+        problems.append(f'a verify-only run has no {", ".join(extra)}: it makes no model call')
+    return problems
+
+
 def checked_run(cfg: dict) -> dict:
     """run.json with every key the kernel relies on checked; refuses the run on the first problem."""
     problems = []
     if not isinstance(cfg.get('label'), str) or not LABEL.fullmatch(cfg['label']):
         problems.append(f'label {cfg.get("label")!r}: use letters, digits, dot, underscore, hyphen')
     arms = cfg.get('arms')
-    if 'served' in cfg:
+    if 'verify_only' in cfg:
+        problems += verify_only_problems(cfg)
+    elif 'served' in cfg:
         problems += served_problems(cfg)
     elif not isinstance(arms, list) or not arms or not all(isinstance(a, dict) for a in arms):
         problems.append('arms must be a non-empty list of objects')
@@ -1103,8 +1146,15 @@ def checked_run(cfg: dict) -> dict:
     for key in ('samples', 'concurrency'):
         if not isinstance(cfg.get(key), int) or isinstance(cfg.get(key), bool) or cfg[key] < 1:
             problems.append(f'{key} must be a whole number of at least 1, not {cfg.get(key)!r}')
+    if 'start_patches' in cfg:
+        patches = cfg['start_patches']
+        if not isinstance(patches, dict) or not all(isinstance(sha, str) for sha in patches.values()):
+            problems.append(f'start_patches must be an object of sha256 by session, not {type(patches).__name__}')
+        elif not problems and set(patches) != {f'{i}.s{n}' for i in ids for n in range(cfg['samples'])}:
+            problems.append('start_patches must name exactly the sessions <task_id>.s<sample> of the run')
     budget = cfg.get('budget_usd')
-    if 'served' not in cfg and (not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0):
+    if 'served' not in cfg and 'verify_only' not in cfg and (
+            not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0):
         problems.append(f'budget_usd must be a positive number of dollars, not {budget!r}')
     minutes = cfg.get('max_time_minutes')
     if minutes is not None and (not isinstance(minutes, (int, float)) or minutes <= 0):
@@ -1114,6 +1164,21 @@ def checked_run(cfg: dict) -> dict:
     if problems:
         refuse('; '.join(problems))
     return cfg
+
+
+def read_start_patches(path: Path, cfg: dict) -> dict[tuple, str]:
+    """The start patch of each session, by (task id, sample): the texts of start_patches.json of the run dataset,
+    each checked against the sha256 that run.json names, since a mount can hold this file of an earlier run."""
+    try:
+        texts = json.loads(path.read_bytes())
+    except (OSError, ValueError) as e:
+        refuse(f'cannot read {path.name}: {type(e).__name__}')
+    stale = sorted(name for name, sha in cfg['start_patches'].items()
+                   if not isinstance(texts, dict) or not isinstance(texts.get(name), str)
+                   or hashlib.sha256(texts[name].encode()).hexdigest() != sha)
+    if stale:
+        refuse(f'{path.name} does not hold the start patch that run.json names for {", ".join(stale)}')
+    return {(i, n): texts[f'{i}.s{n}'] for i in cfg['task_ids'] for n in range(cfg['samples'])}
 
 
 def unpack_submission(run_dir: Path, dest: Path) -> None:
@@ -1212,11 +1277,29 @@ run_cfg = checked_run(json.loads((RUN_DIR / 'run.json').read_text()))
 label = run_cfg['label']
 ARMS = run_cfg['arms']
 SERVED = run_cfg.get('served')
+VERIFY_ONLY = 'verify_only' in run_cfg
+START_PATCHES = {}
+if 'start_patches' in run_cfg:
+    if VERSIONS['swegemma'] != START_PATCH_HARNESS:
+        refuse(f'a run with start patches needs swegemma {START_PATCH_HARNESS}, whose baseline step, patch '
+               f'application and verification reports it leans on; installed: {VERSIONS["swegemma"]}')
+    try:
+        # A verify-only run starts no agent, so it needs neither name.
+        if not VERIFY_ONLY:
+            import swegemma.harness.agent_runner as agent_runner  # noqa: E402
+            from swegemma.harness.container_setup import apply_patch_in_container  # noqa: E402
+
+            HARNESS_BASELINE = agent_runner.setup_baseline_commit
+    except (ImportError, AttributeError) as e:
+        refuse(f'this harness build lacks a name that a run with start patches needs: {type(e).__name__}: {e}')
+    START_PATCHES = read_start_patches(RUN_DIR / START_PATCHES_FILE, run_cfg)
 if SERVED:
     # The teacher's key must never reach the rented server, so it is not even mounted beside the token.
     if dataset_mounts('devobot-teacher-key'):
         refuse('devobot-teacher-key is mounted in a served run; push the served run without --key-dataset')
     guard_run_file(RUN_DIR / SERVED_TOKEN_FILE, EXPECTED_TOKEN_SHA256, log, refuse)
+    BUDGET = ARM_CAP = None
+elif VERIFY_ONLY:
     BUDGET = ARM_CAP = None
 else:
     BUDGET = float(run_cfg['budget_usd'])
@@ -1264,12 +1347,15 @@ log(f'submission model {DECLARED_MODEL}; budgets: {TIMEOUT_SECONDS}s cmd, {MAX_T
 if SERVED:
     # The token takes the key's place, so every request, record and log line withholds it as it would the key.
     KEY, KEY_SOURCE = served_token(RUN_DIR / SERVED_TOKEN_FILE), f'{SERVED_TOKEN_FILE} of the run dataset'
+elif VERIFY_ONLY:
+    # No model is called, so no key is read and there is nothing to withhold.
+    KEY, KEY_SOURCE = '', 'no key: a verify-only run calls no model'
 else:
     KEY, KEY_SOURCE = read_key()
-if len(KEY) < 8:
+if len(KEY) < 8 and not VERIFY_ONLY:
     refuse(f'the key from {KEY_SOURCE} has {len(KEY)} characters, too few for a key')
 sys.stdout.secret = sys.stderr.secret = KEY
-log(f'key from {KEY_SOURCE}, length {len(KEY)}')
+log(f'key from {KEY_SOURCE}, length {len(KEY)}' if KEY else KEY_SOURCE)
 if SERVED:
     from adk_submission.resolvers.generation import install_litellm_reasoning_patch  # noqa: E402
 
@@ -1279,7 +1365,7 @@ if SERVED:
         log('DEVOBOT_TEACHER_API_BASE is not used in a served run')
     log(f'the arm is sent to {SERVED["base"]}, model {SERVED["model"]}')
     served_check(SERVED['base'], SERVED['model'], KEY)
-elif API_BASE:
+elif API_BASE and not VERIFY_ONLY:
     log(f'every arm is sent to {API_BASE}')
 
 # The session a model call belongs to: (arm, task id, sample). Set around each session, read by the client.
@@ -1333,7 +1419,7 @@ def jsonable(obj):
 
 
 def safe_text(text: str) -> str:
-    if KEY in text:
+    if KEY and KEY in text:
         WITHHELD_COUNTS['records'] += 1
         return text.replace(KEY, WITHHELD)
     return text
@@ -1453,6 +1539,11 @@ class RecordingClient(LiteLLMClient):
     async def acompletion(self, model, messages, tools, **kwargs):
         if self.pins:
             kwargs['extra_body'] = {**(kwargs.get('extra_body') or {}), **self.pins}
+        key, session = call_session(self.arm)
+        if key[1:] in START_PATCHES and not session.get('start_patch_applied'):
+            # Should a harness build reach its agent without the baseline step, no session runs unpatched.
+            session['start_patch_error'] = 'the harness reached a model call without the start patch applied'
+            raise RuntimeError(session['start_patch_error'])
         # An agent command can print key.txt, and a model can echo what it read; neither goes back out.
         clean = withhold(messages, KEY)
         if clean is not messages:
@@ -1485,6 +1576,35 @@ class RecordingClient(LiteLLMClient):
         return response
 
 
+def baseline_then_start_patch(docker, sandbox_id, *args, **kwargs) -> None:
+    """The harness's baseline commit of a session's workspace, then the session's start patch on top of it,
+    uncommitted. submit_patch and the fallback of run_agent_sandbox both take the final patch as git diff against the
+    tag of that commit, so it holds the start patch when the agent changes nothing. The patch is applied as
+    verification applies a final patch; one that does not apply raises, which ends the session before its agent."""
+    HARNESS_BASELINE(docker, sandbox_id, *args, **kwargs)
+    key = CURRENT.get()
+    text = START_PATCHES.get(key[1:]) if key else None
+    if text is None:
+        return
+    with tempfile.NamedTemporaryFile('wb', suffix='.patch', delete=False) as f:
+        f.write((text if text.endswith('\n') else text + '\n').encode())
+    host_file = Path(f.name)
+    try:
+        docker.copy_to(sandbox_id, host_file, '/tmp/')
+        code, out, err = apply_patch_in_container(docker, sandbox_id, f'/tmp/{host_file.name}')
+    finally:
+        host_file.unlink(missing_ok=True)
+    if code != 0:
+        SESSIONS[key]['start_patch_error'] = (err or out).strip() or f'exit code {code}'
+        raise RuntimeError('the start patch does not apply')
+    SESSIONS[key]['start_patch_applied'] = True
+
+
+if START_PATCHES and not VERIFY_ONLY:
+    # run_agent_sandbox calls the name in its own module, between the repository setup and the agent.
+    agent_runner.setup_baseline_commit = baseline_then_start_patch
+
+
 class TeacherEvaluator(Evaluator):
     """The harness Evaluator with the budget guard before each session and a row per session."""
 
@@ -1502,6 +1622,9 @@ class TeacherEvaluator(Evaluator):
         return guard_mean(finished(self.arm['name']), earlier)
 
     async def _run_agent_sandbox(self, *args, **kwargs):
+        if VERIFY_ONLY:
+            # No agent and no sandbox for one: the start patch is the session's patch, and verification applies it.
+            return START_PATCHES[CURRENT.get()[1:]], None, SessionTrace()
         patch, agent_error, trace = await super()._run_agent_sandbox(*args, **kwargs)
         # Verification overwrites TaskResult.error whenever the session left a patch, so how the agent loop ended
         # (its time cap, call limit, turn limit, an exception, or none) is kept from here for served-report.
@@ -1512,19 +1635,41 @@ class TeacherEvaluator(Evaluator):
         return patch, agent_error, trace
 
     def session_row(self, task, session: dict, **fields) -> dict:
+        start = START_PATCHES.get((task.instance_id, self.sample))
+        # What a later reader needs to pair the verdict with the patch that was given.
+        given = {} if start is None else {'start_patch_sha256': hashlib.sha256(start.encode()).hexdigest(),
+                                          'start_patch_chars': len(start)}
+        if VERIFY_ONLY:
+            given['verify_only'] = True
         return {'task': task.instance_id, 'sample': self.sample, 'repo': task.repo,
                 'base_commit': getattr(task, 'base_commit', None), 'dollars': round(session['dollars'], 6),
-                'calls': session['calls'], 'transient_model_errors': session['transient_model_errors'], **fields}
+                'calls': session['calls'], 'transient_model_errors': session['transient_model_errors'], **given,
+                **fields}
+
+    def start_patch_skip(self, task, session: dict, error) -> tuple[str, str] | None:
+        """How a session that did not run on its start patch is skipped, and why; None when it ran on it or has
+        none. "start_patch" is a patch that was tried and did not apply: a verify-only session reads that from
+        verification, which applies the patch. "setup" is a session that ended before its patch was tried."""
+        if (task.instance_id, self.sample) not in START_PATCHES:
+            return None
+        if VERIFY_ONLY:
+            return ('start_patch', str(error)) if str(error or '').startswith(PATCH_NOT_APPLIED) else None
+        if session.get('start_patch_applied'):
+            return None
+        if session.get('start_patch_error'):
+            return 'start_patch', session['start_patch_error']
+        return 'setup', str(error)
 
     async def evaluate_task(self, task, *args, **kwargs):
         name = self.arm['name']
         session = SESSIONS.setdefault((name, task.instance_id, self.sample), new_session())
-        # A served arm costs nothing here; waiting for a mean of priced sessions would run its sessions one by one.
-        while not SERVED and self.expected_mean() is None and self.running > 0:
+        # A run without a budget (served, verify-only) costs nothing here; waiting for a mean of priced sessions
+        # would run its sessions one by one.
+        while BUDGET is not None and self.expected_mean() is None and self.running > 0:
             await asyncio.sleep(2)
         mean = self.expected_mean() or 0.0
         arm_spent = STATS[name]['dollars']
-        if not SERVED and self.arm.get('stopped') is None and not session_allowed(
+        if BUDGET is not None and self.arm.get('stopped') is None and not session_allowed(
                 arm_spent, SPENT['dollars'], mean, ARM_CAP, BUDGET, self.running):
             self.arm['stopped'] = (f'budget: {arm_spent:.4f} dollars spent of the arm\'s {ARM_CAP:g} '
                                    f'({SPENT["dollars"]:.4f} of the run\'s {BUDGET:g}), {self.running} sessions '
@@ -1555,24 +1700,40 @@ class TeacherEvaluator(Evaluator):
                 SESSION_DIRS.reset(dirs_token)
             CURRENT.reset(token)
             session['done'] = True
+            error = getattr(result, 'error', None) if result is not None else 'raised'
+            raised = sys.exc_info()[1]
+            # The reason fields of the rows below name the exception; the error field stays as it was.
+            detail = error if result is not None else f'raised {type(raised).__name__}: {raised}'
             if install is not None and install['error']:
                 append_line(self.out / 'sessions.jsonl', self.session_row(
                     task, session, resolved=None, skipped='install', install_error=install['error'][:1000]))
                 log(f'{name} s{self.sample} {task.instance_id}: not run, the install failed')
+            elif (skip := self.start_patch_skip(task, session, detail)) is not None:
+                append_line(self.out / 'sessions.jsonl', self.session_row(
+                    task, session, resolved=None, skipped=skip[0], **{f'{skip[0]}_error': skip[1][:1000]}))
+                log(f'{name} s{self.sample} {task.instance_id}: not run, '
+                    + ('the start patch did not apply' if skip[0] == 'start_patch'
+                       else 'it ended before its start patch was tried'))
             else:
-                error = getattr(result, 'error', None) if result is not None else 'raised'
                 extra = {'install_seconds': install['seconds']} if install is not None else {}
-                if SERVED:
-                    # The harness's own counts and the patch, for how the session ended (served-report).
+                # A verification that ended before the test command is no verdict on the patch.
+                no_verdict = VERIFY_ONLY and not str(getattr(result, 'test_output', None) or '').startswith(TESTS_RAN)
+                if no_verdict:
+                    extra.update(no_verdict=True, no_verdict_reason=str(detail)[:1000])
+                if SERVED or START_PATCHES:
+                    # The harness's own counts and the patch, for how the session ended (served-report) and for
+                    # what the final patch holds beside a start patch.
                     extra.update(tool_calls=getattr(result, 'tool_calls', None),
                                  llm_calls=getattr(result, 'total_llm_calls', None),
                                  patch_chars=len(getattr(result, 'agent_patch', None) or '')
                                  if result is not None else None, agent=session.get('agent'))
                 append_line(self.out / 'sessions.jsonl', self.session_row(
-                    task, session, resolved=bool(getattr(result, 'resolved', False)), skipped=None,
+                    task, session, resolved=None if no_verdict else bool(getattr(result, 'resolved', False)),
+                    skipped=None,
                     error=str(error)[:300] if error else None, model_error=session['model_error'],
                     seconds=round(time.time() - started, 1), **extra))
-                log(f'{name} s{self.sample} {task.instance_id}: resolved {getattr(result, "resolved", None)}, '
+                verdict = 'no verdict' if no_verdict else f'resolved {getattr(result, "resolved", None)}'
+                log(f'{name} s{self.sample} {task.instance_id}: {verdict}, '
                     f'{session["calls"]} calls, {session["dollars"]:.4f} dollars, run total {SPENT["dollars"]:.4f}')
             # The last session of a task is that of the last arm's last sample; the folder is not needed after it.
             if install is not None and self.arm is ARMS[-1] and self.sample == run_cfg['samples'] - 1:
@@ -1581,6 +1742,9 @@ class TeacherEvaluator(Evaluator):
 
 def arm_registry(arm: dict, out: Path) -> ModelRegistry:
     models = ModelRegistry()
+    if VERIFY_ONLY:
+        # Nothing is registered, so no session of this run can reach a model.
+        return models
     if SERVED:
         # The arguments the scorer's registry gives LiteLlm for its own vLLM server (create_model_registry of
         # adk_submission/server.py); the client only records, it adds nothing to a request.
@@ -1638,8 +1802,12 @@ def arm_summary(arm: dict, wall_s: float, failure: str | None) -> dict:
             'quantization': arm.get('quantization'), 'reasoning': arm.get('reasoning'),
             'cap_usd': None if ARM_CAP is None else round(ARM_CAP, 6),
             'sessions': len(ran),
-            'skipped_sessions': sum(1 for r in rows if r.get('skipped') and r.get('skipped') != 'install'),
+            'skipped_sessions': sum(1 for r in rows if r.get('skipped')
+                                    and r.get('skipped') not in ('install', 'start_patch', 'setup')),
             'install_skipped': sum(1 for r in rows if r.get('skipped') == 'install'),
+            'start_patch_skipped': sum(1 for r in rows if r.get('skipped') == 'start_patch'),
+            'setup_skipped': sum(1 for r in rows if r.get('skipped') == 'setup'),
+            'no_verdict_sessions': sum(1 for r in ran if r.get('no_verdict')),
             'install_failed_tasks': sorted({r['task'] for r in rows if r.get('skipped') == 'install'}),
             'failed_sessions': sum(1 for r in ran if r.get('model_error')),
             'transient_model_errors': sum(r.get('transient_model_errors') or 0 for r in ran),
@@ -1657,7 +1825,7 @@ def publish_results(src: Path, dest: Path) -> int:
     for path in sorted(src.rglob('*')) if src.is_dir() else []:
         if path.is_file() and not path.is_symlink():
             data = path.read_bytes()
-            if secret in data:
+            if secret and secret in data:
                 data = data.replace(secret, WITHHELD.encode())
                 count += 1
             target = dest / path.relative_to(src)
@@ -1672,7 +1840,7 @@ def scrub_outputs(root: Path) -> int:
     for path in root.rglob('*'):
         if path.is_file() and not path.is_symlink():
             data = path.read_bytes()
-            if secret in data:
+            if secret and secret in data:
                 path.write_bytes(data.replace(secret, WITHHELD.encode()))
                 count += 1
     return count
@@ -1715,7 +1883,10 @@ for arm in ARMS:
     (out / 'summary.json').write_text(safe_text(json.dumps(summary, indent=1)))
     summaries.append(summary)
     log(f'{arm["name"]}: {summary["resolved"]}/{summary["sessions"]} resolved, {summary["skipped_sessions"]} '
-        f'not run by the budget guard, {summary["install_skipped"]} for a failed install, {summary["failed_sessions"]} failed on a model call ({summary["transient_model_errors"]} '
+        f'not run by the budget guard, {summary["install_skipped"]} for a failed install, '
+        f'{summary["start_patch_skipped"]} for a start patch that did not apply, {summary["setup_skipped"]} ended '
+        f'before their start patch was tried, {summary["no_verdict_sessions"]} verified without a verdict, '
+        f'{summary["failed_sessions"]} failed on a model call ({summary["transient_model_errors"]} '
         f'transient model errors recovered), {summary["calls"]} calls '
         f'({summary["thought_calls"]} with thought text, {summary["unrecorded_calls"]} not recorded), '
         f'{summary["dollars"]:.4f} {"dollars, no cap" if ARM_CAP is None else f"of {ARM_CAP:g} dollars"} '
