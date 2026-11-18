@@ -172,3 +172,20 @@ One wave on `results/bench/bench-big-first72.txt` (72 pool tasks of 37 projects,
 - The reference hands in more often before the cap (39 sessions against 27 and 22) with fewer calls; it does not resolve more.
 - All three arms healthy: no model error, no session without a call, no call at the length limit.
 - Resolve rates here are 26 to 31 percent; on the first 24 tasks alone they were 13 to 21 percent in the afternoon. The task list matters more than the config.
+
+## Retrain on the base model's own resolved sessions, 2026-11-18: A/B on training targets
+
+Two adapters for the large model, trained on the same 65 windows of 47 of its own resolved sessions (31 projects), same steps, order, settings and seed; A with loss on its reasoning and tool calls, B on tool calls only with the reasoning as context. Check on `results/bench/bench-val.txt` (24 pool tasks of 24 projects none of the training sessions came from), `v3-cap39`, 3.9-minute cap, two draws each, one A100-SXM4 80 GB, 23.4 output tokens per second per stream at six streams. Rule written before any result: `.docs/sdd/2026-11-17-selfdistill/check-rule.md`.
+
+| Run | Served | Resolved of 24 | Sessions with a patch | Median seconds to the first edit call | Calls cut by the thinking budget |
+|---|---|---|---|---|---|
+| `sd-val-base-1` | plain | 2 | 16 | 178.8 | 1.3 percent |
+| `sd-val-base-2` | plain | 5 | 16 | 121.0 | 1.7 percent |
+| `sd-val-a-1` | adapter A | 3 | 14 | 130.9 | 1.5 percent |
+| `sd-val-a-2` | adapter A | 5 | 14 | 103.8 | 0.6 percent |
+| `sd-val-b-1` | adapter B | 3 | 19 | 114.0 | 1.1 percent |
+| `sd-val-b-2` | adapter B | 4 | 14 | 109.2 | 1.4 percent |
+
+- The two plain draws differ by 3 (d0), so the margin is 4; the plain mean is 3.5. A's mean is 4.0 and its lower run (3) is not above the higher plain run (5); B's mean is 3.5 and its lower run is 3. **Neither adapter advances: not separated. The adapter route ends and the base model stays.**
+- Both adapters are healthy (no model error, no call at the length limit, cut share 1.0 and 1.2 percent, no looping): the fault of the first adapter is gone. They edit a little sooner than the plain model in the median and resolve no more.
+- Training: A held-out loss 0.0906 to 0.0452, B (on tool calls) 0.0429 to 0.0308, 34 steps each. The guard on the training card stopped neither and measured no effect for either.
