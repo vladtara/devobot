@@ -29,3 +29,15 @@ S39 is the score of ref 58531125 in tasks of 58; the 7-minute entry scored 8.
 | Within 3 of S39 | Not separated by one entry each; time alone is not shown to help; no further cap entries |
 | 4 or more below S39 | Not explained by the cap; read the run time |
 | No score, run time exceeded | The cap was too long; the estimate above is wrong and is corrected before any further cap entry |
+
+## Amendment, 2026-11-19 12:21 UTC (written while ref 58531125 is still pending, its score unknown)
+
+Ref 58531125 is still pending 12.2 hours after it was sent. Its run cannot have taken more than 9.6 hours (120 x (3.9 min + 45 s) + 20 min), so the rest is the scorer's queue, as on 11-16 (16.0 h) and 11-18 (about 15 h). D therefore measures the queue, not the run, and the rule above cannot clear any cap: at D of 12.2 or more G(5.0) is above 11.25 h.
+
+What replaces D, from numbers that do not depend on the queue:
+
+- The 7-minute entry of this config scored after 12.85 h, so its run took at most 12.0 h: at most 5.08 minutes of mean session time (120 x (m + 45 s) + 20 min = 12.0 h).
+- A shorter cap can only shorten sessions. Upper bounds on the run: 5.0 minutes 11.83 h (every session at the cap); 5.5 and 6.0 minutes 12.0 h (no session shortened). Likely values, with the sessions above the new cap cut to it: about 10.4 h, 11.0 h and 11.3 h.
+- Only 5.0 has an upper bound under the 12-hour limit. 5.5 and 6.0 have no margin that can be shown.
+
+Amended rule: if a longer cap is entered, it is 5.0 minutes (`results/submissions/pubbf-cap50`). 5.5 and 6.0 are not entered without a measured run time. The reading table above is unchanged.
