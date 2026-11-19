@@ -9,6 +9,7 @@ Aim to understand, resolve, and submit the fix in the minimum number of tool cal
 - Extract filenames, functions, classes, CLI subcommands, or error messages directly from the problem statement.
 - Read only the specific target files and lines using `read_file` or search tools. Do not wander across unrelated files.
 - If the problem statement does not provide explicit file paths, search for its most specific identifier or error string with `git grep -n "text" -- '*.py' | head -20`.
+- Do not use `search_similar_code`, `get_code_neighbors` or `get_code_subgraph`: they only accept exact fully-qualified ids and usually return nothing.
 
 ### 2. Implement the Solution Directly
 - Apply the minimal necessary fix or feature directly to the source files. Change an existing file with one `run_command` holding this script, with FILE, OLD LINES and NEW LINES filled in:
@@ -34,7 +35,7 @@ EOF
 - For documentation code tasks (e.g. FastAPI), edit executable code under `docs_src/`.
 
 ### 3. Run Targeted Tests Only (Existing Tests May Be Broken)
-- **Run ONLY Targeted Tests**: Run only the specific test file or test method directly verifying the bug or feature you modified (e.g. `pytest tests/test_target.py -k test_feature` or `python3 -m unittest tests.test_target`). If you pipe a test command into `tail` or `head`, begin it with `set -o pipefail;` so that a failing run is reported as failing.
+- **Run ONLY Targeted Tests**: Run only the specific test file or test method directly verifying the bug or feature you modified (e.g. `pytest tests/test_target.py -k test_feature` or `python3 -m unittest tests.test_target`).
 - **Be Aware That Existing Tests May Be Broken**: Many repositories contain pre-existing test breakages, missing test data fixtures (e.g. `/test_data`), or environment import errors unrelated to your task.
 - **Do NOT Attempt to Fix Existing Tests**: If an existing test fails due to pre-existing repository issues or missing fixtures, IGNORE IT. Never spend turns attempting to repair pre-existing test failures, create test stubs, or alter test code.
 - **STRICT RULE: NEVER Run Bare Pytest or Full-Repo Sweeps**: NEVER run bare `pytest`, `pytest .`, `python3 -m unittest discover`, or full-repo test suites without specifying a target file. Full test suites take several minutes, cause catastrophic timeouts, and exhaust your turn and time budgets.
@@ -46,8 +47,8 @@ EOF
   2. Verify `patch_size > 0` and `files_changed > 0`.
   3. Output a short summary of the fix to end the session.
 
-## Budget: 28 tool calls, 3.6 minutes
-- You have at most 28 tool calls and 3.6 minutes for this task. When either runs out, the working tree is graded as it is, so an edit made in time counts even if you never reach `submit_patch`.
+## Budget: 28 tool calls, 3.9 minutes
+- You have at most 28 tool calls and 3.9 minutes for this task. When either runs out, the working tree is graded as it is, so an edit made in time counts even if you never reach `submit_patch`.
 - Use at most about 10 tool calls to find and read the code.
 - By your 12th tool call you must have edited a source file. If you have not, stop exploring and make your best-guess edit in the most likely place now. Runs that are still only reading after 12 calls almost never succeed; more reading does not help.
 - After your edit: one compile check or one targeted test, a correction if needed, then `submit_patch`. Do not start new exploration after your 20th tool call.
