@@ -1223,3 +1223,15 @@ def test_gate_fails_a_record_of_the_all_at_cap_route_without_an_h_min(tmp_path, 
 def test_gate_passes_the_records_of_the_other_routes_as_before(tmp_path, route):
     data = {'eligible_by': route, 'all_at_cap_bound_h': 99.0, 'all_at_cap_h_min': 0.99}
     assert swc.check_gate(write_gate(tmp_path, data)) is None
+
+
+def test_a_zip_under_another_name_stops_before_listing_even_without_a_gate(tmp_path):
+    (tmp_path / 'bench-x.submission.zip').write_bytes(ZIP_BYTES)
+    listing, submit = Listing(READY), Submit()
+    deps = swc.Deps(list_rows=listing, submit=submit, sleep=Clock().sleep, clock=Clock(), root=tmp_path)
+    code = swc.main(['--zip', str(tmp_path / 'bench-x.submission.zip'), '--message', OWN, '--after', '100',
+                     '--no-gate', 'reason'], deps)
+    assert code == 2
+    assert listing.calls == 0 and submit.calls == []
+    state = json.loads((tmp_path / 'bench-x.submission.watch.json').read_text())
+    assert state['action'] == 'gate_failed' and 'submission.zip' in state['reason']

@@ -36,6 +36,7 @@ from typing import Callable, NamedTuple
 import timing
 
 COMPETITION = 'gemma-4-developer-agent'
+ZIP_NAME = 'submission.zip'
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATE_DIRS = ('results/submissions', 'results/candidates')
 DATE_FORMATS = ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S')
@@ -595,6 +596,10 @@ def start(args: argparse.Namespace, deps: Deps, state_path: Path | None) -> int:
     if not rec.update():
         # Better to stop while the operator is at the keyboard than to run unseen by --status.
         return 2
+    # Kaggle answers 400 to any other file name, and only at the moment of the submit (entry of 2026-11-19).
+    if Path(args.zip).name != ZIP_NAME:
+        return rec.finish(2, 'gate_failed', f'the competition accepts only a file named {ZIP_NAME}, not '
+                                            f'{Path(args.zip).name}; copy the zip under that name')
     failure = gate_start(args, deps)
     if failure and not args.dry_run:
         return rec.finish(2, 'gate_failed', f'gate check failed: {failure}')
