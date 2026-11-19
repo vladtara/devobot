@@ -214,3 +214,10 @@ Recorded 2026-11-19 06:53 UTC. Bench: the organizers' server build on a rented A
 - Blind review test (172 saved final states, check skill, 2-minute cap): 4 of 109 failed states rescued, 1 of 63 passing states broken; neither its go line nor its kill line; not adopted in this form.
 - Replays: an `edit_file` slip is repeated in 83 percent of answers at temperature 0 and 64 percent at 1.0. With the line "edit now" the first call is an edit in 44 percent of samples against 11 percent without it; 137 start patches of 35 tasks saved, their verification runs on free kernels after the pod.
 - Smoke: thinking level low is accepted and changes output length little (339 against 357 tokens per call); two tool calls in one turn work and were used in 1 of 31 turns.
+
+### Edit-now verification (free verify-only runs, recorded 2026-11-19 07:11 UTC)
+
+- Runs `en-v2`, `en-v4`, `en-v6`, `en-v11`: 2 of 34, 7 of 40, 0 of 30 and 8 of 33 saved patches pass, all healthy; 24 of 24 repeats agree with their first run.
+- 100 sampled states, 600 samples: 227 ask for an edit of a source file, 175 apply, 113 distinct patches, 15 verify. 7 of 100 states (7.0 percent) have a verifying sample, on 4 tasks.
+- On tasks the three recorded runs never resolved: 3 of 82 states (3.7 percent), all on one task. On tasks resolved once: 3 of 12 states on 2 tasks.
+- Rule: go at 15 percent of states on at least 8 tasks resolved at most once, kill under 5 percent. **Between the lines (6 of 94 states on 3 such tasks): recorded; no edit trigger is built on it and no adapter is proposed (options 6 and 10).** A forced early edit rarely passes where the full session failed, so late editing is not the main cause of the failures.
