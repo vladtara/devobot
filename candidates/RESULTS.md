@@ -221,3 +221,23 @@ Recorded 2026-11-19 06:53 UTC. Bench: the organizers' server build on a rented A
 - 100 sampled states, 600 samples: 227 ask for an edit of a source file, 175 apply, 113 distinct patches, 15 verify. 7 of 100 states (7.0 percent) have a verifying sample, on 4 tasks.
 - On tasks the three recorded runs never resolved: 3 of 82 states (3.7 percent), all on one task. On tasks resolved once: 3 of 12 states on 2 tasks.
 - Rule: go at 15 percent of states on at least 8 tasks resolved at most once, kill under 5 percent. **Between the lines (6 of 94 states on 3 such tasks): recorded; no edit trigger is built on it and no adapter is proposed (options 6 and 10).** A forced early edit rarely passes where the full session failed, so late editing is not the main cause of the failures.
+
+## Pod session `cap1` of 2026-11-19: temperature and time cap on the 73 pool tasks
+
+Written 2026-11-19 19:00 UTC. Rules written before the pod: `.docs/sdd/2026-11-19-cap1/rule.md` (arm T10 added by a dated amendment before it started). Server and load as in the session of 2026-11-18/19 (28.2 tokens per second per stream with six requests in flight, against 29.9 then). Every arm healthy: no session lost, no model error. Cost 10.47 dollars of a 13-dollar ceiling.
+
+| Arm | Config | Solved of 73 | Subset of 43 | With a patch | At the cap |
+|---|---|---|---|---|---|
+| A, A2, A3 (earlier) | ours (`v3-cap39`), temperature 0.2 | 27, 27, 28 | 17, 17, 16 | 57, 56, 57 | 53, 49, 49 |
+| T0 | ours, temperature 0.0 | 25 | 15 | 56 | 51 |
+| T06 | ours, temperature 0.6 | 26 | 16 | 51 | 51 |
+| T10 | ours, temperature 1.0 (three thirds: 9 of 25, 7 of 24, 9 of 24) | 25 | 16 | 52 | 49 |
+| P39 | public config, 3.9 minutes, 28 calls (halves: 16 of 37, 14 of 36) | 30 | 20 | 55 | 45 |
+| P60 | public config, 6.0 minutes, 33 calls | 30 | 18 | 67 | 21 |
+
+Readings, by the rule:
+
+- Temperature: no arm reaches 33 and none falls to 22. Temperature is not a lever between 0 and 1.0 on this model and these tasks; 0.2 stays. The kill line of plan option 20 is not met either (sessions with a call at the thinking limit: 16 at 1.0 against 16, 20, 18; no tool call with unreadable arguments in any arm). The three temperature arms together solve 30 different tasks and none that the three runs at 0.2 did not solve (their union is 33): a higher temperature does not open new tasks.
+- Cap and calls: P60 and P39 solve 30 each, 26 in common and 4 only each. More time between 3.9 and 6.0 minutes is not a lever. Inside P60, 15 of the 30 solved sessions ran longer than 234 s, and P39 solved 11 of those tasks inside its cap; 14 sessions used 29 or more calls and 3 of them resolved. The longer cap changes how sessions end (21 at the cap against 45, 6 without a patch against 18), not the count.
+- Public config against ours on one list: 30 against a mean of 27.33, a difference of 2.67, under the 5 that is read.
+- Limits: one run per arm; the third T10 lanes and the last minutes of P39 ran with four requests in flight for a few minutes each; the fill arm (3 of 12 on `bench-dev`) is not read.
