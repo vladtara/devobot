@@ -1067,7 +1067,7 @@ def test_zip_changed_after_start_is_not_sent_even_with_a_new_passing_record(tmp_
 def test_missing_zip_under_no_gate_returns_2_at_start(tmp_path):
     deps, submit, _ = make(tmp_path, [READY])
     listing = deps.list_rows
-    code = swc.main(['--zip', str(tmp_path / 'nope.zip'), '--message', OWN, '--after', '100',
+    code = swc.main(['--zip', str(tmp_path / 'nope' / 'submission.zip'), '--message', OWN, '--after', '100',
                      '--no-gate', 'why'], deps)
     assert code == 2
     assert listing.calls == 0
@@ -1143,7 +1143,7 @@ def test_dry_run_logs_the_zip_sha_even_under_no_gate(tmp_path, capsys):
 
 def test_dry_run_logs_an_unreadable_zip_without_changing_the_exit_code(tmp_path, capsys):
     deps, _, _ = make(tmp_path, [READY])
-    code = swc.main(['--zip', str(tmp_path / 'nope.zip'), '--message', OWN, '--after', '100',
+    code = swc.main(['--zip', str(tmp_path / 'nope' / 'submission.zip'), '--message', OWN, '--after', '100',
                      '--no-gate', 'why', '--dry-run'], deps)
     assert code == 0
     assert 'zip cannot be read' in capsys.readouterr().out
