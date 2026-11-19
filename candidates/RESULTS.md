@@ -189,3 +189,28 @@ Two adapters for the large model, trained on the same 65 windows of 47 of its ow
 - The two plain draws differ by 3 (d0), so the margin is 4; the plain mean is 3.5. A's mean is 4.0 and its lower run (3) is not above the higher plain run (5); B's mean is 3.5 and its lower run is 3. **Neither adapter advances: not separated. The adapter route ends and the base model stays.**
 - Both adapters are healthy (no model error, no call at the length limit, cut share 1.0 and 1.2 percent, no looping): the fault of the first adapter is gone. They edit a little sooner than the plain model in the median and resolve no more.
 - Training: A held-out loss 0.0906 to 0.0452, B (on tool calls) 0.0429 to 0.0308, 34 steps each. The guard on the training card stopped neither and measured no effect for either.
+
+## Pod session of 2026-11-18/19: nine arm runs on 73 unused pool tasks, a blind review test and two replays
+
+Recorded 2026-11-19 06:53 UTC. Bench: the organizers' server build on a rented A100 80 GB (pod `arms1`, 21.70 dollars, removed with proof), the real harness on free Kaggle CPU kernels, 3.9-minute cap, list `results/bench/bench-fresh.txt`. Rules written before the runs: `.docs/sdd/2026-11-19-arms/rule.md`. Every run healthy: 0 sessions not run, 0 model errors, 0 calls at the length limit.
+
+| Arm | Config | Resolved of 73 | On the 43-task subset | Sessions at the cap | Only this arm against the three plain runs' union | Lost of the 20 tasks every plain run resolves |
+|---|---|---|---|---|---|---|
+| A | `control` (plain) | 27 | 17 | 48 | | |
+| A2 | plain, second draw | 27 | 17 | 46 | | |
+| A3 | plain, third draw | 28 | 16 | 47 | | |
+| F | `bench-noedit` | 26 | 15 | 48 | 0 | 1 |
+| D | `bench-probe` | 26 | 16 | 47 | 1 | 2 |
+| E | `bench-merge` | 25 | 15 | 49 | 0 | 3 |
+| C | `bench-loc5ev` | 23 | 13 | 52 | 1 | 3 |
+| G | `bench-combo` | 23 | 14 | 56 | 0 | 3 |
+| N | `bench-nothoughts` | 16 | 10 | 49 | 0 | 6 |
+
+- Plain: d0 = 1, m = 27.33. Adoption needs an arm above every plain draw and at least 5 above m. **No arm is adopted and none is a candidate for a draw (3 above m); every arm is below m by more than d0.**
+- The three plain runs together resolve 33 tasks (20 in all three, 4 in only one). All nine runs together resolve 34: six changed configs open one task the plain config never solved. 39 of 73 tasks are solved by no run.
+- Arm N (thoughts not sent back) loses 12 tasks and gains at most 1 against each plain run (sign test p 0.003 or less): closed.
+- Arm F removes the rejected edits (time lost to them 50 s against 77 s per session) and resolves no more: the edit slip costs time, not tasks.
+- Arm C: the search skill was called in 30 of 73 sessions (first call in 29), with evidence in 11.
+- Blind review test (172 saved final states, check skill, 2-minute cap): 4 of 109 failed states rescued, 1 of 63 passing states broken; neither its go line nor its kill line; not adopted in this form.
+- Replays: an `edit_file` slip is repeated in 83 percent of answers at temperature 0 and 64 percent at 1.0. With the line "edit now" the first call is an edit in 44 percent of samples against 11 percent without it; 137 start patches of 35 tasks saved, their verification runs on free kernels after the pod.
+- Smoke: thinking level low is accepted and changes output length little (339 against 357 tokens per call); two tool calls in one turn work and were used in 1 of 31 turns.
