@@ -908,6 +908,19 @@ def test_probe_only_is_written_to_run_json(monkeypatch, tmp_path):
     assert json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())['probe_only'] is True
 
 
+def test_concurrency_speed_is_written_to_run_json_only_when_asked(monkeypatch, tmp_path):
+    monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
+    monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')
+    args = run_args(tmp_path, force=False)
+    args.concurrency_speed = True
+    ke.cmd_run(args)
+    assert json.loads((tmp_path / 'runs' / 'lab' / 'upload' / 'run.json').read_text())['concurrency_speed'] is True
+    plain = run_args(tmp_path, force=False)
+    plain.label = 'lab2'
+    ke.cmd_run(plain)
+    assert 'concurrency_speed' not in json.loads((tmp_path / 'runs' / 'lab2' / 'upload' / 'run.json').read_text())
+
+
 def test_a_run_without_the_flag_has_no_probe_key(monkeypatch, tmp_path):
     monkeypatch.setattr(ke, 'kaggle', fake_kaggle([], COMPLETE))
     monkeypatch.setattr(ke, 'RUNS_DIR', tmp_path / 'runs')

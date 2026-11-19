@@ -21,6 +21,9 @@ tools/kaggle_eval.py run --canary), the probe also sends each of its request bod
 and adds the first-position tables to adapter_probe.json under canary_requests (gate G3); run.json key
 canary_sha256 names the file that must be there.
 
+Optional key concurrency_speed (true): after the probe the base model answers the same request with 1, 2, 3 and 4
+requests in flight; tokens per second per stream land in probe/concurrency_speed.json and in the log.
+
 Optional key runs: a list of {label, submission (zip name in the run dataset), and any of the keys
 above}. The model server starts once and the entries run in order; a key an entry lacks comes from
 the top level. Each entry writes what a single run writes, under /kaggle/working/<label>/.
@@ -259,6 +262,7 @@ import json
 import re
 import shutil
 import statistics
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -434,6 +438,51 @@ def adapter_probe(call, rounds: int = 3) -> dict:
                                'prefill_tokens': pre['usage']['prompt_tokens'], 'prefill_s': round(pre_s, 3)})
     return {'models': [{k: c.get(k) for k in ('id', 'parent', 'root')} for c in cards], 'base': base,
             'adapters': adapters, 'canary': canary, 'speed_rows': speed_rows, 'speed': speed_summary(speed_rows)}
+
+
+def concurrency_speed(call, model: str, levels: tuple = (1, 2, 3, 4), repeats: int = 3, tokens: int = 600) -> dict:
+    """Tokens per second of one stream with 1 to 4 requests in flight, for a short prompt ('decode') and for a
+    fresh prompt of about 6,000 tokens ('mixed'). The share of the single-stream speed that a stream keeps decides
+    whether sub-agents that call the server at the same time pay for themselves (plan section 5a, smoke S1)."""
+    def one(shape: str, tag: str, rows: list, start: threading.Barrier) -> None:
+        # A first line seen by no earlier request, so the prefix cache cannot shorten the prefill.
+        filler = PREFILL_FILLER[:len(PREFILL_FILLER) // 2] if shape == 'mixed' else ''
+        body = chat_body(model, f'{tag} {time.time()}\n{filler}Count upward from 1, one number per line.',
+                         max_tokens=tokens, min_tokens=tokens, ignore_eos=True)
+        row = {'shape': shape, 'tag': tag}
+        try:
+            start.wait(60)
+            out, seconds = call('/chat/completions', body)
+            row.update(tokens=out['usage']['completion_tokens'], prompt_tokens=out['usage']['prompt_tokens'],
+                       seconds=round(seconds, 3))
+        except Exception as e:
+            row['error'] = f'{type(e).__name__}: {e}'[:300]
+        rows.append(row)
+
+    rows, summary = [], []
+    for shape in ('decode', 'mixed'):
+        single = None
+        for level in levels:
+            mine = []
+            for rep in range(repeats):
+                batch, start = [], threading.Barrier(level)
+                threads = [threading.Thread(target=one, args=(shape, f'{shape} {level} {rep} {i}', batch, start))
+                           for i in range(level)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+                mine.extend({**r, 'in_flight': level, 'repeat': rep} for r in batch)
+            rows.extend(mine)
+            rates = [r['tokens'] / r['seconds'] for r in mine if 'error' not in r and r['seconds'] > 0]
+            per = round(statistics.median(rates), 2) if rates else None
+            if level == 1:
+                single = per
+            summary.append({'shape': shape, 'in_flight': level, 'tps_per_stream': per,
+                            'tps_total': None if per is None else round(per * level, 2),
+                            'share_of_single': round(per / single, 3) if per and single else None,
+                            'errors': sum('error' in r for r in mine)})
+    return {'model': model, 'tokens': tokens, 'rows': rows, 'summary': summary}
 
 
 def copy_model_files(model_dir: Path, out_dir: Path) -> dict:
@@ -1017,6 +1066,14 @@ if run_cfg.get('probe', True):
         (PROBE_DIR / 'raw_turn.json').write_text(json.dumps(turns, indent=1))
     except Exception as e:
         log(f'raw turn failed: {e!r}')
+if run_cfg.get('concurrency_speed'):
+    try:
+        base_id = next(c['id'] for c in http_call(server.base_url, '/models')[0]['data'] if not c.get('parent'))
+        speed = concurrency_speed(lambda path, body: http_call(server.base_url, path, body), base_id)
+        (PROBE_DIR / 'concurrency_speed.json').write_text(json.dumps(speed, indent=1))
+        log(f'concurrency speed: {json.dumps(speed["summary"])}')
+    except Exception as e:
+        log(f'concurrency speed failed: {e!r}')
 models = server.create_model_registry(aliases=[declared_model], model_prefix='openai/',
                                       api_key=os.environ.get('LOCAL_API_KEY', 'EMPTY'))
 

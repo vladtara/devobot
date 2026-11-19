@@ -353,6 +353,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     # getattr, because callers that build the argument object by hand may not set the flag.
     if getattr(args, 'probe_only', False):
         run_cfg['probe_only'] = True
+    if getattr(args, 'concurrency_speed', False):
+        run_cfg['concurrency_speed'] = True
     if canary is not None:
         # run.json carries the kernel's stale-mount guard, so naming the file here guards it too.
         run_cfg['canary_sha256'] = hashlib.sha256((upload / 'canary.json').read_bytes()).hexdigest()
@@ -572,6 +574,8 @@ def main() -> None:
     r.add_argument('--timeout-hours', type=float, help='kernel run limit')
     r.add_argument('--probe-only', action='store_true',
                    help='stop after the adapter probe of gate G0; no task runs (push it without task options)')
+    r.add_argument('--concurrency-speed', action='store_true',
+                   help='after the probe, measure tokens per second per stream with 1 to 4 requests in flight')
     r.add_argument('--canary', metavar='FILE',
                    help='canary prompts of train_render.py prompts; the probe sends their bodies (gate G3)')
     r.add_argument('--kernel', default=DEFAULT_KERNEL, help='kernel name (default: %(default)s)')

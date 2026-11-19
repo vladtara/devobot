@@ -1051,3 +1051,52 @@ def test_adapter_settings_read_the_config_of_each_served_adapter(tmp_path):
     settings = dk.adapter_settings({'trained': peft_dir / 'adapter_model.safetensors', 'bare': bare})
     assert settings['trained'] == {'r': 16, 'lora_alpha': 8}
     assert set(settings['bare']) == {'error'} and 'adapter_config.json' in settings['bare']['error']
+
+
+def _fake_server(seconds_by_flight):
+    """A call that counts requests in flight and answers with the seconds its level is given."""
+    import threading
+    state = {'now': 0, 'peak': 0, 'bodies': []}
+    lock = threading.Lock()
+    gate = threading.Event()
+
+    def call(path, body):
+        with lock:
+            state['now'] += 1
+            state['peak'] = max(state['peak'], state['now'])
+            state['bodies'].append(body)
+        gate.wait(0.05)
+        with lock:
+            level = state['peak']
+            state['now'] -= 1
+            if state['now'] == 0:
+                state['peak'] = 0
+        return {'usage': {'completion_tokens': body['max_tokens'], 'prompt_tokens': 10}}, seconds_by_flight[level]
+    return call, state
+
+
+def test_concurrency_speed_reads_the_per_stream_share_of_single_speed():
+    call, state = _fake_server({1: 10.0, 2: 12.5, 3: 20.0})
+    out = dk.concurrency_speed(call, 'g31', levels=(1, 2, 3), repeats=2, tokens=100)
+    assert [r['in_flight'] for r in out['summary']] == [1, 2, 3] * 2
+    decode = {r['in_flight']: r for r in out['summary'] if r['shape'] == 'decode'}
+    assert decode[1]['tps_per_stream'] == 10.0 and decode[1]['share_of_single'] == 1.0
+    assert decode[2]['tps_per_stream'] == 8.0 and decode[2]['share_of_single'] == 0.8
+    assert decode[3]['share_of_single'] == 0.5 and decode[3]['tps_total'] == 15.0
+    assert len(out['rows']) == 2 * 2 * (1 + 2 + 3)
+
+
+def test_concurrency_speed_gives_every_request_its_own_first_line_and_a_fixed_length():
+    call, state = _fake_server({1: 1.0, 2: 1.0})
+    dk.concurrency_speed(call, 'g31', levels=(1, 2), repeats=1, tokens=50)
+    firsts = [b['messages'][0]['content'].split('\n')[0] for b in state['bodies']]
+    assert len(set(firsts)) == len(firsts)
+    assert all(b['max_tokens'] == b['min_tokens'] == 50 and b['ignore_eos'] for b in state['bodies'])
+
+
+def test_concurrency_speed_keeps_a_failed_request_as_a_row_with_its_error():
+    def call(path, body):
+        raise OSError('refused')
+    out = dk.concurrency_speed(call, 'g31', levels=(1,), repeats=1, tokens=50)
+    assert all('OSError' in r['error'] for r in out['rows'])
+    assert out['summary'][0]['tps_per_stream'] is None
