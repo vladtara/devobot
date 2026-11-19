@@ -274,6 +274,14 @@ def test_run_refuses_a_submission_that_pack_does_not_pass(train_lists, tmp_path)
     assert train_lists['calls'] == []
 
 
+def test_the_runtime_projection_covers_the_sessions_of_this_run(tmp_path):
+    long_cap = zip_dir(Path(__file__).resolve().parent.parent / 'candidates' / 'bench-pubbf-cap60c33',
+                       tmp_path / 'long.zip')
+    kt.check_submission(long_cap, 73)
+    with pytest.raises(SystemExit, match='12 h'):
+        kt.check_submission(long_cap, 120)
+
+
 def test_run_refuses_an_arm_file_without_pins(train_lists):
     train_lists['arms'].write_text(json.dumps({'arms': [{'name': 'gemma', 'model': 'openrouter/x',
                                                          'price_in': 0.1, 'price_out': 0.2}]}))

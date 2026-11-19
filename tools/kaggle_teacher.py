@@ -160,8 +160,11 @@ def read_tasks(path: Path, sweep_arm: str = 'plain') -> list[str]:
     return ids
 
 
-def check_submission(path: Path) -> None:
-    """Refuse a zip that tools/pack.py does not pass, or one with adapters, which a hosted model cannot load."""
+def check_submission(path: Path, sessions: int = 120) -> None:
+    """Refuse a zip that tools/pack.py does not pass, or one with adapters, which a hosted model cannot load.
+
+    The worst-case runtime is projected for the sessions of this run, not for the 120 hidden tasks: a bench arm
+    may test a cap that could not be entered, and the entry path has its own check."""
     import pack
 
     if not zipfile.is_zipfile(path):
@@ -170,7 +173,7 @@ def check_submission(path: Path) -> None:
         with zipfile.ZipFile(path) as zf:
             zf.extractall(tmp)
         try:
-            problems = pack.check(Path(tmp), 120, pack.DEFAULT_SETUP_SECONDS, pack.DEFAULT_STARTUP_MINUTES)
+            problems = pack.check(Path(tmp), sessions, pack.DEFAULT_SETUP_SECONDS, pack.DEFAULT_STARTUP_MINUTES)
             if getattr(pack.discover_adapters(Path(tmp)), 'adapters', None):
                 problems.append('the submission carries adapters, which a hosted model cannot load')
         except Exception as e:
@@ -424,7 +427,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     start_patches = None
     if args.start_patches is not None:
         start_patches = read_start_patches(Path(args.start_patches), task_ids, args.samples)
-    check_submission(Path(args.submission))
+    check_submission(Path(args.submission), len(task_ids) * args.samples)
     run_cfg = {'label': label, 'arms': arms, 'task_ids': task_ids, 'samples': args.samples, 'seed': args.seed,
                'concurrency': args.concurrency, 'budget_usd': args.budget_usd, 'sweep_arm': args.arm,
                **train_hashes(args.arm)}
