@@ -60,6 +60,7 @@ Then ask the owner whether it goes into the plan. Do not add it unasked.
 - The owner rejects plans built on repeated draws alone; propose changes with a mechanism.
 - One decision per experiment. Changes are combined only when their effects can be told apart; when the owner asks for a mix, list what changes at once and say that one draw cannot separate them.
 - After every scored entry: reason, root cause, lessons, changed practice.
+- Every report given in the terminal (score readings, run results, status, an opinion with a recommendation, a decision taken) is also appended in short form, with the time from the clock command, to `.docs/log/status/YYYY-MM-DD-reports.md`, one file per UTC day. Save it before or right after giving the report.
 - Nothing that touches tests or test configuration to gain score. Third-party repository code never runs on this machine.
 - Commits: on `work/measurement-and-candidates`, no push, no trailer, no mention of any assistant. Commit only your own paths: `git commit -m "..." -- PATHS`.
 - Chat style the owner asked for: short, plain, simplest step first. The owner's language for chat is in memory; files, commits and the ledger are in English.
