@@ -6,7 +6,9 @@ rented server that serves the model.
 
 ARM is label|model|tasks|zip|kernel: the run label, the served model id, the task list, the submission zip and the
 kernel name; two more fields, |samples|start-patches, start every session from a saved patch (sessions per task and
-the folder of tools/kaggle_teacher.py run --start-patches), and the estimate then counts tasks times samples; relative paths are read from the current directory, the repository root. Times are epoch seconds or ISO 8601 in UTC (2026-11-18T15:36:42). T0 is the moment the pod was
+the folder of tools/kaggle_teacher.py run --start-patches), and the estimate then counts tasks times samples; one
+more field instead, |clues-file, gives every task a clue at the end of its statement (the file of
+tools/kaggle_teacher.py run --clues); relative paths are read from the current directory, the repository root. Times are epoch seconds or ISO 8601 in UTC (2026-11-18T15:36:42). T0 is the moment the pod was
 created; log lines carry T+minutes from it. Three lanes run as three processes with the same --lock.
 
 Per arm:
@@ -67,10 +69,12 @@ def clock_text(t: float) -> str:
 
 def parse_arm(text: str) -> dict:
     parts = text.split('|')
-    if len(parts) not in (5, 7) or not all(parts):
-        raise SystemExit(f'an arm is label|model|tasks|zip|kernel or label|model|tasks|zip|kernel|samples|start-patches, '
-                         f'got {text!r}')
+    if len(parts) not in (5, 6, 7) or not all(parts):
+        raise SystemExit(f'an arm is label|model|tasks|zip|kernel, label|model|tasks|zip|kernel|clues-file or '
+                         f'label|model|tasks|zip|kernel|samples|start-patches, got {text!r}')
     arm = dict(zip(('label', 'model', 'tasks', 'zip', 'kernel'), parts))
+    if len(parts) == 6:
+        arm['clues'] = parts[5]
     if len(parts) == 7:
         if not parts[5].isdigit() or int(parts[5]) < 1:
             raise SystemExit(f'samples is a whole number from 1, got {parts[5]!r} in {text!r}')
@@ -98,7 +102,7 @@ def run_command(args: argparse.Namespace, arm: dict) -> list[str]:
             '--served-model', arm['model'], '--served-token-file', args.token_file, '--tasks', arm['tasks'],
             '--submission', arm['zip'], '--concurrency', str(args.concurrency), '--kernel', arm['kernel'],
             '--arm', args.arm] + (['--samples', str(arm['samples']), '--start-patches', arm['start_patches']]
-                                  if 'samples' in arm else [])
+                                  if 'samples' in arm else []) + (['--clues', arm['clues']] if 'clues' in arm else [])
 
 
 def ssh_command(args: argparse.Namespace, remote: str) -> list[str]:
@@ -158,8 +162,9 @@ class Lane:
         if not Path(self.args.token_file).is_file():
             self.say(now, f'note: {self.args.token_file} does not exist yet')
         for arm in self.args.arms:
-            if not Path(arm['zip']).is_file():
-                self.say(now, f'note: {arm["zip"]} does not exist yet')
+            for path in filter(None, (arm['zip'], arm.get('clues'))):
+                if not Path(path).is_file():
+                    self.say(now, f'note: {path} does not exist yet')
             if not self.guard(now, arm):
                 continue
             minutes = self.estimate(arm)
@@ -282,8 +287,9 @@ class Lane:
         if not Path(self.args.token_file).is_file():
             raise SystemExit(f'{self.args.token_file} does not exist')
         for arm in self.args.arms:
-            if not Path(arm['zip']).is_file():
-                raise SystemExit(f'{arm["zip"]} does not exist')
+            for path in filter(None, (arm['zip'], arm.get('clues'))):
+                if not Path(path).is_file():
+                    raise SystemExit(f'{path} does not exist')
         for arm in self.args.arms:
             if not self.push(arm):
                 continue

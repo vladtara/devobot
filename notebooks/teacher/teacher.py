@@ -53,10 +53,17 @@ before the test command ran, so that such a row does not read as a failed test r
 start patch holds start_patch_sha256 and start_patch_chars. A run with start patches is refused unless the installed
 swegemma is the build this was written against, since it leans on that build's baseline step, patch application and
 verification reports.
+
+With clues in run.json ({<task_id>: sha256}), each task has a clue: its text in clues.json of the run dataset,
+checked against that sha256. The kernel hands the task to the harness with a statement that ends with two newlines
+and the clue, so the prompt and the session state of every session of the task hold it as the end of the task's own
+text, from the first model call on. Each session row of such a run holds clue_sha256 and clue_chars. A verify-only
+run has no clues: no model call would read them.
 """
 
 import asyncio
 import contextvars
+import dataclasses
 import glob
 import http.client
 import importlib
@@ -147,6 +154,7 @@ EXPECTED_RUN_SHA256 = ''
 EXPECTED_TOKEN_SHA256 = ''
 SERVED_TOKEN_FILE = 'served_token.txt'
 START_PATCHES_FILE = 'start_patches.json'
+CLUES_FILE = 'clues.json'
 # The harness build whose names and report texts a run with start patches leans on.
 START_PATCH_HARNESS = '0.2.11'
 # How verify_task reports a patch that it could not apply (swegemma/harness/verification.py).
@@ -1117,7 +1125,7 @@ def verify_only_problems(cfg: dict) -> list[str]:
         problems.append('a verify-only run needs start_patches')
     if cfg.get('arms') != [verify_only_arm()]:
         problems.append(f'a verify-only run has exactly the arm {verify_only_arm()}')
-    extra = [k for k in ('served', 'budget_usd', 'max_time_minutes') if k in cfg]
+    extra = [k for k in ('served', 'budget_usd', 'max_time_minutes', 'clues') if k in cfg]
     if extra:
         problems.append(f'a verify-only run has no {", ".join(extra)}: it makes no model call')
     return problems
@@ -1152,6 +1160,12 @@ def checked_run(cfg: dict) -> dict:
             problems.append(f'start_patches must be an object of sha256 by session, not {type(patches).__name__}')
         elif not problems and set(patches) != {f'{i}.s{n}' for i in ids for n in range(cfg['samples'])}:
             problems.append('start_patches must name exactly the sessions <task_id>.s<sample> of the run')
+    if 'clues' in cfg:
+        clues = cfg['clues']
+        if not isinstance(clues, dict) or not all(isinstance(sha, str) for sha in clues.values()):
+            problems.append(f'clues must be an object of sha256 by task id, not {type(clues).__name__}')
+        elif not problems and set(clues) != set(ids):
+            problems.append('clues must name exactly the tasks of the run')
     budget = cfg.get('budget_usd')
     if 'served' not in cfg and 'verify_only' not in cfg and (
             not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0):
@@ -1179,6 +1193,21 @@ def read_start_patches(path: Path, cfg: dict) -> dict[tuple, str]:
     if stale:
         refuse(f'{path.name} does not hold the start patch that run.json names for {", ".join(stale)}')
     return {(i, n): texts[f'{i}.s{n}'] for i in cfg['task_ids'] for n in range(cfg['samples'])}
+
+
+def read_clues(path: Path, cfg: dict) -> dict[str, str]:
+    """The clue of each task, by task id: the texts of clues.json of the run dataset, each checked against the
+    sha256 that run.json names, since a mount can hold this file of an earlier run."""
+    try:
+        texts = json.loads(path.read_bytes())
+    except (OSError, ValueError) as e:
+        refuse(f'cannot read {path.name}: {type(e).__name__}')
+    stale = sorted(task_id for task_id, sha in cfg['clues'].items()
+                   if not isinstance(texts, dict) or not isinstance(texts.get(task_id), str)
+                   or hashlib.sha256(texts[task_id].encode()).hexdigest() != sha)
+    if stale:
+        refuse(f'{path.name} does not hold the clue that run.json names for {", ".join(stale)}')
+    return {task_id: texts[task_id] for task_id in cfg['task_ids']}
 
 
 def unpack_submission(run_dir: Path, dest: Path) -> None:
@@ -1293,6 +1322,7 @@ if 'start_patches' in run_cfg:
     except (ImportError, AttributeError) as e:
         refuse(f'this harness build lacks a name that a run with start patches needs: {type(e).__name__}: {e}')
     START_PATCHES = read_start_patches(RUN_DIR / START_PATCHES_FILE, run_cfg)
+CLUES = read_clues(RUN_DIR / CLUES_FILE, run_cfg) if 'clues' in run_cfg else {}
 if SERVED:
     # The teacher's key must never reach the rented server, so it is not even mounted beside the token.
     if dataset_mounts('devobot-teacher-key'):
@@ -1641,6 +1671,9 @@ class TeacherEvaluator(Evaluator):
                                           'start_patch_chars': len(start)}
         if VERIFY_ONLY:
             given['verify_only'] = True
+        clue = CLUES.get(task.instance_id)
+        if clue is not None:
+            given.update(clue_sha256=hashlib.sha256(clue.encode()).hexdigest(), clue_chars=len(clue))
         return {'task': task.instance_id, 'sample': self.sample, 'repo': task.repo,
                 'base_commit': getattr(task, 'base_commit', None), 'dollars': round(session['dollars'], 6),
                 'calls': session['calls'], 'transient_model_errors': session['transient_model_errors'], **given,
@@ -1692,6 +1725,10 @@ class TeacherEvaluator(Evaluator):
                                         error='not run: the install failed')
                     return result
                 dirs_token = SESSION_DIRS.set(install['dirs'])
+            if task.instance_id in CLUES:
+                # The harness builds a session's prompt and session state from the task it is handed below.
+                task = dataclasses.replace(
+                    task, problem_statement=f'{task.problem_statement}\n\n{CLUES[task.instance_id]}')
             result = await super().evaluate_task(task, *args, **kwargs)
             return result
         finally:

@@ -59,7 +59,7 @@ def test_times_read_as_epoch_or_utc_iso():
 
 def test_arm_needs_five_fields():
     assert bl.parse_arm('a|m|t|z|k') == {'label': 'a', 'model': 'm', 'tasks': 't', 'zip': 'z', 'kernel': 'k'}
-    for bad in ('a|m|t|z', 'a|m||z|k', 'a|m|t|z|k|x'):
+    for bad in ('a|m|t|z', 'a|m||z|k', 'a|m|t|z|k|', 'a|m|t|z|k|c|3|p'):
         with pytest.raises(SystemExit):
             bl.parse_arm(bad)
 
@@ -283,7 +283,32 @@ def test_an_arm_with_samples_and_start_patches_passes_both_to_the_push_and_sizes
     assert bl.Lane(args).estimate(arm) == 8 * 2.0 + 5.0
 
 
-@pytest.mark.parametrize('bad', ['a|m|t|z|k|3', 'a|m|t|z|k|0|p', 'a|m|t|z|k|x|p', 'a|m|t|z|k|2|'])
+@pytest.mark.parametrize('bad', ['a|m|t|z|k|0|p', 'a|m|t|z|k|x|p', 'a|m|t|z|k|2|'])
 def test_a_malformed_start_patch_arm_is_refused(bad):
     with pytest.raises(SystemExit):
         bl.parse_arm(bad)
+
+
+def test_an_arm_with_a_sixth_field_passes_its_clue_file_to_the_push_and_one_with_five_does_not(files, no_network,
+                                                                                              capsys):
+    (files / 'clues.json').write_text('{}')
+    clued = arm(files, 'clue-1', 'small5.txt') + f'|{files / "clues.json"}'
+    assert bl.parse_arm(clued)['clues'] == str(files / 'clues.json')
+    assert 'clues' not in bl.parse_arm(arm(files, 'plain-1', 'small5.txt'))
+    bl.main(argv(files, clued, arm(files, 'plain-1', 'small5.txt'), extra=['--dry-run', '--now', str(T0)]))
+    out = capsys.readouterr().out
+    with_clues, plain = (next(line for line in out.splitlines() if f'push {label}' in line)
+                         for label in ('clue-1', 'plain-1'))
+    assert with_clues.endswith(f'--kernel devobot-served --arm plain --clues {files / "clues.json"}')
+    assert plain.endswith('--kernel devobot-served --arm plain') and '--clues' not in plain
+    assert 'does not exist' not in out
+
+
+def test_a_clue_file_that_does_not_exist_is_noted_by_a_dry_run_and_refused_by_a_live_lane(files, no_network, capsys):
+    clued = arm(files, 'clue-1', 'small5.txt') + f'|{files / "none.json"}'
+    bl.main(argv(files, clued, extra=['--dry-run', '--now', str(T0)]))
+    assert 'none.json does not exist yet' in capsys.readouterr().out
+    fake = Fake(T0, counts=[0], statuses=['COMPLETE'])
+    with pytest.raises(SystemExit, match='none.json does not exist'):
+        live_lane(files, fake, clued).live()
+    assert fake.calls == []

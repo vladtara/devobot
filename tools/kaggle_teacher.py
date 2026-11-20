@@ -6,6 +6,7 @@
   python tools/kaggle_teacher.py run --label L --served-base http://HOST:PORT/v1 --served-model ID \\
       --served-token-file FILE --tasks FILE --submission ZIP [--concurrency 3] --kernel devobot-served
   python tools/kaggle_teacher.py run ... --start-patches DIR
+  python tools/kaggle_teacher.py run ... --clues FILE
   python tools/kaggle_teacher.py run --label L --start-patches DIR --verify-only --tasks FILE --submission ZIP \\
       [--samples 1] [--concurrency 4] [--arm deps] --kernel NAME
   python tools/kaggle_teacher.py status --label L
@@ -50,6 +51,14 @@ graded as an empty patch. --verify-only, with --start-patches, makes no model ca
 to verification. Its one arm is verify-only, built here, and --arms, --budget-usd, the --served options,
 --key-dataset and --max-time-minutes are refused with it; it needs no key, so any kernel name takes it. A
 verify-only row whose verification ended before the test command ran has no_verdict true and resolved null.
+
+--clues FILE gives every task one more sentence, a diagnostic of what kind of help the model lacks: FILE is a JSON
+object {task_id: text}, and the kernel hands each task to the harness with a statement that ends with two newlines
+and its text, so every session of the task reads the clue as the end of the task's own text. A task of the run
+without a clue, a clue of a task outside the run, and a text that is empty, longer than 600 characters or holds a
+newline refuse the run before any upload. The texts go into the private run dataset as clues.json and run.json names
+the sha256 of each (clues), so the kernel refuses a stale file; each session row holds clue_sha256 and clue_chars.
+--verify-only refuses it: no model call would read it.
 
 summarize reads the pulled output and writes results/teacher/<label>/summary.json. Per arm: the verified task ids
 (resolved in a session without a network command), sessions, dollars, the share of calls with thought text in
@@ -106,6 +115,8 @@ TEST_FOLDERS = frozenset({'tests', 'test', 'testing'})
 PATH_LINES = ('--- ', '+++ ', 'rename from ', 'rename to ', 'copy from ', 'copy to ')
 SERVED_TOKEN_FILE = 'served_token.txt'
 START_PATCHES_FILE = 'start_patches.json'
+CLUES_FILE = 'clues.json'
+CLUE_MAX = 600
 TOKEN_SHA_LINE = "EXPECTED_TOKEN_SHA256 = ''"
 TOKEN = re.compile(r'[A-Za-z0-9._~+/=-]{16,512}')
 # The forms the kernel takes (SERVED_BASE and SERVED_MODEL of notebooks/teacher/teacher.py).
@@ -281,7 +292,8 @@ def check_verify_only(args: argparse.Namespace) -> None:
                                       ('--served-base', args.served_base), ('--served-model', args.served_model),
                                       ('--served-token-file', args.served_token_file),
                                       ('--key-dataset', args.key_dataset or None),
-                                      ('--max-time-minutes', args.max_time_minutes)) if value is not None]
+                                      ('--max-time-minutes', args.max_time_minutes),
+                                      ('--clues', args.clues)) if value is not None]
     if clash:
         raise SystemExit(f'a verify-only run takes no {", ".join(clash)}: it makes no model call')
 
@@ -378,6 +390,31 @@ def read_start_patches(folder: Path, task_ids: list[str], samples: int) -> dict[
     return texts
 
 
+def read_clues(path: Path, task_ids: list[str]) -> dict[str, str]:
+    """The clue of every task of the run, by task id: one line that the kernel puts at the end of the task's
+    statement. A task without a clue refuses the run, and so does a clue of a task outside it, so a run names
+    exactly the clues its sessions read."""
+    try:
+        clues = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'--clues {path}: expected a JSON object {{task_id: text}}: {e!r}')
+    if not isinstance(clues, dict) or not all(isinstance(text, str) for text in clues.values()):
+        raise SystemExit(f'--clues {path}: expected a JSON object {{task_id: text}}')
+    problems = [f'no clue for {task_id}' for task_id in task_ids if task_id not in clues]
+    for task_id, text in clues.items():
+        if task_id not in task_ids:
+            problems.append(f'{task_id} is not a task of the run')
+        elif not text.strip():
+            problems.append(f'the clue of {task_id} is empty')
+        elif len(text) > CLUE_MAX:
+            problems.append(f'the clue of {task_id} has {len(text)} characters, more than {CLUE_MAX}')
+        elif '\n' in text:
+            problems.append(f'the clue of {task_id} has a newline')
+    if problems:
+        raise SystemExit(f'--clues {path}: ' + '; '.join(problems))
+    return clues
+
+
 def check_kernel_use(name: str, served: bool) -> None:
     """A served run only on a devobot-served kernel, and nothing else there, so that kernel never holds the teacher
     key secret that the agent's commands, run as the kernel's user, could reach."""
@@ -427,6 +464,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     start_patches = None
     if args.start_patches is not None:
         start_patches = read_start_patches(Path(args.start_patches), task_ids, args.samples)
+    clues = None if args.clues is None else read_clues(Path(args.clues), task_ids)
     check_submission(Path(args.submission), len(task_ids) * args.samples)
     run_cfg = {'label': label, 'arms': arms, 'task_ids': task_ids, 'samples': args.samples, 'seed': args.seed,
                'concurrency': args.concurrency, 'budget_usd': args.budget_usd, 'sweep_arm': args.arm,
@@ -444,6 +482,8 @@ def cmd_run(args: argparse.Namespace) -> None:
             print(f'warning: {sum(n > 0 for n in stripped.values())} of {len(stripped)} start patches change tests or '
                   'runner configuration, which the harness drops from a final patch, so that part is not graded: '
                   + ', '.join(f'{session} ({n} files)' for session, n in stripped.items() if n))
+    if clues is not None:
+        run_cfg['clues'] = {task_id: hashlib.sha256(text.encode()).hexdigest() for task_id, text in clues.items()}
     if args.verify_only:
         run_cfg['verify_only'] = True
     if args.max_time_minutes is not None:
@@ -465,6 +505,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(f'run config: {run_json}')
     if start_patches is not None:
         (upload / START_PATCHES_FILE).write_bytes(json.dumps(start_patches).encode())
+    if clues is not None:
+        (upload / CLUES_FILE).write_bytes(json.dumps(clues).encode())
     if token is not None:
         (upload / SERVED_TOKEN_FILE).write_bytes(token)
     try:
@@ -894,6 +936,8 @@ def main(argv: list[str] | None = None) -> None:
                                            'workspace, uncommitted')
     r.add_argument('--verify-only', action='store_true',
                    help='with --start-patches: no model call, each start patch goes straight to verification')
+    r.add_argument('--clues', help='JSON file {task_id: text}: each task\'s statement ends with its text, one line of '
+                                   f'at most {CLUE_MAX} characters, for every session of the task')
     r.add_argument('--samples', type=int, default=1, help='sessions per task and arm')
     r.add_argument('--concurrency', type=int, default=4)
     r.add_argument('--max-time-minutes', type=float, help='agent cap per session instead of the submission\'s')

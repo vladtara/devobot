@@ -698,11 +698,13 @@ def write_start_patches(runs: Path, patches: dict[str, str]) -> dict:
 
 def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: float, concurrency: int,
                extra_stub: str = '', tasks: list | None = None, install: dict | None = None,
-               env_extra: dict | None = None, samples: int = 1, start_patches: dict | None = None) -> dict:
+               env_extra: dict | None = None, samples: int = 1, start_patches: dict | None = None,
+               clues: dict | None = None, run_extra: dict | None = None) -> dict:
     """Run the kernel script on synthetic tasks against a local stand-in for the model, with the key in a
     mounted devobot-teacher-key dataset; extra_stub is more of the sitecustomize module. tasks replaces the
     synthetic tasks of task_names; install, the install lines by task id, makes the run one of sweep arm deps;
-    start_patches, the patch text by session, gives each session its start patch."""
+    start_patches, the patch text by session, gives each session its start patch; clues, the text by task id, gives
+    each task its clue; run_extra replaces keys of run.json."""
     owned = tmp / 'input' / 'datasets' / 'own'
     tasks = tasks or [synthetic_task(tmp / 'repos' / name, name) for name in task_names]
     hashes = train_dataset(owned / 'devobot-train', [r for r, _ in tasks], {r['instance_id']: s for r, s in tasks})
@@ -716,9 +718,13 @@ def kernel_run(tmp: Path, handler, arms: list[dict], task_names: tuple, budget: 
     zip_dir(SUBMISSION, runs / 'submission.zip')
     if start_patches is not None:
         hashes['start_patches'] = write_start_patches(runs, start_patches)
+    if clues is not None:
+        (runs / kt.CLUES_FILE).write_bytes(json.dumps(clues).encode())
+        hashes['clues'] = {i: hashlib.sha256(text.encode()).hexdigest() for i, text in clues.items()}
     (runs / 'run.json').write_text(json.dumps({
         'label': 'teacher-dry', 'arms': arms, 'task_ids': [r['instance_id'] for r, _ in tasks],
-        'samples': samples, 'seed': 0, 'concurrency': concurrency, 'budget_usd': budget, **hashes}))
+        'samples': samples, 'seed': 0, 'concurrency': concurrency, 'budget_usd': budget, **hashes,
+        **(run_extra or {})}))
     (owned / 'devobot-teacher-key').mkdir()
     (owned / 'devobot-teacher-key' / 'key.txt').write_text(KEY + '\n')
     stub = tmp / 'stub'
@@ -1847,7 +1853,7 @@ def verify_only_args(lists, folder, tasks=('o__r0-0',), submission=None, kernel=
 @pytest.mark.parametrize('extra', [
     ('--arms', 'arms.json'), ('--budget-usd', '1'), ('--served-base', 'http://203.0.113.7:41234/v1'),
     ('--served-model', 'g31a'), ('--served-token-file', 'token.txt'), ('--key-dataset',),
-    ('--max-time-minutes', '10'),
+    ('--max-time-minutes', '10'), ('--clues', 'clues.json'),
 ], ids=lambda extra: extra[0])
 def test_a_verify_only_run_refuses_every_option_of_a_model_before_any_kaggle_call(train_lists, tmp_path, extra):
     folder = patch_folder(tmp_path / 'patches', {'o__r0-0.patch': answer_patch(42)})
@@ -1926,8 +1932,8 @@ def test_a_run_without_the_option_uploads_no_start_patches(train_lists, monkeypa
     seen, uploaded = [], {}
     monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
     kt.main(run_args(train_lists, ['o__r0-0'], submission=zip_dir(SUBMISSION, tmp_path / 'submission.zip'), budget=0.5))
-    assert 'start_patches.json' not in uploaded
-    assert not {'start_patches', 'verify_only'} & set(json.loads(uploaded['run.json']))
+    assert 'start_patches.json' not in uploaded and 'clues.json' not in uploaded
+    assert not {'start_patches', 'verify_only', 'clues'} & set(json.loads(uploaded['run.json']))
 
 
 def test_summary_counts_start_patch_skips_apart_from_budget_and_install_skips(tmp_path):
@@ -2220,7 +2226,8 @@ def test_the_kernel_refuses_a_start_patch_file_that_run_json_does_not_name(tmp_p
     ({'verify_only': False}, 'must be true'),
     ({'start_patches': None}, 'start_patches must be an object of sha256 by session, not NoneType'),
     ({'start_patches': {'synth__good-1.s0': 7}}, 'start_patches must be an object of sha256 by session'),
-], ids=['other-sessions', 'budget', 'model-arm', 'false', 'null-patches', 'number-for-a-hash'])
+    ({'clues': {'synth__good-1': 'a' * 64}}, 'a verify-only run has no clues'),
+], ids=['other-sessions', 'budget', 'model-arm', 'false', 'null-patches', 'number-for-a-hash', 'clues'])
 def test_the_kernel_refuses_a_verify_only_run_json_that_names_a_model_or_other_sessions(tmp_path, change, needle):
     owned = tmp_path / 'input' / 'datasets' / 'own'
     (owned / 'devobot-teacher-runs').mkdir(parents=True)
@@ -2477,3 +2484,126 @@ def test_summary_counts_setup_skips_and_sessions_without_a_verdict_apart(tmp_pat
     arm = kt.summarize_output(tmp_path, ['verify-only'], token_budget=1000, count_tokens=words)['verify-only']
     assert arm['setup_skipped'] == 1 and arm['no_verdict_sessions'] == 1 and arm['skipped_sessions'] == 1
     assert arm['start_patch_skipped'] == 0 and arm['sessions'] == 3 and arm['verified'] == ['a']
+
+
+# Clues: one more sentence at the end of a task's statement
+
+
+CLUES = {'synth__flat-1': 'The fix is in devset_synth_flat/__init__.py.',
+         'synth__clue-2': 'Change one number in answer().'}
+STATEMENT = 'answer() should return 42'
+
+
+def clue_args(lists, tmp: Path, clues, tasks=('o__r0-0', 'o__r1-1'), **kwargs) -> list[str]:
+    """run_args with --clues: clues is the file's text, else the object it holds, else None for no file."""
+    path = tmp / 'clues.json'
+    if clues is not None:
+        path.write_text(clues if isinstance(clues, str) else json.dumps(clues))
+    return [*run_args(lists, list(tasks), **kwargs), '--clues', str(path)]
+
+
+def test_a_run_with_clues_uploads_them_and_names_their_hashes(train_lists, monkeypatch, tmp_path):
+    seen, uploaded = [], {}
+    monkeypatch.setattr(kt.ke, 'kaggle', uploading_kaggle(seen, uploaded))
+    clues = {'o__r1-1': 'The fix is in pkg/x.py.', 'o__r0-0': 'x' * 600}
+    zipped = zip_dir(SUBMISSION, tmp_path / 'submission.zip')
+    kt.main(clue_args(train_lists, tmp_path, clues, submission=zipped, budget=0.5))
+    assert set(uploaded) == {'run.json', 'submission.zip', 'dataset-metadata.json', 'clues.json'}
+    assert json.loads(uploaded['clues.json']) == clues
+    run = json.loads(uploaded['run.json'])
+    assert run['clues'] == {'o__r0-0': sha256_text('x' * 600), 'o__r1-1': sha256_text('The fix is in pkg/x.py.')}
+    assert run['task_ids'] == ['o__r0-0', 'o__r1-1'] and run['budget_usd'] == 0.5 and 'start_patches' not in run
+    assert json.loads((kt.RUNS_DIR / 'teacher-x' / 'run.json').read_text()) == run
+
+
+@pytest.mark.parametrize('clues, needle', [
+    (None, 'expected a JSON object {task_id: text}'),
+    ('{"o__r0-0": ', 'expected a JSON object {task_id: text}'),
+    ('["o__r0-0", "o__r1-1"]', 'expected a JSON object {task_id: text}'),
+    ({'o__r0-0': 'Look at answer().', 'o__r1-1': 7}, 'expected a JSON object {task_id: text}'),
+    ({'o__r0-0': 'Look at answer().'}, 'no clue for o__r1-1'),
+    ({'o__r0-0': 'a', 'o__r1-1': 'b', 'o__r2-2': 'c'}, 'o__r2-2 is not a task of the run'),
+    ({'o__r0-0': 'a', 'o__r1-1': ' \t'}, 'the clue of o__r1-1 is empty'),
+    ({'o__r0-0': 'a', 'o__r1-1': 'x' * 601}, 'the clue of o__r1-1 has 601 characters, more than 600'),
+    ({'o__r0-0': 'a', 'o__r1-1': 'one\ntwo'}, 'the clue of o__r1-1 has a newline'),
+], ids=['no-file', 'not-json', 'a-list', 'a-number-for-a-text', 'a-task-without-a-clue', 'a-task-outside-the-run',
+        'empty', 'too-long', 'newline'])
+def test_a_run_refuses_unusable_clues_before_any_upload(train_lists, tmp_path, clues, needle):
+    with pytest.raises(SystemExit) as exc:
+        kt.main(clue_args(train_lists, tmp_path, clues))
+    assert needle in str(exc.value) and '--clues' in str(exc.value)
+    assert train_lists['calls'] == [] and not (kt.RUNS_DIR / 'teacher-x').exists()
+
+
+@pytest.fixture(scope='module')
+def clue_run(tmp_path_factory):
+    """One kernel run of two samples of two synthetic tasks, each task with a clue of its own."""
+    return kernel_run(tmp_path_factory.mktemp('clues'), StandIn, [arm_entry('stand')], tuple(CLUES), budget=1.0,
+                      concurrency=1, samples=2, clues=CLUES)
+
+
+def statement_texts(received: dict) -> list[str]:
+    """The message texts of a request the stand-in received that hold the synthetic task's statement."""
+    return [text for m in received['body']['messages'] if STATEMENT in (text := json.dumps(m.get('content')))]
+
+
+def test_every_request_of_a_session_holds_the_statement_ending_with_the_clue_of_its_task(clue_run, dry_run):
+    run = clue_run['run']
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
+    rows, seen = read_jsonl(clue_run['working'] / 'stand' / 'calls.jsonl'), clue_run['seen']
+    # At concurrency 1 the rows are in the order the stand-in received the requests.
+    assert [r['messages'] for r in kt.session_requests(rows)] == [s['body']['messages'] for s in seen]
+    assert {(r['task'], r['sample']) for r in rows} == {(task, sample) for task in CLUES for sample in (0, 1)}
+    for row, received in zip(rows, seen):
+        texts = statement_texts(received)
+        ending = json.dumps(f'{STATEMENT}\n\n{CLUES[row["task"]]}\n')[1:-1]
+        assert texts and all(text.count(STATEMENT) == text.count(ending) for text in texts), (row['task'], texts)
+    # The first request of a session is that of the same task without a clue, with the clue after the statement.
+    plain = json.dumps(dry_run['seen'][0]['body']['messages'])
+    first = next(s for r, s in zip(rows, seen) if r['task'] == 'synth__flat-1')
+    assert STATEMENT in plain and json.dumps(first['body']['messages']) == plain.replace(
+        STATEMENT, json.dumps(f'{STATEMENT}\n\n{CLUES["synth__flat-1"]}')[1:-1])
+
+
+def test_each_session_row_of_a_run_with_clues_holds_the_hash_and_length_of_its_clue(clue_run):
+    rows = read_jsonl(clue_run['working'] / 'stand' / 'sessions.jsonl')
+    assert sorted((r['task'], r['sample']) for r in rows) == sorted((task, sample) for task in CLUES
+                                                                    for sample in (0, 1))
+    for row in rows:
+        clue = CLUES[row['task']]
+        assert row['clue_sha256'] == sha256_text(clue) and row['clue_chars'] == len(clue)
+        assert row['resolved'] is True and row['skipped'] is None and row['calls'] > 0
+
+
+def test_a_run_without_clues_leaves_the_statement_as_the_task_has_it(dry_run):
+    # In the harness's prompt its own next part follows the statement.
+    prompts = [m['content'] for m in dry_run['seen'][0]['body']['messages'] if m.get('role') == 'user']
+    assert len(prompts) == 1 and f'Problem Statement:\n{STATEMENT}\n\n## Task Budget' in prompts[0], prompts
+    assert all('clue_sha256' not in row and 'clue_chars' not in row
+               for row in read_jsonl(dry_run['working'] / 'stand' / 'sessions.jsonl'))
+    assert 'clues' not in json.loads((dry_run['working'] / 'run_meta.json').read_text())['run_cfg']
+
+
+def test_the_kernel_refuses_a_clue_file_that_run_json_does_not_name(tmp_path):
+    result = kernel_run(tmp_path, StandIn, [arm_entry('stand')], ('synth__flat-1',), budget=1.0, concurrency=1,
+                        clues={'synth__flat-1': 'The clue of an earlier run.'},
+                        run_extra={'clues': {'synth__flat-1': sha256_text('The clue of this run.')}})
+    run = result['run']
+    assert run.returncode == 1 and result['seen'] == [] and not (result['working'] / 'stand').exists()
+    [line] = refusals(run)
+    assert 'clues.json does not hold the clue that run.json names for synth__flat-1' in line
+
+
+@pytest.mark.parametrize('clues, needle', [
+    ({'synth__other-1': 'a' * 64}, 'clues must name exactly the tasks of the run'),
+    ({'synth__flat-1': 'a' * 64, 'synth__other-1': 'b' * 64}, 'clues must name exactly the tasks of the run'),
+    (None, 'clues must be an object of sha256 by task id, not NoneType'),
+    ({'synth__flat-1': 7}, 'clues must be an object of sha256 by task id'),
+], ids=['another-task', 'one-task-more', 'null', 'number-for-a-hash'])
+def test_the_kernel_refuses_a_run_json_whose_clues_are_not_those_of_its_tasks(tmp_path, clues, needle):
+    result = kernel_run(tmp_path, StandIn, [arm_entry('stand')], ('synth__flat-1',), budget=1.0, concurrency=1,
+                        clues={'synth__flat-1': 'The clue of this run.'}, run_extra={'clues': clues})
+    run = result['run']
+    assert run.returncode == 1 and result['seen'] == [] and not (result['working'] / 'stand').exists()
+    [line] = refusals(run)
+    assert needle in line
