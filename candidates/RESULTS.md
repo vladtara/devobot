@@ -243,3 +243,18 @@ Readings, by the rule:
 - Cap and calls: P60 and P39 solve 30 each, 26 in common and 4 only each. More time between 3.9 and 6.0 minutes is not a lever. Inside P60, 15 of the 30 solved sessions ran longer than 234 s, and P39 solved 11 of those tasks inside its cap; 14 sessions used 29 or more calls and 3 of them resolved. The longer cap changes how sessions end (21 at the cap against 45, 6 without a patch against 18), not the count.
 - Public config against ours on one list: 30 against a mean of 27.33, a difference of 2.67, under the 5 that is read.
 - Limits: one run per arm; the third T10 lanes and the last minutes of P39 ran with four requests in flight for a few minutes each; the fill arm (3 of 12 on `bench-dev`) is not read.
+
+## Pod session `clu1` of 2026-11-20: clue diagnostic, and the hybrid `v21-cap50` against its base on the 73 pool tasks
+
+Written 2026-11-20 23:55 UTC. Rules written before the pod: `.docs/sdd/2026-11-21-clu1/rule.md`, `.docs/sdd/2026-11-21-clue/rule.md`. Server as in the sessions of 2026-11-19 (27.4 tokens per second per stream with six requests in flight, against 29.9 then). Every arm healthy: no session lost, no model error. Cost 7.58 dollars of a 10-dollar ceiling.
+
+| Arm | Config | Resolved | At the time cap | At the call limit | No patch | `submit_patch` called | Mean seconds |
+|---|---|---|---|---|---|---|---|
+| clu-V21 | `v21-cap50` (zip 33afb421, the entry of 11-21): our prompt, public budget section, 28 calls, 5.0 minutes, thinking 4,096 | 32 of 73 | 25 (6 resolved) | 8 (3 resolved) | 7 | 52 | 237 |
+| clu-V20 | `v20-cap39` (zip b26b3e31), its base: 40 calls, 3.9 minutes, thinking 2,048 | 26 of 73 | 49 (13 resolved) | 0 | 14 | 28 | 209 |
+| clu-V20b | the base again on 25 tasks | 8 of 25 (clu-V20 7, clu-V21 11 on the same 25) | | | | | |
+
+- By the rule: clu-V21 is 6 above clu-V20 (5 or more), so the hybrid is adopted as the base for new builds, and a second draw comes before anything is built on it. 24 tasks in common, 8 only the hybrid, 2 only the base. It is above every one of the fourteen earlier runs on this list (23 to 30) and resolves three tasks no plain run resolved (amaranth-798, keras-19641, keras-20609). Kill line not met: 1 session at the call limit without a patch (5 or more would kill).
+- Not separated: five things differ from the base at once (28 calls, the budget section, the 5.0-minute cap, thinking 4,096, the public limits). 13 of the hybrid's resolved sessions ran longer than 234 s, which is the most the longer cap can have added.
+- Load: 14 sessions of clu-V20 started after lane 1 ended and ran with four requests in flight (4 resolved); without them the base is 22 of 59. The lighter load favours the base.
+- Clue diagnostic (config `v3-cap39`, 11 never-resolved tasks and 6 controls): resolved of the 11: A plain 0, B where 1, C expected behaviour 4, D both 3; controls 6, 6, 5, 6; sessions with no patch 7, 7, 2, 3. By its fixed table: recorded, nothing is built on it.
