@@ -101,6 +101,11 @@ Count tool calls and model calls apart: limits are on tool calls. Run scripts wi
 
 Never edit a config that has runs behind it; make a new one.
 
+Two traps met while building:
+
+- A prompt may hold no curly braces other than `{problem_description}` and `{hints?}`. The harness reads `{name}` as a session variable and raises on an unknown one, which would fail every session. Write shell variables as `$t`, never `${t}`, and list the brace groups of the packed prompt before committing.
+- The packer refuses a long cap for its every-task-at-the-cap line. When that is its only PROBLEM and the cap is the owner's decision, write the zip with `pack.zip_submission(dir, out)` and say so in the notes.
+
 ## 8. Arming a leaderboard entry
 
 Only on the owner's decision. One entry per day; check first that no other starter is armed.
