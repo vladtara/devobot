@@ -28,3 +28,9 @@ References on the board: our prompt with 40 calls 9, 6, 8, 8; the public config 
 | Within 2 of `v21-cap50`'s score | Neither change is a lever on the scorer on one draw | The base stays 0.2; the cap goes back to the largest value safe by arithmetic |
 | 3 or more below | Inside two draws; not read as harm on one entry | Recorded; temperature goes back to 0.2 |
 | An error, or no score after a run over 12 hours | The cap is too long for the hidden tasks at this temperature | No entry above 5.4 minutes again without a measured run time |
+
+## Added 2026-11-21 21:26 UTC, before sending: the Kaggle run of this zip, and the owner's decision after it
+
+Run `v22-cap80-t10-plain40` (40 fresh dev tasks, one stream), against the same config at 0.2 on the same tasks: resolved 9 against 12; sessions without any source edit 10 against 3; mean session 213 s against 221 s; projected run of 120 tasks 8.06 hours against 8.27. By `.docs/sdd/2026-11-22-v22t10/rule.md` the no-edit line failed (7 above the control, line 5) and the starter was stopped at 13:39 UTC.
+
+The owner was shown these figures and chose this zip for the slot ("v22-cap80 at temperature 1.0", 21:25 UTC). It is armed again on that word. The reading table above is unchanged. Stated now: if the score is at or under `v21-cap50`'s, the Kaggle run already gives the likely cause (sessions that never edit), and temperature goes back to 0.2.
