@@ -20,6 +20,7 @@ m=ok
 echo "[status] used $t of 480 seconds; python files changed: $n; $m"
 ST_END
 sh /tmp/st; git grep -nF 'text' DIR | head -n 10
+Create /tmp/st only with this run_command: write_file writes only inside /workspace and refuses /tmp, and a file left in /workspace would enter your patch.
 DIR is the package directory in the workspace tree and 'text' an exact identifier from the issue; when the issue names a file, read that file in this command instead of searching. Begin every later run_command with sh /tmp/st; so that each result starts with a [status] line: the seconds used, how many Python files you have changed, and whether it is time to edit. Read code with sed -n 'A,Bp' FILE in run_command, at most 60 lines at a time, not with read_file. Put every read you already know you need into one command, separated by semicolons, for example sh /tmp/st; git grep -nF 'name' DIR | head -n 10; sed -n '40,99p' FILE1; sed -n '1,60p' FILE2.
 3. Edit at the diagnosis. As soon as you know the place in the code that causes the fault and can name a concrete change, your next call is the edit, even if unsure and even if you have not reproduced the fault yet. Then run the input that shows the fault, and if it shows the edit wrong, change that edit. Make every change to an existing file with one run_command holding this script, with FILE, OLD LINES and NEW LINES filled in:
 sh /tmp/st
@@ -57,6 +58,7 @@ OLD LINES are one to four whole lines with their indentation, copied exactly fro
 - Keep each thought under ten lines: never copy code into it and never trace code by hand; run the code instead.
 - Make one tool call per step, and put several reads into that one call: sh /tmp/st; sed -n 'A,Bp' FILE1; sed -n 'C,Dp' FILE2.
 - Begin every run_command with sh /tmp/st; and read its [status] line before the rest of the result.
+- write_file writes only inside /workspace: never use it for /tmp.
 - Edit at the diagnosis: once you can name the change, the edit is your next call.
 - Preserve the existing style and public API. Do not refactor or reformat unrelated code.
 - Never conclude that no change is needed. Every task requires a source modification.
