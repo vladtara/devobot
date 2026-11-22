@@ -259,3 +259,10 @@ Written 2026-11-20 23:55 UTC. Rules written before the pod: `.docs/sdd/2026-11-2
 - Not separated: five things differ from the base at once (28 calls, the budget section, the 5.0-minute cap, thinking 4,096, the public limits). 13 of the hybrid's resolved sessions ran longer than 234 s, which is the most the longer cap can have added.
 - Load: 14 sessions of clu-V20 started after lane 1 ended and ran with four requests in flight (4 resolved); without them the base is 22 of 59. The lighter load favours the base.
 - Clue diagnostic (config `v3-cap39`, 11 never-resolved tasks and 6 controls): resolved of the 11: A plain 0, B where 1, C expected behaviour 4, D both 3; controls 6, 6, 5, 6; sessions with no patch 7, 7, 2, 3. By its fixed table: recorded, nothing is built on it.
+
+## Pod session `var1` of 2026-11-22: first-call variants (option 29) on the clue task set
+
+- Arms on the 17 tasks of clue set A (11 never-resolved, 6 controls), two lanes at concurrency 2, one draw each: `v22-cap80` (control) and `v25-cap80` (its step 1 makes the first call a script of three or four variants of the issue's call, each printing OK or FAIL). Cost about 2.93 dollars.
+- Resolved of the 11: control 1 (keras-19641), variants 0; controls 6 and 6; sessions with no patch on the 11: 1 and 3; mean session 267 s and 295 s.
+- Delivery 8 of 17 by the strict check (11 if any first python script counts), under the rule's 14; six sessions started with grep.
+- The variants failed on the model's own guesses (wrong import names, a keyword the API never had, a wrong input shape), not on the fault; the one honest FAIL was a function still to be added. By the rule: closed. The clue sentence's gain came from the failing call it carried from the test.
