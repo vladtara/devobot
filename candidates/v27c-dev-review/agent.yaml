@@ -1,0 +1,17 @@
+name: coder
+model: gemma-4-31b-it-qat-w4a16-ct
+instruction: !include prompts/system.md
+# No graph tools: get_code_subgraph takes an array argument, which can hang the
+# vLLM tool parser for the rest of a run, and public comparisons show no gain
+# from the other two.
+tools:
+  - run_command
+  - read_file
+  - write_file
+  - get_status
+  - submit_patch
+  # The reviewer is a child agent called once before submit_patch; the coder stays
+  # the root, so it keeps its context, compaction and the harness nudges.
+  - agent_tool:
+      config_path: review.yaml
+generate_content_config: !include configs/sampling.yaml

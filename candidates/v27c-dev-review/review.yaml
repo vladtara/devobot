@@ -1,0 +1,8 @@
+name: review
+model: gemma-4-31b-it-qat-w4a16-ct
+description: Reviewer. Checks the coder's change against the issue and the module's tests, and names any input it mishandles. Call once before submit_patch; the request names the changed file and function, the input that showed the fault, and the command that shows it fixed.
+instruction: !include prompts/review.md
+tools:
+  - run_command
+include_contents: none
+generate_content_config: !include configs/sampling.yaml
