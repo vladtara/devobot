@@ -1,0 +1,10 @@
+name: dev
+model: gemma-4-31b-it-qat-w4a16-ct
+description: Developer. Changes the source to fix the fault the QA report names.
+instruction: !include prompts/dev.md
+tools:
+  - run_command
+  - write_file
+include_contents: none
+output_key: dev_report
+generate_content_config: !include configs/sampling.yaml
