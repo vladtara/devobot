@@ -1,0 +1,9 @@
+name: search
+model: gemma-4-e4b-it-qat-w4a16-ct
+description: Read-only search for the source the issue names.
+instruction: !include prompts/search.md
+tools:
+  - run_command
+include_contents: none
+output_key: search_report
+generate_content_config: !include configs/sampling.yaml
