@@ -1,0 +1,6 @@
+agent_class: SequentialAgent
+name: fix_flow
+description: A QA engineer locates the fault and writes a check once; then a developer fixes it and a reviewer checks the fix, in up to two rounds. It edits the repository. Call it once with request "go".
+sub_agents:
+  - config_path: qa.yaml
+  - config_path: fix_loop.yaml

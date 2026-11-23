@@ -1,0 +1,7 @@
+agent_class: LoopAgent
+name: fix_loop
+description: A developer fixes the fault the QA report names and a reviewer checks the fix; two rounds.
+max_iterations: 2
+sub_agents:
+  - config_path: dev.yaml
+  - config_path: review.yaml

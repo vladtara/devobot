@@ -1,0 +1,12 @@
+name: lead
+model: gemma-4-31b-it-qat-w4a16-ct
+instruction: !include prompts/lead.md
+# The loop runs inside an agent_tool child: a workflow agent at the root would be
+# restarted from its first child by a harness nudge, and root compaction has no model
+# for a workflow root.
+tools:
+  - get_status
+  - submit_patch
+  - agent_tool:
+      config_path: fix_flow.yaml
+generate_content_config: !include configs/sampling.yaml
