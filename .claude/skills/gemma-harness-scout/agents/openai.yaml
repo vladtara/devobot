@@ -1,4 +1,0 @@
-interface:
-  display_name: "Gemma Harness Scout"
-  short_description: "Scout evidence and design experiments for Gemma coding agents"
-  default_prompt: "Use $gemma-harness-scout to find a fresh hypothesis for our Gemma coding agent across mainstream and specialist sources, and propose a test that could disprove it."

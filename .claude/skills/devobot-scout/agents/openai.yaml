@@ -1,0 +1,4 @@
+interface:
+  display_name: "devobot Scout"
+  short_description: "Scout papers and public sources and design experiments for Gemma coding agents"
+  default_prompt: "Use $devobot-scout to find a fresh hypothesis for our Gemma coding agent across papers and mainstream and specialist sources, and propose a test that could disprove it."

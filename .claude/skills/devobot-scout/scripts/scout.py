@@ -24,7 +24,7 @@ SOURCES = ("github", "hn", "stackoverflow", *FORUMS)
 
 def get_json(endpoint, **params):
     url = endpoint + "?" + urlencode(params)
-    request = Request(url, headers={"Accept": "application/json", "User-Agent": "gemma-harness-scout/1"})
+    request = Request(url, headers={"Accept": "application/json", "User-Agent": "devobot-scout/1"})
     with urlopen(request, timeout=12) as response:
         return json.load(response)
 

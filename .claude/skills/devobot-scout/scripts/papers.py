@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-UA = {'User-Agent': 'paper-scout/0.1 (research script)'}
+UA = {'User-Agent': 'devobot-scout/0.1 (research script)'}
 ATOM = {'a': 'http://www.w3.org/2005/Atom', 'arxiv': 'http://arxiv.org/schemas/atom'}
 
 
