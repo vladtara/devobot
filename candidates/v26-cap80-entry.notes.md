@@ -1,5 +1,7 @@
 # `v26-cap80` on the 11-24 slot (owner's word)
 
+**Superseded 2026-11-23 08:44 UTC on the owner's word: the slot goes to `v26-cap80-t02` (this zip at temperature 0.2), read by `candidates/v26-cap80-t02-entry.notes.md`. This zip was not sent.**
+
 Written 2026-11-22 21:57 UTC, before arming and before the scores of ref 58700086 (`v22-cap80-t10`) and of the 11-23 entry are known.
 
 ## What is entered
