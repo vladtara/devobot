@@ -270,3 +270,17 @@ Written 2026-11-20 23:55 UTC. Rules written before the pod: `.docs/sdd/2026-11-2
 - Resolved of the 11: control 1 (keras-19641), variants 0; controls 6 and 6; sessions with no patch on the 11: 1 and 3; mean session 267 s and 295 s.
 - Delivery 8 of 17 by the strict check (11 if any first python script counts), under the rule's 14; six sessions started with grep.
 - The variants failed on the model's own guesses (wrong import names, a keyword the API never had, a wrong input shape), not on the fault; the one honest FAIL was a function still to be added. By the rule: closed. The clue sentence's gain came from the failing call it carried from the test.
+
+## Pod session `b30` of 2026-11-26: the runbook (`v30`) and 100-line reads (`v29`) against `v21-cap50` on the 73 pool tasks
+
+Rule written before the pod: `.docs/sdd/2026-11-26-bench-b30/rule.md`. Three lanes at concurrency 2, 28 calls, 5.0 minutes, one draw each. Every arm healthy: no session lost, no model error. Cost 8.02 dollars of a 12-dollar ceiling.
+
+| Arm | Config | Resolved | 2+ source files | Empty patch | Mean seconds |
+|---|---|---|---|---|---|
+| b30-v30rb | `v30-v21-rb` (zip e5b32336): `v29-v21-r100` plus the "Fix patterns" section | 34 of 73 | 21 | 9 | 249 |
+| b30-v29 | `v29-v21-r100` (zip fdbd601c): `v21-cap50` with reads up to 100 lines | 27 of 73 | 16 | 13 | 246 |
+| b30-v21 | `v21-cap50` (zip 33afb421), unchanged | 30 of 73 | 20 | 10 | 242 |
+
+- By the rule: the runbook is 7 above its parent (8 tasks only it, 1 only the parent, p 0.039): strong support, the 11-28 Kaggle run of v30 decides. The 100-line reads are 3 below the base, within 4: the v29 run goes as armed.
+- Against the unchanged base the runbook is +4 (7 against 3, p 0.34), not separated; the base had 32 on the same tasks on 11-20 (`clu-V21`). Part of the +7 comes from a low v29 draw.
+- The runbook lost none of the 22 tasks both other arms solve. Grep after the first edit (heuristic): 40 of 66 sessions with an edit, against 33 and 31.
