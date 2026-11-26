@@ -284,3 +284,16 @@ Rule written before the pod: `.docs/sdd/2026-11-26-bench-b30/rule.md`. Three lan
 - By the rule: the runbook is 7 above its parent (8 tasks only it, 1 only the parent, p 0.039): strong support, the 11-28 Kaggle run of v30 decides. The 100-line reads are 3 below the base, within 4: the v29 run goes as armed.
 - Against the unchanged base the runbook is +4 (7 against 3, p 0.34), not separated; the base had 32 on the same tasks on 11-20 (`clu-V21`). Part of the +7 comes from a low v29 draw.
 - The runbook lost none of the 22 tasks both other arms solve. Grep after the first edit (heuristic): 40 of 66 sessions with an edit, against 33 and 31.
+
+## Bench check `v32v` of 2026-11-26: `v32-v21-rb` before its board entry
+
+Written 2026-11-26 18:48 UTC. Rule written before the pod: `.docs/sdd/2026-11-26-v32val/rule.md`. The 73 tasks of bench b30 in three thirds, six requests in flight at 28.3 tokens per second per stream. Healthy: 73 of 73 sessions, no model error. Cost 2.70 dollars of a 6-dollar ceiling.
+
+| Arm | Resolved of 73 | No patch | Mean seconds | At the 5.0-minute cap | At 28 calls |
+|---|---|---|---|---|---|
+| `v32-v21-rb` (zip 640559d5) | 30 | 13 | 250 | 26 | 9 |
+| b30 `v30-v21-rb`, for reference | 34 | 9 | 249 | 22 | |
+| b30 `v21-cap50`, for reference | 30 | 10 | 242 | 22 | |
+
+- By the rule: 30 or more with clean health, so the entry goes as armed. Edit scripts: 136 results, 14 (10 percent) with a count other than 1, under the line of a quarter.
+- Against `v30-v21-rb`: 27 tasks in common, 3 only v32, 7 only `v30-v21-rb`; 4 below, under the 5 that is read. Against `v21-cap50`: 5 only each. The three prompt additions of v32 show no gain on the bench.
