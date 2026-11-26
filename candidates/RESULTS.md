@@ -297,3 +297,17 @@ Written 2026-11-26 18:48 UTC. Rule written before the pod: `.docs/sdd/2026-11-26
 
 - By the rule: 30 or more with clean health, so the entry goes as armed. Edit scripts: 136 results, 14 (10 percent) with a count other than 1, under the line of a quarter.
 - Against `v30-v21-rb`: 27 tasks in common, 3 only v32, 7 only `v30-v21-rb`; 4 below, under the 5 that is read. Against `v21-cap50`: 5 only each. The three prompt additions of v32 show no gain on the bench.
+
+## Bench check `v36v` of 2026-11-26: `v36-c32-cap60-rb`
+
+Written 2026-11-26 20:39 UTC. Rule written before the pod: `.docs/sdd/2026-11-26-v36val/rule.md` (lane timing amended before the lanes started). The 73 tasks of b30 and v32v in three thirds, six requests in flight at 27.1 tokens per second per stream. Healthy: 73 of 73 sessions, no model error. Cost 3.83 dollars of a 5-dollar ceiling.
+
+| Arm | Resolved of 73 | No patch | Mean seconds | p90 | At the cap | At the call limit |
+|---|---|---|---|---|---|---|
+| `v36-c32-cap60-rb` (zip 536be2a4; 32 calls, 6.0 minutes) | 31 (10, 11, 10) | 12 | 302 | 370 | 24 | 4 at 32 |
+| `v32-v21-rb` (v32v, today) | 30 | 13 | 250 | | 26 | 9 at 28 |
+| `v30-v21-rb` (b30, today) | 34 | 9 | 249 | | 22 | |
+
+- By the rule: 30 to 34, not separated; `v32-v21-rb` stays armed. Status line at the head of 1,471 of 1,504 run_command calls (98 percent); edit scripts 169, 8 percent with a count other than 1.
+- Against v32: 27 tasks in common, 4 only v36, 3 only v32. Against `v30-v21-rb`: 4 only v36, 7 only `v30-v21-rb`.
+- Time: sessions are 52 s longer on average than v32's. Projection of 120 tasks by the timing rule from unresolved sessions: 11.87 hours at bench speed, 9.78 hours scaled to the scorer's 33.6 tokens per second.
