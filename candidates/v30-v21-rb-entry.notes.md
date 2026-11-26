@@ -31,3 +31,7 @@ References: `v21-cap50` 9 of 58 (same base, no runbook); family H 9, 8, 8 and `v
 | 10 or 11 | Above `v21-cap50`, inside one draw | Final 1 by the finals rule; not proven better |
 | 9 | Level with `v21-cap50` | Final 1 by the finals rule's tie line (this config has a 40-task Kaggle count; `v21-cap50` has none) |
 | 8 or fewer | No gain shown on the board | Recorded; final 1 stays `v21-cap50` unless another entry passes it |
+
+## Amendment, 2026-11-26 17:13 UTC: when it is sent
+
+On the owner's word of 17:01 UTC ("11-27 07:00 must be v30-v21-rb"), the controller session armed this zip to go as soon as 58913794 (`v24-cap80-c32`) is scored, ahead of `e4b-v26` and without the Kaggle plain40 check: `results/submissions/start-1127-v30rb.sh`, pid 1609173, `--after 58913794 --on-error submit`. The section "When it is sent" above no longer applies. The reading table is unchanged; the tie line of the finals rule no longer holds the 40-task Kaggle count, but the later-entry tie line still picks this entry over `v21-cap50` at 9.
