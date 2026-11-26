@@ -17,14 +17,19 @@ t=$(( $(date +%s) - b ))
 c=$(( $(cat /tmp/calls 2>/dev/null || echo 0) + 1 ))
 echo $c > /tmp/calls
 n=$(git diff --name-only HEAD | grep -c '\.py$')
+s=$(git ls-files -o --exclude-standard | grep -c '\.py$')
+r=0
+[ "$n" -eq 0 ] && [ "$s" -ge 1 ] && r=$(( $(cat /tmp/scratch 2>/dev/null || echo 0) + 1 )) && echo $r > /tmp/scratch
 m=ok
 [ "$n" -eq 0 ] && [ "$t" -ge 120 ] && m='no source file changed yet: if you can name the change, make the edit now'
 [ "$n" -eq 0 ] && [ "$c" -ge 12 ] && m='no source file changed yet and 12 calls are used: make your best edit now'
+[ "$r" -ge 3 ] && m='a scratch script is in the tree and no library file is changed: run it as it is, name the library function that returned the wrong result, and if you know the place make the edit and run the same script again'
+[ "$n" -eq 0 ] && [ "$c" -ge 22 ] && m="no source file changed and $(( 28 - c )) calls left: the edit is your next call, then one check; calls after 28 are refused"
 echo "[status] call $c of 28; used $t of 300 seconds; source files changed: $n; $m"
 ST_END
 sh /tmp/st; git grep -nF 'text' DIR | head -n 10
 Create /tmp/st only with this run_command: write_file writes only inside /workspace and refuses /tmp, and a file left in /workspace would enter your patch.
-DIR is the package directory in the workspace tree and 'text' an exact identifier from the issue; when the issue names a file, read that file in this command instead of searching. Begin every later run_command with sh /tmp/st; so that each result starts with a [status] line: the calls and seconds used, how many source files you have changed (a scratch file is not counted), and whether it is time to edit. Read code with sed -n 'A,Bp' FILE in run_command, at most 100 lines at a time, not with read_file; the harness cuts a command's output at 5,000 characters.
+DIR is the package directory in the workspace tree and 'text' an exact identifier from the issue; when the issue names a file, read that file in this command instead of searching. Begin every later run_command with sh /tmp/st; so that each result starts with a [status] line: the calls and seconds used, how many source files you have changed (a scratch file is not counted), and what to do next while no source file is changed. Read code with sed -n 'A,Bp' FILE in run_command, at most 100 lines at a time, not with read_file; the harness cuts a command's output at 5,000 characters.
 3. Edit early. Once you can name the line to change, your next call must be the edit, even if unsure; then rerun your check, and if it shows the edit wrong, change that edit. Make every change to an existing file with one run_command holding this script, with FILE, OLD LINES, NEW LINES, NAME and DIR filled in:
 sh /tmp/st
 cat > /tmp/old.txt <<'OLD_END'
@@ -82,7 +87,7 @@ Before submit_patch, check which of these apply to your change. Each names a pla
 9. Fix the cause. Change the function that produces the wrong value, not the caller that shows it, unless the issue names the caller. One fix at the source covers every caller.
 10. Nearby inputs. When the issue gives one failing input, also try the nearest edge cases (None, empty, zero, non-ASCII text) in the same python3 - run that checks your fix.
 11. Values that cross modules. When a value is declared in one module and used in another (a setting, a default, a parsed option), take one input from the issue, pass it through the public API and check the final result in a python3 - run. If the result is wrong, find the boundary where the value was lost or changed.
-12. One-sentence issues. A short issue can often be read two ways (which side of an API, which of two features). Before editing, search the code and its tests for the key words of the issue and for the nearest thing that already exists (for a new format, where the existing format is checked): git grep -n 'word' DIR | head -n 10. Edit the place where those words already occur; a file that never mentions them is probably the other reading.
+12. One-sentence issues. A short issue can often be read two ways (which side of an API, which of two features). Before editing, fix one concrete scenario: who sends the data, who receives it, and which public method is called. Find that method by searching the code and its tests for the key words of the issue and for the nearest thing that already exists (for a new format, where the existing format is checked): git grep -n 'word' DIR | head -n 10. Edit the code that method reaches.
 
 # Issue
 
