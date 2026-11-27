@@ -325,3 +325,15 @@ Written 2026-11-27 00:12 UTC. Rule written before the pod: `.docs/sdd/2026-11-26
 - By the rule: 27 to 35, not separated from v36; the extra minute is not shown to pay; v37 is not used.
 - 25 tasks in common, 6 only each: the minute changes which tasks are solved, not how many. 9 resolved sessions ran past 360 s, about as many as the 6 tasks v37 lost.
 - Time: projection of 120 tasks 12.73 hours at bench speed, 10.82 hours scaled to the scorer's 33.6 tokens per second; the most of any config checked, with little margin under 12.
+
+## Bench check `v42v` of 2026-11-27: `v42-c32-cap70-rb-lean`
+
+Written 2026-11-27 12:57 UTC. Rule written before the pod: `.docs/sdd/2026-11-27-v42val/rule.md` (lane timing amended before the lanes started). The same 73 tasks in thirds, six in flight at 27.5 tokens per second per stream. Healthy: 73 of 73 sessions, no model error. Cost 5.02 dollars of a 6-dollar ceiling (the pod landed in a slower data center; setup took 49 minutes).
+
+| Arm | Resolved of 73 | No patch | Mean seconds | p90 | At the 7-minute cap | At 32 calls | Projection, scaled to 33.6 tok/s |
+|---|---|---|---|---|---|---|---|
+| `v42-c32-cap70-rb-lean` (zip b68e86e9) | 32 (11, 10, 11) | 8 | 307 | 430 | 17 | 14 | 10.18 h |
+| `v37-c32-cap70-rb` (v37v), for reference | 31 | 9 | 319 | 424 | 15 | 11 | 10.82 h |
+
+- By the rule: healthy, 27 to 35, and the projection 0.64 hours under v37's: put to the owner as the same count with less time risk, to replace v37 on the 11-28 slot.
+- 27 tasks in common, 5 only v42, 4 only v37. The first command wrote `/tmp/st` in 32 of 73 sessions; edit scripts 180, 12 percent with a count other than 1.
