@@ -1,0 +1,10 @@
+# The rewrite helper: a second engineer with a fresh context, called as a tool by the
+# coder. It runs in a child runner of the agent_tool, one stream at a time, so it costs
+# no speed; its tool calls count against the one budget of the session.
+name: rewrite
+model: gemma-4-31b-it-qat-w4a16-ct
+description: "A second engineer with a fresh context who rewrites one function. Call it once, with a request of five lines: FILE, FUNCTION, SCENARIO (one shell command that shows the fault), EXPECTED (what it should print) and NOW (what it prints)."
+instruction: !include prompts/rewrite.md
+tools:
+  - run_command
+generate_content_config: !include configs/sampling.yaml
