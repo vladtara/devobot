@@ -311,3 +311,16 @@ Written 2026-11-26 20:39 UTC. Rule written before the pod: `.docs/sdd/2026-11-26
 - By the rule: 30 to 34, not separated; `v32-v21-rb` stays armed. Status line at the head of 1,471 of 1,504 run_command calls (98 percent); edit scripts 169, 8 percent with a count other than 1.
 - Against v32: 27 tasks in common, 4 only v36, 3 only v32. Against `v30-v21-rb`: 4 only v36, 7 only `v30-v21-rb`.
 - Time: sessions are 52 s longer on average than v32's. Projection of 120 tasks by the timing rule from unresolved sessions: 11.87 hours at bench speed, 9.78 hours scaled to the scorer's 33.6 tokens per second.
+
+## Bench check `v37v` of 2026-11-26/27: `v37-c32-cap70-rb`
+
+Written 2026-11-27 00:12 UTC. Rule written before the pod: `.docs/sdd/2026-11-26-v37val/rule.md` (lane timing amended before the lanes started). The same 73 tasks in thirds, six in flight at 28.1 tokens per second per stream. Healthy: 73 of 73 sessions, no model error. Cost 3.79 dollars of a 6-dollar ceiling.
+
+| Arm | Resolved of 73 | No patch | Mean seconds | p90 | At the cap | At 32 calls |
+|---|---|---|---|---|---|---|
+| `v37-c32-cap70-rb` (zip f15bac2c; 7.0 minutes) | 31 (12, 10, 9) | 9 | 319 | 424 | 15 | 11 |
+| `v36-c32-cap60-rb` (6.0 minutes), for reference | 31 | 12 | 302 | 370 | 24 | 4 |
+
+- By the rule: 27 to 35, not separated from v36; the extra minute is not shown to pay; v37 is not used.
+- 25 tasks in common, 6 only each: the minute changes which tasks are solved, not how many. 9 resolved sessions ran past 360 s, about as many as the 6 tasks v37 lost.
+- Time: projection of 120 tasks 12.73 hours at bench speed, 10.82 hours scaled to the scorer's 33.6 tokens per second; the most of any config checked, with little margin under 12.
