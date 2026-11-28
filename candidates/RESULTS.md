@@ -338,3 +338,9 @@ Written 2026-11-27 12:57 UTC. Rule written before the pod: `.docs/sdd/2026-11-27
 
 - By the rule: healthy, 27 to 35, and the projection 0.64 hours under v37's: put to the owner as the same count with less time risk, to replace v37 on the 11-28 slot.
 - 27 tasks in common, 5 only v42, 4 only v37. The first command wrote `/tmp/st` in 32 of 73 sessions; edit scripts 180, 12 percent with a count other than 1.
+
+## Kaggle run `e4b-v26-rb-plain20` of 2026-11-28
+
+Rule `.docs/sdd/2026-11-28-e4b-rb/rule.md`, written before the push. Kernel devobot-eval, the 20 E4B tasks of `results/bench/e4b-plain20.txt`, concurrency 1; 1.49 quota-hours.
+
+- `e4b-v26-rb` (zip 04dadb90, `e4b-v26` plus the "Fix patterns" section): 1 of 20 against 3 for `e4b-v26` on the same tasks (2 only `e4b-v26`, 0 only rb). Healthy; 0 sessions with 5 or more cut thoughts; 18 of 20 end with a changed source file; mean session 108 s and 10.9 calls (78.5 s and 12.3); projection 4.33 h. Every line passes; the difference of 2 on 20 tasks is not separated.
