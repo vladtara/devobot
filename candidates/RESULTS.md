@@ -345,3 +345,10 @@ Written 2026-11-27 12:57 UTC. Rule written before the pod: `.docs/sdd/2026-11-27
 Rule `.docs/sdd/2026-11-28-e4b-rb/rule.md`, written before the push. Kernel devobot-eval, the 20 E4B tasks of `results/bench/e4b-plain20.txt`, concurrency 1; 1.49 quota-hours.
 
 - `e4b-v26-rb` (zip 04dadb90, `e4b-v26` plus the "Fix patterns" section): 1 of 20 against 3 for `e4b-v26` on the same tasks (2 only `e4b-v26`, 0 only rb). Healthy; 0 sessions with 5 or more cut thoughts; 18 of 20 end with a changed source file; mean session 108 s and 10.9 calls (78.5 s and 12.3); projection 4.33 h. Every line passes; the difference of 2 on 20 tasks is not separated.
+
+## Kaggle run `e4b-v43-plain20` of 2026-11-30
+
+Rule `.docs/sdd/2026-11-30-e4b-v43/rule.md` (Result).
+
+- `e4b-v43` (zip eb679680, `v43-v30-c32-cap70` with the E4B model and top_k 64): 1 of 20 (pynetbox-128) against 3 for `e4b-v26` and 1 for `e4b-v26-rb` on the same tasks. Healthy; 0 sessions with 5 or more cut thoughts; 17 of 20 end with a changed source file; mean session 110.5 s and 15.2 calls; projection 4.89 h. Every line passes by its letter.
+- 13 of the 17 patches delete most of the file they touch (removed lines 100 or more and over three times the added), against 1 for `e4b-v26` and 5 for `e4b-v26-rb`; write_file 51 calls in 15 sessions against 6 in 2 and 13 in 5. The same count on the 31B is 0 in five plain40 runs. more-itertools-903 is lost to a wiped `recipes.py`.
