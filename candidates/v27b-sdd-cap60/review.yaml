@@ -1,0 +1,9 @@
+name: review
+model: gemma-4-31b-it-qat-w4a16-ct
+description: Reviewer. Checks the developer's change against the issue, the check and the tests.
+instruction: !include prompts/review.md
+tools:
+  - run_command
+include_contents: none
+output_key: review_report
+generate_content_config: !include configs/sampling.yaml

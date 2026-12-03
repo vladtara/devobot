@@ -1,0 +1,32 @@
+{
+  "written": "2026-11-12, before any run of this candidate",
+  "source": "candidates/v9-k24-cap7.notes.md, \"Amended 2026-11-12\"",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/<v9 arm label> --base results/kaggle/<run 1 label> --tasks data/dev_fail18.txt --rules candidates/v9-k24-cap7.rules.json",
+  "reading": "The 18 dev tasks the 40-call v3 run did not resolve, against the same 18 tasks in run 1 (the base config, first entry of the same kernel session, so seconds are not scaled). The change is in when rules 1, 2a, 2b and 3 pass. If rule 1 fails the model ignores the sentence and the candidate is dropped. If rule 1 passes and rule 3 fails by one task it stays a draft.",
+  "rules": [
+    {
+      "name": "1 at least 4 more of the 18 sessions than in the base arm look at a test file before the first source edit",
+      "counter": "test_look_sessions",
+      "on": "diff",
+      "min": 4
+    },
+    {
+      "name": "2a calls before the first source edit are at most 2 higher",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": 2
+    },
+    {
+      "name": "2b sessions without a source edit are at most 1 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 1
+    },
+    {
+      "name": "3 resolves at least 2 more of the 18 than the base arm",
+      "counter": "resolved",
+      "on": "diff",
+      "min": 2
+    }
+  ]
+}

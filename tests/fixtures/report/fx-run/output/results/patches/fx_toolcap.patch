@@ -1,0 +1,9 @@
+diff --git a/pkg/other.py b/pkg/other.py
+index 3f1c2aa..8b0d9e1 100644
+--- a/pkg/other.py
++++ b/pkg/other.py
+@@ -5,3 +5,4 @@ def options(text):
+     raw = text or ""
++    raw = raw.replace(" ", "")
+     return raw.split(",")
+ 

@@ -1,0 +1,8 @@
+agent_class: LoopAgent
+name: fix_loop
+description: A QA engineer locates the fault and writes a check, a developer fixes it, a reviewer checks the fix; two rounds. It edits the repository. Call it once with request "go".
+max_iterations: 2
+sub_agents:
+  - config_path: qa.yaml
+  - config_path: dev.yaml
+  - config_path: review.yaml

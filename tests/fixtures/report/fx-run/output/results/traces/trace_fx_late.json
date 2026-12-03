@@ -1,0 +1,184 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "agent": {
+    "name": "adk-eval-core",
+    "version": "1.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "You are a careful software engineer.",
+      "extra": {
+        "event_type": "system_instruction",
+        "elapsed_s": 10.0,
+        "timestamp": 1800002476.1,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "You are evaluating a software engineering task.",
+      "extra": {
+        "event_type": "task_prompt",
+        "elapsed_s": 10.0,
+        "timestamp": 1800002476.1,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2",
+          "function_name": "edit_file",
+          "arguments": {
+            "filepath": "pkg/fmt.py",
+            "old_string": "total += 4",
+            "new_string": "total += 8"
+          },
+          "extra": {
+            "elapsed_s": 110.0,
+            "timestamp": 1800002576.1,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3056,
+              "completion_tokens": 1030,
+              "total_tokens": 4086
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"pkg/fmt.py\", \"occurrences\": 1, \"strategy\": \"exact\", \"diff\": \"@@ edited @@\", \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "edit_file",
+          "elapsed_s": 111.0,
+          "timestamp": 1800002577.1,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3056,
+        "completion_tokens": 1030,
+        "total_tokens": 4086
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 110.0,
+        "timestamp": 1800002576.1,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 4,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "python -m pytest tests/test_fmt.py -q -k tab"
+          },
+          "extra": {
+            "elapsed_s": 210.0,
+            "timestamp": 1800002676.1,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3456,
+              "completion_tokens": 120,
+              "total_tokens": 3576
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"3 passed in 0.40s\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 250.0,
+          "timestamp": 1800002716.1,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3456,
+        "completion_tokens": 120,
+        "total_tokens": 3576
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 210.0,
+        "timestamp": 1800002676.1,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 5,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6",
+          "function_name": "submit_patch",
+          "arguments": {},
+          "extra": {
+            "elapsed_s": 359.0,
+            "timestamp": 1800002825.1,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3856,
+              "completion_tokens": 120,
+              "total_tokens": 3976
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"patch_size\": 230, \"files_changed\": 1}",
+        "extra": {
+          "tool_name": "submit_patch",
+          "elapsed_s": 360.0,
+          "timestamp": 1800002826.1,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3856,
+        "completion_tokens": 120,
+        "total_tokens": 3976
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 359.0,
+        "timestamp": 1800002825.1,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 6,
+      "source": "agent",
+      "message": "Fixed the tab width.",
+      "metrics": {
+        "prompt_tokens": 4256,
+        "completion_tokens": 120,
+        "total_tokens": 4376
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "final",
+        "elapsed_s": 370.0,
+        "timestamp": 1800002836.1,
+        "author": "coder"
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 14624,
+    "total_completion_tokens": 1390,
+    "total_cached_tokens": 0,
+    "total_tokens": 16014,
+    "total_steps": 6
+  }
+}

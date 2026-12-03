@@ -1,0 +1,169 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "agent": {
+    "name": "adk-eval-core",
+    "version": "1.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "You are a careful software engineer.",
+      "extra": {
+        "event_type": "system_instruction",
+        "elapsed_s": 10.0,
+        "timestamp": 1800002329.6,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "You are evaluating a software engineering task.",
+      "extra": {
+        "event_type": "task_prompt",
+        "elapsed_s": 10.0,
+        "timestamp": 1800002329.6,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_2",
+          "function_name": "edit_file",
+          "arguments": {
+            "filepath": "pkg/core.py",
+            "old_string": "    for key in data:\n",
+            "new_string": "    for key in data:\n        key = str(key)\n"
+          },
+          "extra": {
+            "elapsed_s": 15.0,
+            "timestamp": 1800002334.6,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3042,
+              "completion_tokens": 120,
+              "total_tokens": 3162
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"pkg/core.py\", \"occurrences\": 1, \"strategy\": \"exact\", \"diff\": \"@@ edited @@\", \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "edit_file",
+          "elapsed_s": 16.0,
+          "timestamp": 1800002335.6,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3042,
+        "completion_tokens": 120,
+        "total_tokens": 3162
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 15.0,
+        "timestamp": 1800002334.6,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 4,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_4",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "pytest tests/test_core.py::test_dump -q"
+          },
+          "extra": {
+            "elapsed_s": 30.0,
+            "timestamp": 1800002349.6,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3442,
+              "completion_tokens": 120,
+              "total_tokens": 3562
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"1 passed\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 50.0,
+          "timestamp": 1800002369.6,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3442,
+        "completion_tokens": 120,
+        "total_tokens": 3562
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 30.0,
+        "timestamp": 1800002349.6,
+        "author": "coder"
+      }
+    },
+    {
+      "step_id": 5,
+      "source": "agent",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6",
+          "function_name": "read_file",
+          "arguments": {
+            "filepath": "pkg/core.py"
+          },
+          "extra": {
+            "elapsed_s": 70.0,
+            "timestamp": 1800002389.6,
+            "author": "coder",
+            "usage": {
+              "prompt_tokens": 3842,
+              "completion_tokens": 120,
+              "total_tokens": 3962
+            }
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"pkg/core.py\", \"content\": \"...\", \"start_line\": 1, \"end_line\": 150, \"total_lines\": 900, \"is_truncated\": true}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 71.0,
+          "timestamp": 1800002390.6,
+          "author": "coder"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3842,
+        "completion_tokens": 120,
+        "total_tokens": 3962
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "elapsed_s": 70.0,
+        "timestamp": 1800002389.6,
+        "author": "coder"
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 10326,
+    "total_completion_tokens": 360,
+    "total_cached_tokens": 0,
+    "total_tokens": 10686,
+    "total_steps": 5
+  }
+}

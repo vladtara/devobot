@@ -1,0 +1,88 @@
+{
+  "written": "2026-11-13 11:45 UTC, before any run of this candidate, of its parts or of the 26-turn frame",
+  "source": "The rules array is that of the dev40 reading of v13-t26-cap7, unchanged but for two guards, see \"amended\" (taken from candidates/v13-t26-cap7.rules.json). The v9 part is read with candidates/v9-t26-cap7.rules.json, unchanged.",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v18t26-dev40 --base results/kaggle/31b-v3t26-dev40 --scale-seconds --rules candidates/v18-t26-cap7.rules.json",
+  "command_v9_part": ".venv/bin/python tools/counters.py results/kaggle/31b-v18t26-dev40 --base results/kaggle/31b-v3t26-dev40 --tasks data/dev_fail18.txt --rules candidates/v9-t26-cap7.rules.json",
+  "reading": "Run 3 of 11-14 when the table names v13 (v8 in, v5 in, v11 in) and v9 is in: v5 with the two sentences of v8 and a 512-token thinking limit, with v9's sentence at the end of step 2, on dev40 against the 40-task run of v3-t26-cap7 (another kernel session, so seconds are scaled; the v9 part reads counts only). v9's sentence adds up to two reads before the first source edit in sessions whose issue leaves the expected behaviour out, so the v8 part's rules on calls and seconds before the first source edit and the 512 part's rule on output tokens per session can weaken. The part rules say whether each change holds on 40 tasks and do not block an entry; a guard that fails speaks against entering the config.",
+  "rules": [
+    {
+      "name": "v8 part: calls before the first source edit are at least 2 lower",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": -2
+    },
+    {
+      "name": "v8 part: seconds to the first source edit are at least 15 lower",
+      "counter": "edit_s",
+      "on": "diff",
+      "max": -15
+    },
+    {
+      "name": "v8 part: at least half of the verifying sessions check and test in one call",
+      "counter": "verify_joint_share",
+      "on": "value",
+      "min": 0.5
+    },
+    {
+      "name": "v5 part: failed edit attempts are lower",
+      "counter": "failed_edit_attempts",
+      "on": "diff",
+      "max": -1
+    },
+    {
+      "name": "v5 part: seconds of failed edit attempts are lower",
+      "counter": "failed_edit_attempts_s",
+      "on": "diff",
+      "max": -0.1
+    },
+    {
+      "name": "v5 part: calls from the last source edit to the submit are lower by at least a third",
+      "counter": "after_edit_calls",
+      "on": "ratio",
+      "max": 0.667
+    },
+    {
+      "name": "guard: sessions without a source edit are at most 4 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 4
+    },
+    {
+      "name": "guard: sessions with an empty patch are at most 4 more",
+      "counter": "empty_patch",
+      "on": "diff",
+      "max": 4
+    },
+    {
+      "name": "guard: no more sessions than in the base run lose a source edit made after their last submit",
+      "counter": "stale_submits",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "guard: compactions per session are at most 0.3 higher",
+      "counter": "compactions",
+      "on": "diff",
+      "max": 0.3
+    },
+    {
+      "name": "guard: resolves at most 2 tasks fewer",
+      "counter": "resolved",
+      "on": "diff",
+      "min": -2
+    },
+    {
+      "name": "512 part: characters per thought are at least 15% lower",
+      "counter": "thought_chars",
+      "on": "ratio",
+      "max": 0.85
+    },
+    {
+      "name": "512 part: output tokens per session are at least 12% lower",
+      "counter": "output_tokens",
+      "on": "ratio",
+      "max": 0.88
+    }
+  ],
+  "amended": "2026-11-13 11:57 UTC, before any run, after an independent review: the guards on sessions without a source edit (at most 2 more) and with an empty patch (at most 1 more) were copied from a config without v9's sentence. Replay of 31b-v3-dev40 at 26 turns and 7 minutes with extra calls before the first source edit in every session (scratch script run3-variants/shift.py): sessions with no source edit by the cut are 9 of 40 with no extra call, 10 with one and 12 with two; of the 18 tasks of data/dev_fail18.txt 7, 7 and 8. The designed cost of the sentence on 40 tasks is therefore up to 3 sessions; both guards allow that plus one for noise. An empty patch needs a session without any edit, so its count cannot rise by more than the count of sessions without a source edit. The guards on lost edits, compactions and resolved tasks are unchanged: resolved tasks are the outcome, and a loss there is a loss whatever its cause."
+}

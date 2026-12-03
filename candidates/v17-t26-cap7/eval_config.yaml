@@ -1,0 +1,10 @@
+# Per-task budgets read by the scorer. The global limit is 12 hours for about
+# 120 hidden tasks including container setup. max_turns ends a session outright
+# at its 26th model call; the call limit alone let a session run on for about
+# 50 s with no tool left. max_tool_calls is the same number so that the first
+# prompt states one number for both limits.
+evaluation:
+  timeout_seconds: 120
+  max_tool_calls: 26
+  max_time_minutes: 7
+  max_turns: 26

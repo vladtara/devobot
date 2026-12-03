@@ -1,0 +1,34 @@
+{
+  "written": "2026-11-12, before any run of this candidate",
+  "relabelled": "Relabelled 2026-11-13 for the turn-cap frame (max_turns = max_tool_calls = 26), before any run; ruling 3 of 2026-11-12 19:04 UTC on .docs/STATE.md. The rules are those of the k24 file, unchanged.",
+  "source": "candidates/v9-k24-cap7.notes.md, \"Amended 2026-11-12\"",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v9t26-fail18 --base results/kaggle/31b-v3t26-dev40 --tasks data/dev_fail18.txt --rules candidates/v9-t26-cap7.rules.json",
+  "reading": "The 18 dev tasks the 40-call v3 run did not resolve, against the same 18 tasks in run 1 (the base config, first entry of the same kernel session, so seconds are not scaled). The change is in when rules 1, 2a, 2b and 3 pass. If rule 1 fails the model ignores the sentence and the candidate is dropped. If rule 1 passes and rule 3 fails by one task it stays a draft.",
+  "rules": [
+    {
+      "name": "1 at least 4 more of the 18 sessions than in the base arm look at a test file before the first source edit",
+      "counter": "test_look_sessions",
+      "on": "diff",
+      "min": 4
+    },
+    {
+      "name": "2a calls before the first source edit are at most 2 higher",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": 2
+    },
+    {
+      "name": "2b sessions without a source edit are at most 2 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 2
+    },
+    {
+      "name": "3 resolves at least 2 more of the 18 than the base arm",
+      "counter": "resolved",
+      "on": "diff",
+      "min": 2
+    }
+  ],
+  "amended": "2026-11-13 11:57 UTC, before any run, after an independent review: rule 2b was carried over from the 24-call frame by its name. Under the turn cap the two reads the sentence asks for can push a late first edit past the cut, which is the designed cost of the sentence and not a sign that the model reads instead of editing. Replay of 31b-v3-dev40 at 26 turns and 7 minutes with extra calls before the first source edit in every session (scratch script run3-variants/shift.py): sessions with no source edit by the cut are 9 of 40 with no extra call, 10 with one and 12 with two; of the 18 tasks of data/dev_fail18.txt 7, 7 and 8. The bound is the 1 of the replay with two extra calls plus one for noise. Rules 1, 2a and 3 are unchanged; rule 3 (resolved) stays the outcome rule."
+}

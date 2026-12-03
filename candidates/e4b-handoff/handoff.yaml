@@ -1,0 +1,6 @@
+agent_class: SequentialAgent
+name: handoff
+description: Searches the repository read-only for the code the issue names, then makes at most one anchored edit and returns EDITED with the file and function, or NO EDIT. Call it once, first, with request "go".
+sub_agents:
+  - config_path: search.yaml
+  - config_path: editor.yaml

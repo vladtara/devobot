@@ -1,0 +1,9 @@
+name: qa
+model: gemma-4-31b-it-qat-w4a16-ct
+description: QA engineer. Locates the fault and writes /tmp/qa_check.py.
+instruction: !include prompts/qa.md
+tools:
+  - run_command
+include_contents: none
+output_key: qa_report
+generate_content_config: !include configs/sampling.yaml

@@ -1,0 +1,242 @@
+{
+ "label": "fx-run",
+ "run_cfg": {
+  "label": "fx-run",
+  "concurrency": 1,
+  "task_ids": [
+   "fx_submit",
+   "fx_timecap",
+   "fx_toolcap",
+   "fx_turncap",
+   "fx_nudge",
+   "fx_overflow",
+   "fx_zero",
+   "fx_late",
+   "fx_setup"
+  ],
+  "max_time_minutes": 7.0
+ },
+ "model": "gemma-4-31b-it-qat-w4a16-ct",
+ "adapters": [],
+ "gpus": 4,
+ "python": "3.12.12",
+ "versions": {
+  "swegemma": "0.1.0"
+ },
+ "vllm_startup_s": 610.0,
+ "eval_wall_s": 1890.1,
+ "tasks": 9,
+ "resolved": 3,
+ "llm_calls": 129,
+ "prompt_tokens_max": 26628,
+ "per_task": [
+  {
+   "id": "fx_submit",
+   "repo": "demo/pkg",
+   "resolved": true,
+   "status": "SUCCESS",
+   "duration_s": 106.0,
+   "tool_calls": 5,
+   "llm_calls": 7,
+   "total_tokens": 0,
+   "patch_chars": 229,
+   "error": "",
+   "agent_s": 66.0,
+   "setup_s": 10.0,
+   "verify_s": 30.0,
+   "agent_error": null,
+   "patch_submitted": true,
+   "stripped_paths": [],
+   "window_ts": [
+    1800001000.0,
+    1800001076.5
+   ]
+  },
+  {
+   "id": "fx_timecap",
+   "repo": "demo/pkg",
+   "resolved": false,
+   "status": "SUCCESS",
+   "duration_s": 455.6,
+   "tool_calls": 8,
+   "llm_calls": 10,
+   "total_tokens": 0,
+   "patch_chars": 253,
+   "error": "Agent exceeded session timeout (7.0 min)",
+   "agent_s": 420.6,
+   "setup_s": 10.0,
+   "verify_s": 25.0,
+   "agent_error": "Agent exceeded session timeout (7.0 min)",
+   "patch_submitted": true,
+   "stripped_paths": [],
+   "window_ts": [
+    1800001111.0,
+    1800001542.1
+   ]
+  },
+  {
+   "id": "fx_toolcap",
+   "repo": "demo/pkg",
+   "resolved": false,
+   "status": "SUCCESS",
+   "duration_s": 188.0,
+   "tool_calls": 30,
+   "llm_calls": 34,
+   "total_tokens": 0,
+   "patch_chars": 227,
+   "error": "Agent exceeded tool call budget (30 calls)",
+   "agent_s": 150.0,
+   "setup_s": 10.0,
+   "verify_s": 28.0,
+   "agent_error": "Agent exceeded tool call budget (30 calls)",
+   "patch_submitted": false,
+   "stripped_paths": [
+    "tests/test_util.py"
+   ],
+   "window_ts": [
+    1800001571.6,
+    1800001732.1
+   ]
+  },
+  {
+   "id": "fx_turncap",
+   "repo": "demo/pkg",
+   "resolved": false,
+   "status": "SUCCESS",
+   "duration_s": 210.0,
+   "tool_calls": 20,
+   "llm_calls": 60,
+   "total_tokens": 0,
+   "patch_chars": 0,
+   "error": "Agent exceeded turns budget (60 turns)",
+   "agent_s": 200.0,
+   "setup_s": 10.0,
+   "agent_error": "Agent exceeded turns budget (60 turns)",
+   "patch_submitted": false,
+   "stripped_paths": [],
+   "window_ts": [
+    1800001764.6,
+    1800001975.1
+   ]
+  },
+  {
+   "id": "fx_nudge",
+   "repo": "demo/pkg",
+   "resolved": true,
+   "status": "SUCCESS",
+   "duration_s": 335.0,
+   "tool_calls": 3,
+   "llm_calls": 8,
+   "total_tokens": 0,
+   "patch_chars": 237,
+   "error": "",
+   "agent_s": 298.0,
+   "setup_s": 10.0,
+   "verify_s": 27.0,
+   "agent_error": null,
+   "patch_submitted": false,
+   "stripped_paths": [],
+   "window_ts": [
+    1800001979.6,
+    1800002288.1
+   ]
+  },
+  {
+   "id": "fx_overflow",
+   "repo": "demo/pkg",
+   "resolved": false,
+   "status": "SUCCESS",
+   "duration_s": 126.0,
+   "tool_calls": 3,
+   "llm_calls": 3,
+   "total_tokens": 0,
+   "patch_chars": 230,
+   "error": "Sandbox execution error: litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: OpenAIException - This model's maximum context length is 32768 tokens. However, your request has 33012 input tokens.",
+   "agent_s": 90.0,
+   "setup_s": 10.0,
+   "verify_s": 26.0,
+   "agent_error": "Sandbox execution error: litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: OpenAIException - This model's maximum context length is 32768 tokens. However, your request has 33012 input tokens.",
+   "patch_submitted": false,
+   "stripped_paths": [],
+   "window_ts": [
+    1800002319.6,
+    1800002420.1
+   ]
+  },
+  {
+   "id": "fx_zero",
+   "repo": "demo/pkg",
+   "resolved": false,
+   "status": "SUCCESS",
+   "duration_s": 10.5,
+   "tool_calls": 0,
+   "llm_calls": 0,
+   "total_tokens": 0,
+   "patch_chars": 0,
+   "error": "Sandbox execution error: litellm.APIConnectionError: APIConnectionError: OpenAIException - Connection error.",
+   "agent_s": 0.5,
+   "setup_s": 10.0,
+   "agent_error": "Sandbox execution error: litellm.APIConnectionError: APIConnectionError: OpenAIException - Connection error.",
+   "patch_submitted": false,
+   "stripped_paths": [],
+   "window_ts": [
+    1800002450.6,
+    1800002461.6
+   ]
+  },
+  {
+   "id": "fx_late",
+   "repo": "demo/pkg",
+   "resolved": true,
+   "status": "SUCCESS",
+   "duration_s": 402.0,
+   "tool_calls": 2,
+   "llm_calls": 4,
+   "total_tokens": 0,
+   "patch_chars": 246,
+   "error": "",
+   "agent_s": 361.0,
+   "setup_s": 10.0,
+   "verify_s": 31.0,
+   "agent_error": null,
+   "patch_submitted": true,
+   "stripped_paths": [],
+   "window_ts": [
+    1800002466.1,
+    1800002837.6
+   ]
+  },
+  {
+   "id": "fx_setup",
+   "repo": "demo/pkg",
+   "resolved": false,
+   "status": "SUCCESS",
+   "duration_s": 12.0,
+   "tool_calls": 0,
+   "llm_calls": 0,
+   "total_tokens": 0,
+   "patch_chars": 0,
+   "error": "Unexpected evaluation worker error: Failed to install the package in the sandbox",
+   "agent_s": null,
+   "raised": "ContainerSetupError",
+   "patch_submitted": false,
+   "stripped_paths": [],
+   "window_ts": [
+    1800002873.1,
+    1800002885.1
+   ]
+  }
+ ],
+ "budgets": {
+  "timeout_seconds": 120,
+  "max_tool_calls": 30,
+  "max_time_minutes": 7.0,
+  "max_turns": 60
+ },
+ "pre_vllm_s": 95.0,
+ "recording": {
+  "agent_hook": true,
+  "llm_tap": true,
+  "strip_hook": true
+ }
+}

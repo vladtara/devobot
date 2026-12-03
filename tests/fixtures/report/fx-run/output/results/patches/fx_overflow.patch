@@ -1,0 +1,9 @@
+diff --git a/pkg/core.py b/pkg/core.py
+index 3f1c2aa..8b0d9e1 100644
+--- a/pkg/core.py
++++ b/pkg/core.py
+@@ -300,3 +300,4 @@ def dump(data):
+     lines = []
+     for key in data:
++        key = str(key)
+         lines.append(key)

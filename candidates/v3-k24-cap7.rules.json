@@ -1,0 +1,38 @@
+{
+  "written": "2026-11-12, before any run of this candidate",
+  "source": "candidates/v3-k24-cap7.notes.md, \"What decides it\"",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v3k24-dev40 --base results/kaggle/31b-v3-dev40 --rules candidates/v3-k24-cap7.rules.json",
+  "reading": "The base is the 40-call v3 run on the same 40 tasks. Seconds are not scaled: the only seconds rule is an absolute on this run. Resolved: 17 or more holds, 15 or 16 is inconclusive, 14 or fewer rejects.",
+  "rules": [
+    {
+      "name": "2 holds: resolves at least 17 of 40",
+      "counter": "resolved",
+      "on": "value",
+      "min": 17
+    },
+    {
+      "name": "2 not rejected: resolves at least 15 of 40",
+      "counter": "resolved",
+      "on": "value",
+      "min": 15
+    },
+    {
+      "name": "3a sessions without a source edit are at most 5",
+      "counter": "no_source_edit",
+      "on": "value",
+      "max": 5
+    },
+    {
+      "name": "3b calls before the first source edit are not higher than in the 40-call run",
+      "counter": "edit_call",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "3c time after the call limit is under 30 s on average",
+      "counter": "over_limit_s",
+      "on": "value",
+      "max": 29.99
+    }
+  ]
+}

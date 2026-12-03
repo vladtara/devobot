@@ -1,0 +1,8 @@
+# Per-task budgets read by the scorer. The global limit is 12 hours for about
+# 120 hidden tasks including container setup. 4.25 minutes keeps the worst case
+# near 10.3 hours with the assumed 45 s setup and 20 min startup (ADR-004).
+evaluation:
+  timeout_seconds: 120
+  max_tool_calls: 30
+  max_time_minutes: 4.25
+  max_turns: 60

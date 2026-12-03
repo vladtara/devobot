@@ -1,0 +1,317 @@
+{
+ "arm": "plain",
+ "seed": "20261114",
+ "cap": 6,
+ "max_gold_seconds": 30.0,
+ "min_pr_chars": 40,
+ "size": 40,
+ "ladder": {
+  "used": true,
+  "step": 1,
+  "steps": [
+   {
+    "max_gold_seconds": 30.0,
+    "cap": 6,
+    "lines": 58
+   },
+   {
+    "max_gold_seconds": 60.0,
+    "cap": 6,
+    "lines": 58
+   },
+   {
+    "max_gold_seconds": 60.0,
+    "cap": 8,
+    "lines": 63
+   }
+  ],
+  "reason": "step 1 is the first with at least 40 lines"
+ },
+ "sound": 68,
+ "eligible": 66,
+ "labels": [
+  "fresh-sweep-a",
+  "fresh-sweep-b"
+ ],
+ "label_count": 2,
+ "allow_one_label": false,
+ "bundle_sha256": "6de9ae16fd8d834aae05ff5de148cdc3f043ff59cf74363049172159b8442204",
+ "soundness_sha256": "f5133817519952daa3998b78c13c592d62b410a43161554d4a17be4a9effd894",
+ "lines": 40,
+ "order_file": "plain_order.txt",
+ "per_repo": {
+  "audreyr/cookiecutter": 1,
+  "brettcannon/gidgethub": 3,
+  "callowayproject/bump-my-version": 1,
+  "digitalocean/pynetbox": 3,
+  "dynaconf/dynaconf": 3,
+  "ipython/traitlets": 3,
+  "joke2k/faker": 1,
+  "jsonpickle/jsonpickle": 1,
+  "kayak/pypika": 1,
+  "matthewwithanm/python-markdownify": 2,
+  "more-itertools/more-itertools": 3,
+  "mpmath/mpmath": 3,
+  "narwhals-dev/narwhals": 3,
+  "pycqa/pyflakes": 3,
+  "python-babel/babel": 1,
+  "python-markdown/markdown": 1,
+  "python-semver/python-semver": 3,
+  "slackapi/python-slack-sdk": 3,
+  "timothycrosley/isort": 1
+ },
+ "third_party": {
+  "note": "Two third-party runs of the public Budget-Fit config with issue statements, an 8-minute cap and full pinned environments: a prior for reading the first GPU run, not our measurements.",
+  "file": "validation_baseline_outcomes.csv",
+  "cohort": "validation",
+  "runs": [
+   "1",
+   "2"
+  ],
+  "time_column": "agent_seconds",
+  "agent_limit_seconds": 240.0,
+  "without_rows": {},
+  "total": {
+   "tasks": 40,
+   "resolved": {
+    "1": 9,
+    "2": 11
+   },
+   "resolved_in_both": 7,
+   "resolved_within_240s": {
+    "1": 5,
+    "2": 7
+   }
+  },
+  "per_repo": {
+   "audreyr/cookiecutter": {
+    "tasks": 1,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "brettcannon/gidgethub": {
+    "tasks": 3,
+    "resolved": {
+     "1": 1,
+     "2": 1
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 1,
+     "2": 1
+    }
+   },
+   "callowayproject/bump-my-version": {
+    "tasks": 1,
+    "resolved": {
+     "1": 1,
+     "2": 1
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "digitalocean/pynetbox": {
+    "tasks": 3,
+    "resolved": {
+     "1": 2,
+     "2": 1
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 1,
+     "2": 1
+    }
+   },
+   "dynaconf/dynaconf": {
+    "tasks": 3,
+    "resolved": {
+     "1": 0,
+     "2": 1
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "ipython/traitlets": {
+    "tasks": 3,
+    "resolved": {
+     "1": 1,
+     "2": 1
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 1
+    }
+   },
+   "joke2k/faker": {
+    "tasks": 1,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "jsonpickle/jsonpickle": {
+    "tasks": 1,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "kayak/pypika": {
+    "tasks": 1,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "matthewwithanm/python-markdownify": {
+    "tasks": 2,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "more-itertools/more-itertools": {
+    "tasks": 3,
+    "resolved": {
+     "1": 1,
+     "2": 2
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 1,
+     "2": 2
+    }
+   },
+   "mpmath/mpmath": {
+    "tasks": 3,
+    "resolved": {
+     "1": 0,
+     "2": 1
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "narwhals-dev/narwhals": {
+    "tasks": 3,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "pycqa/pyflakes": {
+    "tasks": 3,
+    "resolved": {
+     "1": 0,
+     "2": 1
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "python-babel/babel": {
+    "tasks": 1,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "python-markdown/markdown": {
+    "tasks": 1,
+    "resolved": {
+     "1": 0,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "python-semver/python-semver": {
+    "tasks": 3,
+    "resolved": {
+     "1": 1,
+     "2": 1
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 1,
+     "2": 1
+    }
+   },
+   "slackapi/python-slack-sdk": {
+    "tasks": 3,
+    "resolved": {
+     "1": 1,
+     "2": 0
+    },
+    "resolved_in_both": 0,
+    "resolved_within_240s": {
+     "1": 0,
+     "2": 0
+    }
+   },
+   "timothycrosley/isort": {
+    "tasks": 1,
+    "resolved": {
+     "1": 1,
+     "2": 1
+    },
+    "resolved_in_both": 1,
+    "resolved_within_240s": {
+     "1": 1,
+     "2": 1
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,66 @@
+{
+ "arm": "paths",
+ "seed": "20261114",
+ "cap": 6,
+ "max_gold_seconds": 30.0,
+ "min_pr_chars": 40,
+ "size": 40,
+ "ladder": {
+  "used": true,
+  "step": 1,
+  "steps": [
+   {
+    "max_gold_seconds": 30.0,
+    "cap": 6,
+    "lines": 78
+   },
+   {
+    "max_gold_seconds": 60.0,
+    "cap": 6,
+    "lines": 78
+   },
+   {
+    "max_gold_seconds": 60.0,
+    "cap": 8,
+    "lines": 91
+   }
+  ],
+  "reason": "step 1 is the first with at least 40 lines"
+ },
+ "sound": 103,
+ "eligible": 101,
+ "labels": [
+  "fresh-sweep-a",
+  "fresh-sweep-b"
+ ],
+ "label_count": 2,
+ "allow_one_label": false,
+ "bundle_sha256": "6de9ae16fd8d834aae05ff5de148cdc3f043ff59cf74363049172159b8442204",
+ "soundness_sha256": "f5133817519952daa3998b78c13c592d62b410a43161554d4a17be4a9effd894",
+ "lines": 78,
+ "per_repo": {
+  "audreyr/cookiecutter": 1,
+  "brettcannon/gidgethub": 3,
+  "callowayproject/bump-my-version": 1,
+  "digitalocean/pynetbox": 4,
+  "dynaconf/dynaconf": 5,
+  "ipython/traitlets": 4,
+  "joke2k/faker": 1,
+  "jsonpickle/jsonpickle": 1,
+  "kayak/pypika": 1,
+  "matthewwithanm/python-markdownify": 2,
+  "more-itertools/more-itertools": 6,
+  "mpmath/mpmath": 6,
+  "narwhals-dev/narwhals": 4,
+  "pallets/click": 6,
+  "pallets/jinja": 6,
+  "pycqa/pyflakes": 6,
+  "python-babel/babel": 1,
+  "python-markdown/markdown": 1,
+  "python-semver/python-semver": 6,
+  "slackapi/python-slack-sdk": 4,
+  "timothycrosley/isort": 1,
+  "tox-dev/pipdeptree": 2,
+  "wtforms/wtforms": 6
+ }
+}

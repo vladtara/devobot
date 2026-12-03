@@ -1,0 +1,56 @@
+{
+  "written": "2026-11-13 11:45 UTC, before any run of the 26-turn frame",
+  "source": "candidates/v13-t26-cap7.rules.json: the rules of this config's parts and the five guards, copied unchanged. The file next to it without \"dev40\" in its name reads the 12-task arm of run 2.",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v5t26-dev40 --base results/kaggle/31b-v3t26-dev40 --scale-seconds --rules candidates/v5-t26-cap7.dev40.rules.json",
+  "reading": "Run 3 of 11-14 when the table names v5 (v8 out, v5 in, v11 out) and v9 is out: v5 (scripted edit, four calls after the last edit), on dev40 against the 40-task run of v3-t26-cap7 (another kernel session, so seconds are scaled). The part rules say whether the change holds on 40 tasks and do not block an entry; a guard that fails speaks against entering the config.",
+  "rules": [
+    {
+      "name": "v5 part: failed edit attempts are lower",
+      "counter": "failed_edit_attempts",
+      "on": "diff",
+      "max": -1
+    },
+    {
+      "name": "v5 part: seconds of failed edit attempts are lower",
+      "counter": "failed_edit_attempts_s",
+      "on": "diff",
+      "max": -0.1
+    },
+    {
+      "name": "v5 part: calls from the last source edit to the submit are lower by at least a third",
+      "counter": "after_edit_calls",
+      "on": "ratio",
+      "max": 0.667
+    },
+    {
+      "name": "guard: sessions without a source edit are at most 2 more",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 2
+    },
+    {
+      "name": "guard: sessions with an empty patch are at most 1 more",
+      "counter": "empty_patch",
+      "on": "diff",
+      "max": 1
+    },
+    {
+      "name": "guard: no more sessions than in the base run lose a source edit made after their last submit",
+      "counter": "stale_submits",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "guard: compactions per session are at most 0.3 higher",
+      "counter": "compactions",
+      "on": "diff",
+      "max": 0.3
+    },
+    {
+      "name": "guard: resolves at most 2 tasks fewer",
+      "counter": "resolved",
+      "on": "diff",
+      "min": -2
+    }
+  ]
+}

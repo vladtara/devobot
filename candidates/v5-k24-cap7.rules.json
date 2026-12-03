@@ -1,0 +1,56 @@
+{
+  "written": "2026-11-12, before any run of this candidate",
+  "source": "candidates/v5-k28-cap7.notes.md, \"What decides it\", applied on the 24-call frame",
+  "command": ".venv/bin/python tools/counters.py results/kaggle/31b-v5k24-mech12 --base results/kaggle/31b-v3k24-dev40 --tasks data/dev_mech12.txt --scale-seconds --rules candidates/v5-k24-cap7.rules.json",
+  "reading": "The base arm is the same 12 tasks in the 40-task run of v3-k24-cap7, which is another kernel session, so seconds are scaled. Rules 1a to 1c decide the scripted edit, 2a to 2d the four-call limit, 3 speaks against both. \"Lower\" is read as lower by at least one attempt and at least 0.1 s.",
+  "rules": [
+    {
+      "name": "1a failed edit attempts are lower",
+      "counter": "failed_edit_attempts",
+      "on": "diff",
+      "max": -1
+    },
+    {
+      "name": "1b seconds of failed edit attempts are lower",
+      "counter": "failed_edit_attempts_s",
+      "on": "diff",
+      "max": -0.1
+    },
+    {
+      "name": "1c no more sessions without a source edit",
+      "counter": "no_source_edit",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "2a calls from the last source edit to the submit are lower by at least a third",
+      "counter": "after_edit_calls",
+      "on": "ratio",
+      "max": 0.667
+    },
+    {
+      "name": "2b seconds from the last source edit to the submit are lower by at least a third",
+      "counter": "after_edit_s",
+      "on": "ratio",
+      "max": 0.667
+    },
+    {
+      "name": "2c no more sessions with an empty patch",
+      "counter": "empty_patch",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "2d no more sessions that never submit",
+      "counter": "no_submit",
+      "on": "diff",
+      "max": 0
+    },
+    {
+      "name": "3 resolves at most 1 task fewer",
+      "counter": "resolved",
+      "on": "diff",
+      "min": -1
+    }
+  ]
+}

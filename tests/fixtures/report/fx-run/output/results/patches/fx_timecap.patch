@@ -1,0 +1,9 @@
+diff --git a/pkg/core.py b/pkg/core.py
+index 3f1c2aa..8b0d9e1 100644
+--- a/pkg/core.py
++++ b/pkg/core.py
+@@ -118,3 +118,4 @@ def merge_all(items):
+     result = {}
+     for item in items:
++        item = item or {}
+         result = merge(result, item)
